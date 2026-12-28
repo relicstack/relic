@@ -14,7 +14,7 @@ run [Soufflé](https://souffle-lang.github.io/) Datalog queries against the
 database.
 
 CodeQL inspired Relic. Our long-term goal is to match its analysis coverage
-and eventually surpass it. Relic is not a toy, see [the TPM simulator example](docs/example.md).
+and eventually surpass it. Relic is not a toy, see [the TPM example](docs/example.md) or try the [Relic Playground](https://relicstack.github.io/relic-playground/) to edit, run and debug queries on sample codes.
 
 ## Quickstart with Docker
 
