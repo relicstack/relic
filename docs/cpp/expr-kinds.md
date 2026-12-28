@@ -196,11 +196,11 @@ templates. Clang adds the wrappers marked *(internal)*.
 
 These kinds can occur when Clang processes other languages.
 
-- **Objective-C (16):** `ObjCArrayLiteral`, `ObjCAvailabilityCheckExpr`,
+- **Objective-C** `ObjCArrayLiteral`, `ObjCAvailabilityCheckExpr`,
   `ObjCBoolLiteralExpr`, `ObjCBoxedExpr`, `ObjCBridgedCastExpr`,
   `ObjCDictionaryLiteral`, `ObjCEncodeExpr`, `ObjCIndirectCopyRestoreExpr`,
   `ObjCIsaExpr`, `ObjCIvarRefExpr`, `ObjCMessageExpr`, `ObjCPropertyRefExpr`,
   `ObjCProtocolExpr`, `ObjCSelectorExpr`, `ObjCStringLiteral`,
   `ObjCSubscriptRefExpr`.
-- **OpenMP (3):** `OMPArraySectionExpr`, `OMPArrayShapingExpr`, `OMPIteratorExpr`.
-- **SYCL (1):** `SYCLUniqueStableNameExpr`.
+- **OpenMP** `OMPArraySectionExpr`, `OMPArrayShapingExpr`, `OMPIteratorExpr`.
+- **SYCL** `SYCLUniqueStableNameExpr`.

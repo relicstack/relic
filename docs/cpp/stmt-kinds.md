@@ -80,13 +80,12 @@ Appear only in MS-compatibility mode (`-fms-extensions`).
 
 These kinds depend on the input language or enabled extensions.
 
-- **Objective-C (7):** `ObjCForCollectionStmt`, `ObjCAtTryStmt`,
+- **Objective-C** `ObjCForCollectionStmt`, `ObjCAtTryStmt`,
   `ObjCAtCatchStmt`, `ObjCAtFinallyStmt`, `ObjCAtThrowStmt`,
   `ObjCAtSynchronizedStmt`, `ObjCAutoreleasePoolStmt`.
 
-- **OpenMP (73):** each `#pragma omp <construct>` is one `OMP*Directive` node
-  (plus the internal `OMPCanonicalLoop` loop wrapper). Only appear with
-  `-fopenmp`. The full set:
+- **OpenMP** With `-fopenmp`, Clang represents OpenMP constructs with
+  directive nodes and can add an internal loop wrapper. Examples include
   `OMPAtomicDirective`, `OMPBarrierDirective`, `OMPCancelDirective`,
   `OMPCancellationPointDirective`, `OMPCanonicalLoop`, `OMPCriticalDirective`,
   `OMPDepobjDirective`, `OMPDispatchDirective`, `OMPDistributeDirective`,
