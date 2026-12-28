@@ -1,0 +1,41 @@
+name: Publish release image
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'relicstack/relic' && github.ref == 'refs/tags/v0.1.0'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/relicstack/relic:0.1.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build from the release tag
+        run: |
+          docker build --tag "$IMAGE" \
+            --label org.opencontainers.image.source=https://github.com/relicstack/relic \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.version=0.1.0 .
+      - name: Test the standalone image
+        run: |
+          docker run --rm --network none --cap-drop ALL --user 65534:65534 \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+            --security-opt no-new-privileges --pids-limit 512 --memory 4g \
+            --env RELIC_SKIP_BUILD=1 \
+            --entrypoint /relic/scripts/test.sh "$IMAGE"
+      - name: Push to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$IMAGE"
