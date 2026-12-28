@@ -33,6 +33,9 @@ Container image
     The image bundles Clang, LLVM, Bear and Soufflé under their respective
     licenses. See /usr/share/doc/<package>/copyright for Debian packages
     and /relic/third-party/souffle/ for the Soufflé 2.4 license notices.
+    The query library includes /relic/queries/LICENSE and /relic/queries/NOTICE.
+    The build image retains the Rust toolchain installed by rustup. See
+    https://www.rust-lang.org/policies/licenses for its license terms.
     Rust dependency licenses are in /usr/share/doc/relic/crates/.
 
 Rust crates
