@@ -1,0 +1,110 @@
+# Writing a query
+
+Start with this call in [callgraph.c](../tests/cpp/callgraph.c#L10-L13).
+
+```c
+void mid(int x) {
+    void (*fp)(int) = leaf;
+    fp(x);
+}
+```
+
+The call spells the target as `fp`. Our query will look for `leaf` and
+report `mid` and the position of `fp(x)`.
+
+Run the commands from the engine directory after you build Relic and check
+out the query library under `queries/`. See the [README](../README.md).
+
+## Extract the example
+
+```sh
+./target/release/relic create-db tests/cpp/callgraph.c --lang cpp --project-root tests/cpp -o example-db
+```
+
+The same database also contains `twice_same_line`. Two calls there share a
+line number. We will use the column number to tell them apart.
+
+## Choose the facts
+
+Open the [C and C++ schema](../model/schema/cpp.dl). A relation is a table.
+Each `.decl` lists its columns in order. These relations identify a call
+and its enclosing function.
+
+| Relation | Relevant columns |
+| --- | --- |
+| `calls(call_id, caller_id, callee_id, kind)` | The call expression and the function that contains it |
+| `functions(func_id, name, kind, is_variadic)` | The name of a function identified by ID |
+
+Use the helpers in `queries/lib/stdlib.dl` for two more steps.
+`call_get_target_name` resolves direct calls and known indirect targets.
+`get_location` returns the file, start line, end line, start column and end
+column for a node ID.
+
+## Join the facts
+
+Save the following text in `who_calls.dl` in the engine directory.
+
+```souffle
+#include "lib/stdlib.dl"
+
+.decl target_name(name:symbol)
+.input target_name
+
+.decl result(caller:symbol, line:number, column:number)
+.output result
+
+result(caller, line, column) :-
+    target_name(target),
+    call_get_target_name(call, target),
+    calls(call, caller_id, _, _),
+    functions(caller_id, caller, _, _),
+    get_location(call, _, line, _, column, _).
+```
+
+## Trace one row
+
+Read the rule from top to bottom for the call on line 12. Each repeated
+variable joins two tables on the same value. Each `_` ignores one column.
+
+| Condition | Value it supplies |
+| --- | --- |
+| `target_name` | The command line supplies `leaf`. |
+| `call_get_target_name` | One possible `call` is the expression `fp(x)`. |
+| `calls` | The same `call` gives us the ID of the enclosing function. |
+| `functions` | The name for that `caller_id` is `mid`. |
+| `get_location` | The position of `call` is line 12, column 5. |
+
+Joining the location on `caller_id` would give you the start of `mid`.
+See [how IDs work](cpp/ids.md) for a second example.
+
+## Run and check the result
+
+```sh
+./target/release/relic query who_calls.dl --db example-db --input target_name=leaf
+```
+
+Expect five rows in any order.
+
+```text
+caller           line  column
+mid              12    5
+twice_same_line  46    5
+twice_same_line  46    14
+twice_same_line  47    5
+nested_args      53    26
+```
+
+The two calls on line 46 have different columns. If you omit the column
+from the output, Soufflé merges those rows. When you extend the example
+to several files, include the file name as well. For scripts, append
+`--format json` to the query command.
+
+## When the result looks wrong
+
+- **No rows.** Check the exact input name, then inspect `calls` and
+  `functions` in the [Workbench](../tools/workbench/). Step through the
+  rule in Debug to see which condition first drops the row.
+- **Too few rows.** Soufflé returns distinct rows. Add a location or an
+  ID to distinguish sites that currently have the same output.
+- **Extra rows.** Check that every table shares the intended ID with
+  another condition. A name alone can match several functions.

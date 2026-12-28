@@ -1,0 +1,34 @@
+relic
+Copyright 2026 Relic Stack Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. See the LICENSE file, or obtain
+a copy at http://www.apache.org/licenses/LICENSE-2.0.
+
+-------------------------------------------------------------------------------
+Third-party components and attributions
+-------------------------------------------------------------------------------
+
+LLVM / Clang (libclang-cpp, LLVM tooling headers)
+    The C/C++ fact extractor links against LLVM/Clang libraries.
+    Licensed under the Apache License 2.0 with LLVM Exceptions.
+    https://github.com/llvm/llvm-project/blob/main/LICENSE.TXT
+
+Soufflé
+    Used as the Datalog evaluation engine, invoked as an external binary.
+    Copyright (c) 2016 Oracle and/or its affiliates.
+    Licensed under the Universal Permissive License (UPL), Version 1.0.
+    https://souffle-lang.github.io
+
+CodeQL (github/codeql)
+    Some relic queries in model/queries/ re-implement analyses modeled on
+    CodeQL's open-source queries and dbscheme. No CodeQL source is included or
+    redistributed; only independently written Datalog is shipped.
+    Copyright (c) 2006-2025 GitHub, Inc.
+    Licensed under the MIT License.
+    https://github.com/github/codeql
+
+Rust crates
+    The relic CLI depends on Rust crates (including clap, serde, toml, tempfile,
+    and indexmap), each licensed under the MIT and/or Apache-2.0 licenses. See
+    Cargo.toml and each crate for details.

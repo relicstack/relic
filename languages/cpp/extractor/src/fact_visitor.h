@@ -1,0 +1,1216 @@
+// FactVisitor: walks a translation unit's Clang AST and emits the facts.
+#pragma once
+
+#include "fact_writer.h"
+#include "util.h"
+
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/ODRHash.h"
+#include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/Analysis/CFG.h"
+#include "clang/Basic/SourceManager.h"
+#include "clang/Index/USRGeneration.h"
+#include "clang/Lex/Lexer.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/Support/raw_ostream.h"
+#include <cstdint>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace clang;
+
+class FactVisitor : public RecursiveASTVisitor<FactVisitor> {
+public:
+  FactVisitor(ASTContext &ctx, FactWriter &writer) : ctx(ctx), writer(writer) {}
+
+  bool TraverseDecl(Decl *d) {
+    if (!d)
+      return RecursiveASTVisitor::TraverseDecl(d);
+
+    // Only interested in declarations that are in the project, not system headers.
+    if (!in_project(d->getLocation(), ctx.getSourceManager()))
+      return true;
+
+    // If we have visited this declaration before, skip it. This is a
+    // once-per-declaration deduplication, so a header included in several
+    // translation units is only extracted once.
+    std::string key = decl_key(d);
+    if (!key.empty() && !writer.first_time_extracting_decl(key))
+      return true;
+
+    // Record current function context, so we can emit the enclosing function
+    // for statements and expressions.
+    const FunctionDecl *fd = dyn_cast<FunctionDecl>(d);
+    const FunctionDecl *prev = current_function;
+    uint32_t prev_id = current_function_id;
+    if (fd) {
+      current_function = fd;
+      current_function_id = usr_id(fd);
+    }
+
+    // emit the control-flow graph for this function,
+    // if it has one.
+    emit_cfg(fd);
+
+    // let the RecursiveASTVisitor machinery visit this declaration and its
+    // children.
+    bool r = RecursiveASTVisitor::TraverseDecl(d);
+
+    current_function = prev;
+    current_function_id = prev_id;
+
+    return r;
+  }
+
+  bool TraverseStmt(Stmt *s) {
+    // Only loops and switches, so we can find the target of a break/continue.
+    bool track =
+        s && (isa<ForStmt>(s) || isa<WhileStmt>(s) || isa<DoStmt>(s) || isa<CXXForRangeStmt>(s) || isa<SwitchStmt>(s));
+    if (track)
+      loops_switches.push_back(s);
+
+    // Track the current block scope (CompoundStmt = { … }) for this statement.
+    const Stmt *prev_block = current_block;
+    if (s && isa<CompoundStmt>(s)) {
+      uint32_t enclosing_block = current_block ? node_id(current_block) : 0;
+      writer.row(Rel::blockscope, node_id(s), enclosing_block, enc_func());
+      current_block = s;
+    }
+
+    // Let the RecursiveASTVisitor machinery visit this statement and its children.
+    bool r = RecursiveASTVisitor::TraverseStmt(s);
+
+    current_block = prev_block;
+    if (track)
+      loops_switches.pop_back();
+    return r;
+  }
+
+  bool VisitFunctionDecl(FunctionDecl *fd) {
+    uint32_t func_id = usr_id(fd);
+    if (!func_id) {
+      llvm::errs() << "relic: no USR for function " << fd->getNameAsString() << "\n";
+      return true;
+    }
+
+    // If this is a definition, emit its location.
+    if (fd->isThisDeclarationADefinition())
+      emit_location(func_id, fd);
+
+    // Emit the function's return type
+    auto ret_tid = type_id(fd->getReturnType());
+    emit_type(fd->getReturnType());
+    emit_written_type(func_id, fd->getReturnType());
+    writer.row(Rel::func_ret, func_id, ret_tid);
+
+    // Record the function itself, attributes (e.g. noreturn), and any comment binding.
+    writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
+    if (fd->getBuiltinID())
+      writer.row(Rel::builtin_functions, func_id);
+    emit_attributes(func_id, fd);
+    emit_comment_binding(func_id, fd);
+
+    // Record function's storage class and specifiers as written (static/inline/noreturn, etc)
+    if (const char *s = storage_spec(fd->getStorageClass()); *s)
+      writer.row(Rel::decl_specifiers, func_id, s);
+    if (fd->isInlineSpecified())
+      writer.row(Rel::decl_specifiers, func_id, "inline");
+    if (fd->isNoReturn())
+      writer.row(Rel::decl_specifiers, func_id, "noreturn");
+
+    // Record function parameters, locations, and types.
+    unsigned pos = 0;
+    for (ParmVarDecl *param : fd->parameters()) {
+      uint32_t param_id = usr_id(param);
+      if (!param_id) {
+        llvm::errs() << "relic: no USR for parameter " << param->getNameAsString() << "\n";
+        pos++;
+        continue;
+      }
+
+      auto tid = type_id(param->getType());
+      emit_type(param->getType());
+      emit_written_type(param_id, param->getType());
+      writer.row(Rel::func_params, param_id, tid, func_id, pos);
+      emit_location(param_id, param);
+      pos++;
+    }
+
+    // Record this declaration site (prototype or definition) as its own entity
+    // with a fresh node id, so a function's separate declarations stay
+    // distinguishable even though they share one func_id.
+    uint32_t decl_id = node_id(fd);
+    writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    emit_location(decl_id, fd);
+
+    return true;
+  }
+
+  bool VisitVarDecl(VarDecl *vrd) {
+    // A prototype's parameters are re-declared in the definition; skip them so we
+    // record each parameter once, from the definition.
+    if (skip_prototype_param(vrd))
+      return true;
+
+    uint32_t id = usr_id(vrd);
+    if (!id) {
+      llvm::errs() << "relic: no USR for variable " << vrd->getNameAsString() << "\n";
+      return true;
+    }
+
+    // Emit the variable's type
+    auto tid = type_id(vrd->getType());
+    emit_type(vrd->getType());
+    emit_written_type(id, vrd->getType());
+
+    // If this is a VLA variable (e.g. T v[n]), link it to the expression node
+    // that computes its size at runtime.
+    if (const VariableArrayType *vla = ctx.getAsVariableArrayType(vrd->getType()))
+      if (Expr *se = vla->getSizeExpr()) {
+        // Clang's own walk does not visit a VLA size that is a bare identifier (`[n]`),
+        // so without this the size node would carry no exprs/expr_text/decl_refs_var
+        // to join to.
+        TraverseStmt(se);
+        writer.row(Rel::vla_sizes, id, node_id(se->IgnoreImpCasts()));
+      }
+
+    // Record the variable itself
+    writer.row(Rel::variables, id, vrd->getNameAsString(), var_kind(vrd), tid, enc_func());
+    emit_location(id, vrd);
+    emit_attributes(id, vrd);
+    emit_comment_binding(id, vrd);
+
+    // Record the declaration site
+    uint32_t decl_id = node_id(vrd);
+    writer.row(Rel::var_decls, decl_id, id, var_def_kind(vrd));
+    emit_location(decl_id, vrd);
+
+    // Record storage/cv specifiers as written (static/extern/register/const/volatile)
+    if (const char *s = storage_spec(vrd->getStorageClass()); *s)
+      writer.row(Rel::decl_specifiers, id, s);
+    if (vrd->getType().isConstQualified())
+      writer.row(Rel::decl_specifiers, id, "const");
+    if (vrd->getType().isVolatileQualified())
+      writer.row(Rel::decl_specifiers, id, "volatile");
+
+    // Is it initialized (e.g. `int x = 5;`)? If so, record the initializer
+    // expression node.
+    if (vrd->hasInit()) {
+      Expr *init = vrd->getInit()->IgnoreImpCasts();
+      // Use the written list ID shared by field_inits and element_inits.
+      if (auto *list = dyn_cast<InitListExpr>(init))
+        if (auto *written = list->getSyntacticForm())
+          init = written;
+      uint32_t expr_id = emit_location_by_node_id(init);
+      emit_expr_text(expr_id, init);
+      writer.row(Rel::var_inits, id, expr_id, enc_func());
+    }
+
+    return true;
+  }
+
+  bool VisitDeclStmt(DeclStmt *ds) {
+    uint32_t stmt_id = node_id(ds);
+    int index = 0;
+    for (Decl *d : ds->decls()) {
+      // Only record variable declarations.
+      if (auto *vd = dyn_cast<VarDecl>(d)) {
+        uint32_t var_id = usr_id(vd);
+        if (var_id)
+          writer.row(Rel::decl_stmt_vars, stmt_id, index, var_id, enc_func());
+        else
+          llvm::errs() << "relic: no USR for variable in DeclStmt " << vd->getNameAsString() << "\n";
+      }
+      index++;
+    }
+
+    return true;
+  }
+
+  bool VisitRecordDecl(RecordDecl *rd) {
+    if (!rd->isCompleteDefinition() || rd->isInvalidDecl())
+      return true;
+
+    // Emit canonical (sugar/typedefs stripped) type for the record.
+    QualType rt = ctx.getCanonicalTagType(rd);
+    emit_type(rt);
+
+    // Emit the record itself, its location, attributes, and any comment binding.
+    uint32_t record_tid = type_id(rt);
+    if (!record_tid)
+      return true;
+    emit_location(record_tid, rd);
+    emit_attributes(record_tid, rd);
+    emit_comment_binding(record_tid, rd);
+
+    // Record the record's fields, their types, and their locations.
+    for (FieldDecl *field : rd->fields()) {
+      uint32_t fid = usr_id(field);
+      if (!fid) {
+        llvm::errs() << "relic: no USR for field " << field->getNameAsString() << "\n";
+        continue;
+      }
+
+      // If this field is a bitfield, record its width (`: N`) in bits.
+      if (field->isBitField()) {
+        unsigned width = field->getBitWidthValue();
+        writer.row(Rel::bit_fields, fid, width, width);
+      }
+
+      // Get field offset (in bits), e.g. for `struct S { int x; char y; }`, `y`
+      // is at offset 32 (4 bytes * 8 bits).
+      uint64_t bit_offset = ctx.getFieldOffset(field);
+
+      // Emit the field's type, its location, attributes, etc to its record.
+      auto ftid = type_id(field->getType());
+      emit_type(field->getType());
+      emit_written_type(fid, field->getType());
+      emit_attributes(fid, field);
+      emit_location(fid, field);
+      writer.row(Rel::fields, fid, field->getNameAsString(), ftid, record_tid, field->getFieldIndex(), bit_offset / 8,
+                 bit_offset % 8);
+    }
+
+    return true;
+  }
+
+  bool VisitEnumDecl(EnumDecl *ed) {
+    // If enum has no body, skip it.
+    if (!ed->isCompleteDefinition())
+      return true;
+
+    // Emit canonical (sugar/typedefs stripped) type for the record.
+    QualType et = ctx.getCanonicalTagType(ed);
+    emit_type(et);
+
+    // Emit the record itself, its location, attributes, and any comment binding.
+    uint32_t enum_tid = type_id(et);
+    if (!enum_tid)
+      return true;
+    emit_location(enum_tid, ed);
+    emit_attributes(enum_tid, ed);
+    emit_comment_binding(enum_tid, ed);
+
+    // Record the enum's constants, their values, and their locations.
+    unsigned index = 0;
+    for (const EnumConstantDecl *ecd : ed->enumerators()) {
+      uint32_t eid = usr_id(ecd);
+      if (!eid) {
+        llvm::errs() << "relic: no USR for enum constant " << ecd->getNameAsString() << "\n";
+        index++;
+        continue;
+      }
+      llvm::SmallString<32> buf;
+      ecd->getInitVal().toString(buf, 10);
+      emit_location(eid, ecd);
+      emit_attributes(eid, ecd);
+      writer.row(Rel::enum_constants, eid, ecd->getNameAsString(), buf.c_str(), enum_tid, index);
+      index++;
+    }
+
+    return true;
+  }
+
+  bool VisitStaticAssertDecl(StaticAssertDecl *sad) {
+    uint32_t assert_id = node_id(sad);
+    uint32_t cond_id = sad->getAssertExpr() ? node_id(sad->getAssertExpr()) : 0;
+    std::string message;
+    if (const auto *msg = dyn_cast_or_null<StringLiteral>(sad->getMessage()))
+      message = flatten_ws(msg->getString());
+    writer.row(Rel::static_asserts, assert_id, cond_id, message);
+    emit_location(assert_id, sad);
+
+    return true;
+  }
+
+  // VisitTypeLoc visits each syntactic occurrence (mention) of a type.
+  bool VisitTypeLoc(TypeLoc tl) {
+    // This resolves to a materialized type.
+    QualType qt = tl.getType();
+    emit_type(qt);
+
+    uint32_t tid = type_id(qt);
+    if (!tid || tl.getBeginLoc().isInvalid())
+      return true;
+
+    // we explicitly need a fresh id here, TypeLoc is a transient value and
+    // can't use node_id.
+    uint32_t mention_id = writer.fresh_id();
+    emit_location(mention_id, &tl);
+    writer.row(Rel::type_uses, mention_id, tid, enc_func());
+
+    return true;
+  }
+
+  bool VisitAttributedStmt(AttributedStmt *as) {
+    uint32_t id = node_id(as);
+    // Emit the attribute ( e.g. `[[fallthrough]]`, `[[likely]]`,
+    // GNU `__attribute__((...))`), etc )
+    for (const Attr *a : as->getAttrs())
+      emit_attr(id, a);
+
+    return true;
+  }
+
+  bool VisitStmt(Stmt *s) {
+    // A node whose location is a macro expansion was produced by a macro; link it to
+    // the innermost macro by name.
+    if (s->getBeginLoc().isMacroID()) {
+      llvm::StringRef mname = Lexer::getImmediateMacroName(s->getBeginLoc(), ctx.getSourceManager(), ctx.getLangOpts());
+      if (!mname.empty())
+        writer.row(Rel::macro_generated, node_id(s), mname.str());
+    }
+
+    // If this isn't an expression, it is a statement :D
+    Expr *expr = dyn_cast<Expr>(s);
+    if (!expr) {
+      // Emit the statement and its location
+      uint32_t stmt_id = node_id(s);
+      writer.row(Rel::stmts, stmt_id, stmt_kind(s), enc_func());
+      emit_location(stmt_id, s);
+
+      // If this is a control statement, tag each child of a control statement
+      // with its semantic role (e.g. cond/then/else/while/switch), so a query
+      // can ask for "the if's condition" directly.
+      emit_stmt_roles(s, stmt_id, enc_func());
+
+      // If this is a control statement, resolve a jump statement to its destination,
+      // e.g. break -> nearest enclosing loop or switch, continue -> nearest
+      // enclosing loop, goto L -> the label L.
+      emit_jumpinfo(s, stmt_id, enc_func());
+
+      // Record only the parent->child edges here. A child may be a statement or
+      // an expression (e.g. an `if`'s condition); either way its id is the same
+      // one it gets when it is visited on its own, and that visit records its
+      // location and text, so this loop does not repeat them. Null slots (the
+      // omitted clauses of `for (;;)`, a bare `return;`) emit no row but still
+      // advance the index, so a child's position stays stable.
+      uint32_t index = 0;
+      for (Stmt *child : s->children()) {
+        if (child)
+          writer.row(Rel::stmt_child, stmt_id, node_id(child), index, enc_func());
+        index++;
+      }
+
+      return true;
+    }
+
+    // Eveything else is an expression. Record its kind and type, and the parent-child
+    // edges to its children, so a query can walk the AST.
+    const char *kind;
+    if (auto *bo = dyn_cast<BinaryOperator>(expr))
+      kind = binop_kind(bo);
+    else if (auto *uo = dyn_cast<UnaryOperator>(expr))
+      kind = unop_kind(uo->getOpcode());
+    else
+      kind = expr->getStmtClassName();
+
+    uint32_t expr_id = node_id(expr);
+    auto expr_type = type_id(expr->getType());
+    emit_type(expr->getType());
+    writer.row(Rel::exprs, expr_id, kind, enc_func());
+    writer.row(Rel::expr_types, expr_id, expr_type, value_cat(expr), enc_func());
+    emit_location(expr_id, expr);
+    emit_expr_text(expr_id, expr);
+    emit_const_value(expr_id, expr);
+
+    // Record the parent-child edges.
+    uint32_t index = 0;
+    for (Stmt *ch : expr->children()) {
+      Expr *child = dyn_cast_or_null<Expr>(ch);
+      if (child) {
+        uint32_t child_id = node_id(child);
+        writer.row(Rel::expr_child, expr_id, child_id, index, enc_func());
+        emit_location(child_id, child);
+        emit_expr_text(child_id, child);
+      }
+      index++;
+    }
+
+    return true;
+  }
+
+  bool VisitReturnStmt(ReturnStmt *rs) {
+    Expr *ret = rs->getRetValue();
+    if (!ret || !current_function)
+      return true;
+    uint32_t func_id = enc_func();
+    if (!func_id)
+      return true;
+
+    ret = ret->IgnoreImpCasts();
+    uint32_t ret_id = emit_location_by_node_id(ret);
+    emit_expr_text(ret_id, ret);
+    writer.row(Rel::returns, ret_id, func_id);
+
+    return true;
+  }
+
+  bool VisitCallExpr(CallExpr *ce) {
+    // The enclosing function is the caller (0 if the call is outside any
+    // function, or if it has no USR).
+    uint32_t caller_id = enc_func();
+    FunctionDecl *callee = ce->getDirectCallee();
+    uint32_t callee_id = 0;
+    if (callee) {
+      callee_id = usr_id(callee);
+      if (!callee_id) {
+        llvm::errs() << "relic: no USR for function " << callee->getNameAsString() << "\n";
+        return true;
+      }
+    }
+
+    // Record the call and its callee
+    uint32_t call_id = emit_location_by_node_id(ce);
+    emit_expr_text(call_id, ce);
+    if (callee) {
+      writer.row(Rel::calls, call_id, caller_id, callee_id, call_kind(ce));
+      writer.row(Rel::functions, callee_id, callee->getNameAsString(), func_kind(callee), callee->isVariadic() ? 1 : 0);
+    } else {
+      // Indirect call (function pointer / vtable), no statically-known callee.
+      // We record it with a null callee (0) with the pointer expression it goes
+      // through, so we can later resolve the function pointer.
+      writer.row(Rel::calls, call_id, caller_id, 0, "Indirect");
+      writer.row(Rel::indirect_calls, call_id, node_id(ce->getCallee()->IgnoreImpCasts()), enc_func());
+    }
+
+    // Record args for both direct and indirect calls.
+    for (unsigned i = 0; i < ce->getNumArgs(); i++) {
+      Expr *arg = ce->getArg(i)->IgnoreImpCasts();
+      uint32_t arg_id = emit_location_by_node_id(arg);
+      emit_expr_text(arg_id, arg);
+      writer.row(Rel::call_args, call_id, i, arg_id, enc_func());
+    }
+
+    return true;
+  }
+
+  bool VisitDeclRefExpr(DeclRefExpr *dre) {
+    // If this is a FunctionDecl (not a var), emit decl_refs_func(ref_id, usr_id(func)).
+    FunctionDecl *fd = dyn_cast<FunctionDecl>(dre->getDecl());
+    if (fd) {
+      uint32_t func_id = usr_id(fd);
+      if (!func_id) {
+        llvm::errs() << "relic: no USR for function " << fd->getNameAsString() << "\n";
+        return true;
+      }
+
+      uint32_t ref_id = emit_location_by_node_id(dre);
+      emit_expr_text(ref_id, dre);
+      uint32_t enclosing_func = enc_func();
+      writer.row(Rel::decl_refs_func, ref_id, func_id, enclosing_func);
+      // the function may be declared only in a header, so record its name
+      // here so a reference to it still has a name/type.
+      writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
+      if (fd->getBuiltinID())
+        writer.row(Rel::builtin_functions, func_id);
+      return true;
+    }
+
+    // when the referenced decl is a VarDecl, emit decl_refs_var(ref_id, usr_id(var))
+    VarDecl *vrd = dyn_cast<VarDecl>(dre->getDecl());
+    if (!vrd)
+      return true;
+    ValueDecl *vd = dre->getDecl();
+    uint32_t var_id = usr_id(vd);
+    if (!var_id) {
+      llvm::errs() << "relic: no USR for decl " << vd->getNameAsString() << "\n";
+      return true;
+    }
+
+    uint32_t enclosing_func = enc_func();
+    uint32_t expr_id = emit_location_by_node_id(dre);
+    emit_expr_text(expr_id, dre);
+    writer.row(Rel::decl_refs_var, expr_id, var_id, enclosing_func);
+
+    // record the variable declaration itself, so a reference to a
+    // header-declared variable still has a name/type, similar
+    // to call sites.
+    if (!in_project(vrd->getLocation(), ctx.getSourceManager())) {
+      uint32_t tid = type_id(vrd->getType());
+      emit_type(vrd->getType());
+      emit_written_type(var_id, vrd->getType());
+      writer.row(Rel::variables, var_id, vrd->getNameAsString(), var_kind(vrd), tid, 0);
+    }
+
+    return true;
+  }
+
+  bool VisitMemberExpr(MemberExpr *me) {
+    ValueDecl *vd = me->getMemberDecl();
+    uint32_t vd_id = usr_id(vd);
+    if (!vd_id) {
+      llvm::errs() << "relic: no USR for member " << vd->getNameAsString() << "\n";
+      return true;
+    }
+
+    // Record the member declaration (the field being accessed)
+    uint32_t expr_id = emit_location_by_node_id(me);
+    emit_expr_text(expr_id, me);
+    writer.row(Rel::member_refs, expr_id, vd_id, enc_func());
+    return true;
+  }
+
+  bool VisitArraySubscriptExpr(ArraySubscriptExpr *ase) {
+    // The base is the array variable being indexed (arr in arr[i]).
+    DeclRefExpr *base = dyn_cast<DeclRefExpr>(ase->getBase()->IgnoreImpCasts());
+    if (!base)
+      return true;
+    uint32_t array_id = usr_id(base->getDecl());
+    if (!array_id) {
+      llvm::errs() << "relic: no USR for array " << base->getDecl()->getNameAsString() << "\n";
+      return true;
+    }
+
+    // The index expression node, we can find the const indexes by joining
+    // const_values(index_id, _), or exprs/decl_refs_var for a runtime one.
+    uint32_t index_id = node_id(ase->getIdx()->IgnoreImpCasts());
+    // Emit the array subscript expression.
+    uint32_t ase_id = emit_location_by_node_id(ase);
+    emit_expr_text(ase_id, ase);
+    writer.row(Rel::subscript_refs, ase_id, array_id, index_id, enc_func());
+    return true;
+  }
+
+  bool VisitBinaryOperator(BinaryOperator *bo) {
+    // Compound assignment (`g += x`, `g |= x`, ...)
+    if (bo->isCompoundAssignmentOp()) {
+      Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
+      Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
+      uint32_t lhs_id = emit_location_by_node_id(lhs);
+      uint32_t rhs_id = emit_location_by_node_id(rhs);
+      emit_expr_text(lhs_id, lhs);
+      emit_expr_text(rhs_id, rhs);
+      writer.row(Rel::modifies, lhs_id, rhs_id, bo->getOpcodeStr().str(), enc_func());
+      return true;
+    }
+
+    // Skip any binary operator that isn't a plain assignment (e.g `a && b`).
+    if (bo->getOpcode() != BO_Assign)
+      return true;
+
+    // Record the lhs and rhs of a plain assignment.
+    Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
+    Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
+    uint32_t lhs_id = emit_location_by_node_id(lhs);
+    uint32_t rhs_id = emit_location_by_node_id(rhs);
+    emit_expr_text(lhs_id, lhs);
+    emit_expr_text(rhs_id, rhs);
+    writer.row(Rel::assigns, lhs_id, rhs_id, enc_func());
+    return true;
+  }
+
+  bool VisitUnaryOperator(UnaryOperator *uo) {
+    // Skip anything that isn't an increment or decrement (e.g. `*p`, `&x`, `!b`),
+    // these get recorded in VisitStmt as exprs.
+    if (!uo->isIncrementDecrementOp())
+      return true;
+
+    Expr *operand = uo->getSubExpr()->IgnoreParenImpCasts(); // the lvalue modified
+    uint32_t operand_id = emit_location_by_node_id(operand);
+    emit_expr_text(operand_id, operand);
+    const char *kind = uo->isIncrementOp() ? "inc" : "dec";
+    writer.row(Rel::modifies, operand_id, 0, kind, enc_func());
+    return true;
+  }
+
+  bool VisitCStyleCastExpr(CStyleCastExpr *cast) {
+    uint32_t cast_id = node_id(cast);
+    uint32_t operand = node_id(cast->getSubExpr());
+    auto kind = cast->getCastKindName();
+    writer.row(Rel::casts, cast_id, kind, operand, 0);
+    emit_written_type(cast_id, cast->getTypeAsWritten());
+    return true;
+  }
+
+  // Conversions the compiler inserts, not written in the source (e.g. `long n = i`
+  // adds an int->long cast, `f(arr)` decays the array to a pointer).
+  bool VisitImplicitCastExpr(ImplicitCastExpr *cast) {
+    writer.row(Rel::casts, node_id(cast), cast->getCastKindName(), node_id(cast->getSubExpr()), 1);
+    return true;
+  }
+
+  // VisitInitListExpr walks an initializer list expression (e.g. `int arr[3] = {5, 6, 7}`
+  // or `struct S s = {.x = 1, .y = 2}`).
+  bool VisitInitListExpr(InitListExpr *ile) {
+    // If possible, walk the initializer list as was written (syntactic form).
+    if (InitListExpr *syn = ile->getSyntacticForm())
+      ile = syn;
+
+    QualType t = ile->getType();
+    bool is_record = t->isRecordType(); // struct/class/union
+    bool is_array = t->isArrayType();
+    if (!is_record && !is_array)
+      return true;
+
+    // Get id of the whole aggregate ({ … }) being initialized.
+    uint32_t agg_id = node_id(ile);
+    std::vector<FieldDecl *> fields;
+    if (is_record)
+      if (RecordDecl *rd = t->getAs<RecordType>()->getDecl())
+        fields.assign(rd->field_begin(), rd->field_end());
+
+    unsigned next_field = 0; // positional cursor into `fields`
+    int64_t next_index = 0;  // positional cursor for array elements
+    auto eval_index = [&](const Expr *ix) -> int64_t {
+      Expr::EvalResult res;
+      return ix && ix->EvaluateAsInt(res, ctx) ? res.Val.getInt().getExtValue() : 0;
+    };
+
+    for (unsigned i = 0; i < ile->getNumInits(); i++) {
+      Expr *init = ile->getInit(i);
+      if (!init || isa<ImplicitValueInitExpr>(init))
+        continue;
+
+      // designated initializers e.g. `struct S s = {.x = 1}` or `int arr[3] = {[2] = 5}`
+      if (auto *de = dyn_cast<DesignatedInitExpr>(init)) {
+        const DesignatedInitExpr::Designator *d = de->getDesignator(0);
+        uint32_t init_id = node_id(de->getInit());
+        if (is_record && d->isFieldDesignator()) {
+          // Filed initializer e.g. `struct S s = {.x = 1}`
+          FieldDecl *fd = d->getFieldDecl();
+          writer.row(Rel::field_inits, agg_id, init_id, usr_id(fd), i, 1);
+          next_field = fd->getFieldIndex() + 1;
+        } else if (is_array && d->isArrayDesignator()) {
+          // Array element initializer e.g. `int arr[3] = {[2] = 5}`
+          int64_t idx = eval_index(de->getArrayIndex(*d));
+          writer.row(Rel::element_inits, agg_id, init_id, idx, i, 1);
+          next_index = idx + 1;
+        } else if (is_array && d->isArrayRangeDesignator()) {
+          // A `[lo ... hi] = v` initializer, e.g. `int arr[5] = {[1 ... 3] = 7}`.
+          int64_t lo = eval_index(de->getArrayRangeStart(*d));
+          int64_t hi = eval_index(de->getArrayRangeEnd(*d));
+          // Set the whole range to the same value `v`.
+          for (int64_t idx = lo; idx <= hi; idx++)
+            writer.row(Rel::element_inits, agg_id, init_id, idx, i, 1);
+          next_index = hi + 1;
+        }
+      } else {
+        // positional initializers e.g. `struct S s = {1, 2}` or `int arr[3] = {5, 6}`
+        uint32_t init_id = node_id(init);
+        if (is_record && next_field < fields.size()) {
+          writer.row(Rel::field_inits, agg_id, init_id, usr_id(fields[next_field]), i, 0);
+          next_field++;
+        } else if (is_array) {
+          writer.row(Rel::element_inits, agg_id, init_id, next_index, i, 0);
+          next_index++;
+        }
+      }
+    }
+
+    return true;
+  }
+
+private:
+  // The enclosing function's id (0 outside any function).
+  uint32_t enc_func() const { return current_function_id; }
+
+  void emit_cfg(const FunctionDecl *fd) {
+    if (!fd || !fd->hasBody() || !fd->isThisDeclarationADefinition())
+      return;
+
+    std::unique_ptr<clang::CFG> cfg = clang::CFG::buildCFG(fd, fd->getBody(), &ctx, clang::CFG::BuildOptions());
+    if (!cfg)
+      return;
+
+    for (const auto &block : *cfg) {
+      uint32_t prev_id = 0;
+      for (const auto &elem : *block) {
+        if (const auto stmt_elem = elem.getAs<clang::CFGStmt>()) {
+          const Stmt *stmt = stmt_elem->getStmt();
+          if (stmt) {
+            auto id = node_id(stmt);
+            if (prev_id != 0)
+              writer.row(Rel::cfg_edge, prev_id, id, enc_func());
+            prev_id = id;
+          }
+        }
+      }
+      // block -> block: the block's last statement flows to the first
+      // statement of each successor block.
+      if (prev_id != 0) {
+        for (const CFGBlock *succ : block->succs()) {
+          if (!succ)
+            continue;
+          // See through empty blocks (loop back-edges).
+          std::set<const CFGBlock *> visited;
+          std::vector<uint32_t> targets;
+          collect_block_entries(succ, visited, targets);
+          for (uint32_t target : targets)
+            writer.row(Rel::cfg_edge, prev_id, target, enc_func());
+        }
+      }
+    }
+  }
+
+  void collect_block_entries(const CFGBlock *b, std::set<const CFGBlock *> &visited, std::vector<uint32_t> &out) {
+    // break cycles
+    if (!b || !visited.insert(b).second)
+      return;
+    uint32_t id = block_first_stmt_id(b);
+    if (id != 0)
+      out.push_back(id);
+    else
+      for (const CFGBlock *succ : b->succs())
+        collect_block_entries(succ, visited, out);
+  }
+
+  uint32_t block_first_stmt_id(const CFGBlock *b) {
+    for (const auto &elem : *b) {
+      if (const auto stmt_elem = elem.getAs<clang::CFGStmt>()) {
+        const Stmt *stmt = stmt_elem->getStmt();
+        if (stmt)
+          return node_id(stmt);
+      }
+    }
+    return 0;
+  }
+
+  // Tag a control statement's semantically-named children (init/cond/then/else/
+  // body/inc), this helps a query find the condition of an if-statement, or
+  // the body of a loop, without having to traverse the AST and guess which
+  // child is which.
+  void emit_stmt_roles(Stmt *s, uint32_t parent_id, uint32_t enc) {
+    auto role = [&](const char *r, const Stmt *child) {
+      if (child)
+        writer.row(Rel::stmt_role, parent_id, node_id(child), r, enc);
+    };
+    if (auto *is = dyn_cast<IfStmt>(s)) {
+      role("init", is->getInit());
+      role("cond", is->getCond());
+      role("then", is->getThen());
+      role("else", is->getElse());
+    } else if (auto *ws = dyn_cast<WhileStmt>(s)) {
+      role("cond", ws->getCond());
+      role("body", ws->getBody());
+    } else if (auto *ds = dyn_cast<DoStmt>(s)) {
+      role("cond", ds->getCond());
+      role("body", ds->getBody());
+    } else if (auto *fs = dyn_cast<ForStmt>(s)) {
+      role("init", fs->getInit());
+      role("cond", fs->getCond());
+      role("inc", fs->getInc());
+      role("body", fs->getBody());
+    } else if (auto *rf = dyn_cast<CXXForRangeStmt>(s)) {
+      role("body", rf->getBody());
+    } else if (auto *sw = dyn_cast<SwitchStmt>(s)) {
+      role("init", sw->getInit());
+      role("cond", sw->getCond());
+      role("body", sw->getBody());
+    }
+  }
+
+  void emit_jumpinfo(Stmt *s, uint32_t stmt_id, uint32_t enc) {
+    const Stmt *target = nullptr;
+    std::string label;
+    if (auto *gs = dyn_cast<GotoStmt>(s)) {
+      // `goto` label is available right away.
+      target = gs->getLabel() ? gs->getLabel()->getStmt() : nullptr;
+      if (gs->getLabel())
+        label = gs->getLabel()->getName().str();
+    } else if (isa<BreakStmt>(s)) {
+      // `break` jumps to the nearest enclosing loop or switch.
+      target = loops_switches.empty() ? nullptr : loops_switches.back();
+    } else if (isa<ContinueStmt>(s)) {
+      // `continue` jumps to the nearest enclosing loop, not switch.
+      target = nearest_loop();
+    } else {
+      return;
+    }
+    if (target)
+      writer.row(Rel::jump, stmt_id, flatten_ws(label), node_id(target), enc);
+  }
+
+  const Stmt *nearest_loop() {
+    for (auto it = loops_switches.rbegin(); it != loops_switches.rend(); ++it)
+      if (!isa<SwitchStmt>(*it))
+        return *it;
+    return nullptr;
+  }
+
+  // True when `vrd` is a parameter of a function prototype (or of a non-function,
+  // like `void (*fp)(int x)`). Such parameters are re-declared in the definition,
+  // so VisitVarDecl skips them to record each parameter once, from the definition.
+  // False for non-parameters and for the parameters of a function definition.
+  static bool skip_prototype_param(const VarDecl *vrd) {
+    const auto *p = dyn_cast<ParmVarDecl>(vrd);
+    if (!p)
+      return false; // not a parameter
+    const auto *fd = dyn_cast_or_null<FunctionDecl>(p->getDeclContext());
+    return !fd || !fd->isThisDeclarationADefinition();
+  }
+
+  // Map a string key to a stable id so the same key always yields the same id.
+  uint32_t label(const std::string &key) { return writer.label(key); }
+
+  // Fresh id for a one-off AST node, e.g., an expression, statement, or declaration
+  // site. Keyed on the node pointer so every visit of the same node returns
+  // the same id.
+  template <class Node> uint32_t node_id(const Node *n) {
+    auto it = node_ids.find(n);
+    if (it != node_ids.end())
+      return it->second;
+    uint32_t id = writer.fresh_id();
+    node_ids[n] = id;
+    return id;
+  }
+
+  // Map a declaration to an ID that is stable across translation units.
+  uint32_t usr_id(const Decl *d) {
+    if (const auto *p = dyn_cast<ParmVarDecl>(d))
+      d = canonical_param(p);
+    llvm::SmallString<128> usr;
+    if (index::generateUSRForDecl(d, usr)) {
+      // An unnamed parameter in the first prototype has no USR. Its position
+      // still identifies the same parameter in a later definition and its uses.
+      if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
+        if (const auto *fd = dyn_cast_or_null<FunctionDecl>(param->getDeclContext())) {
+          if (uint32_t owner = usr_id(fd->getCanonicalDecl()))
+            return label("param:" + std::to_string(owner) + ":" + std::to_string(param->getFunctionScopeIndex()));
+        }
+      }
+      return 0;
+    }
+    return label("usr:" + usr.str().str());
+  }
+
+  // Map a type's USR as a type id, stable across translation units.
+  // Returns 0 (the null id) when the type has no USR.
+  uint32_t type_id(QualType qt) {
+    if (qt.isNull())
+      return 0;
+    auto canonical = qt.getCanonicalType();
+    llvm::SmallString<128> usr;
+    if (index::generateUSRForType(canonical, ctx, usr))
+      return 0;
+    return label("type:" + usr.str().str());
+  }
+
+  // Record a node's source span under an already-known id (e.g. a usr).
+  template <class Node> void emit_location(uint32_t id, const Node *n) {
+    ::emit_location(writer, ctx.getSourceManager(), id, n->getBeginLoc(), n->getEndLoc());
+  }
+
+  // Used with expression node to mint an id, record its source span, and
+  // return the id.
+  uint32_t emit_location_by_node_id(Expr *e) {
+    uint32_t id = node_id(e);
+    emit_location(id, e);
+    return id;
+  }
+
+  // Write an expression's source text, flattened to a single line, under an
+  // already created id.
+  void emit_expr_text(uint32_t id, Expr *e) {
+    SourceManager &sm = ctx.getSourceManager();
+    llvm::StringRef raw =
+        Lexer::getSourceText(CharSourceRange::getTokenRange(e->getSourceRange()), sm, ctx.getLangOpts());
+    // A subexpression inside a macro need not correspond to a contiguous
+    // source range. Prefer the argument as written when the macro wraps it
+    // in parentheses. Otherwise print the AST with the arguments substituted.
+    std::string expanded;
+    if (raw.empty() && (e->getBeginLoc().isMacroID() || e->getEndLoc().isMacroID())) {
+      Expr *inner = e->IgnoreParens();
+      if (inner != e && sm.isMacroArgExpansion(inner->getBeginLoc()))
+        raw = Lexer::getSourceText(CharSourceRange::getTokenRange(inner->getSourceRange()), sm, ctx.getLangOpts());
+      if (raw.empty()) {
+        llvm::raw_string_ostream out(expanded);
+        e->printPretty(out, nullptr, ctx.getPrintingPolicy());
+        raw = expanded;
+      }
+    }
+    if (raw.empty())
+      return;
+
+    // .facts are tab-separated, one row per line, so we need to flatten any
+    // tab/newline.
+    writer.row(Rel::expr_text, id, flatten_ws(raw), enc_func());
+  }
+
+  // Fold a constant expression into a string
+  void emit_const_value(uint32_t id, Expr *e) {
+    if (auto *sl = dyn_cast<StringLiteral>(e)) {
+      std::string content;
+      if (sl->getCharByteWidth() == 1) {
+        content = sl->getString().str();
+      } else {
+        for (unsigned i = 0; i < sl->getLength(); i++) {
+          uint32_t cu = sl->getCodeUnit(i);
+          content.push_back(cu < 0x80 ? static_cast<char>(cu) : '?');
+        }
+      }
+      writer.row(Rel::const_values, id, flatten_ws(content), enc_func());
+      return;
+    }
+
+    QualType t = e->getType();
+    if (t.isNull())
+      return;
+    // C headers commonly define NULL as ((void *)0). Preserve the value
+    // on that pointer expression so it joins directly to the assignment.
+    if (t->isPointerType() || t->isNullPtrType()) {
+      if (e->isNullPointerConstant(ctx, Expr::NPC_ValueDependentIsNotNull))
+        writer.row(Rel::const_values, id, "0", enc_func());
+      return;
+    }
+    if (!t->isIntegralOrEnumerationType() && !t->isRealFloatingType())
+      return;
+
+    Expr::EvalResult res;
+    if (e->EvaluateAsRValue(res, ctx)) {
+      llvm::SmallString<32> buf;
+      if (res.Val.isInt())
+        res.Val.getInt().toString(buf, 10);
+      else if (res.Val.isFloat())
+        res.Val.getFloat().toString(buf);
+      else
+        return;
+      writer.row(Rel::const_values, id, std::string(buf.str()), enc_func());
+    }
+  }
+
+  uint32_t emit_type(QualType qt) {
+    if (qt.isNull())
+      return 0;
+    qt = qt.getCanonicalType();
+    auto id = type_id(qt);
+    if (!id)
+      return 0;
+
+    // If this type carries top-level qualifier (e.g. `const int`), emit the
+    // base type and link it to the derived type so we can see this qualified
+    // type is const applied to that bare type.
+    if (qt.hasLocalQualifiers()) {
+      if (uint32_t base_id = emit_type(qt.getUnqualifiedType()))
+        writer.row(Rel::derived_types, id, qt.getQualifiers().getAsString(), base_id);
+    }
+
+    // Pointer types (e.g. `int *`, `char **`) are derived from their pointee type,
+    // so emit the pointee type and link it to the pointer type.
+    auto ptype = qt->getPointeeType();
+    if (!ptype.isNull()) {
+      // Emit type so the pointee gets its own `types` node, and
+      // recurses so `char **` fully decomposes.
+      auto element_id = emit_type(ptype);
+      if (element_id)
+        writer.row(Rel::derived_types, id, type_kind(qt), element_id);
+      // Write pointer size
+      auto sz = ctx.getTypeSizeInCharsIfKnown(qt);
+      int64_t size = sz ? sz->getQuantity() : 0; // 0 for void / incomplete
+      int64_t align = sz ? ctx.getTypeAlignInChars(qt).getQuantity() : 0;
+      writer.row(Rel::pointer_sizes, id, size, align);
+    }
+
+    // Array types (e.g. `int[3]`, `char[]`) are derived from their element type,
+    // so emit the element type and link it to the array type.
+    if (auto atype = ctx.getAsArrayType(qt)) {
+      auto element_id = emit_type(atype->getElementType());
+      if (element_id)
+        writer.row(Rel::derived_types, id, type_kind(qt), element_id);
+      // Get array size if known
+      if (auto const_array = dyn_cast<ConstantArrayType>(atype)) {
+        auto sz = ctx.getTypeSizeInCharsIfKnown(qt);
+        int64_t size = sz ? sz->getQuantity() : 0; // 0 for void / incomplete
+        int64_t align = sz ? ctx.getTypeAlignInChars(qt).getQuantity() : 0;
+        writer.row(Rel::array_sizes, id, const_array->getSize().getZExtValue(), size, align);
+      }
+    }
+
+    // Builtin types (e.g. `int`, `char`, `void`)
+    if (const BuiltinType *bt = qt->getAs<BuiltinType>()) {
+      auto sz = ctx.getTypeSizeInCharsIfKnown(qt);
+      int64_t size = sz ? sz->getQuantity() : 0; // 0 for void / incomplete
+      int64_t align = sz ? ctx.getTypeAlignInChars(qt).getQuantity() : 0;
+      writer.row(Rel::builtin_types, id, builtin_kind(bt), size, type_sign(qt), align);
+    }
+
+    // User-defined types (struct/class/union/enum)
+    if (auto decl_type = qt->getAsTagDecl()) {
+      writer.row(Rel::user_types, id, decl_kind(qt));
+      if (auto sz = ctx.getTypeSizeInCharsIfKnown(qt))
+        writer.row(Rel::user_type_sizes, id, sz->getQuantity(), ctx.getTypeAlignInChars(qt).getQuantity());
+    }
+
+    // Function types (e.g. `int(int, char)`, `void()`)
+    if (qt->isFunctionType()) {
+      if (auto ft = qt->getAs<FunctionType>()) {
+        auto ret_id = emit_type(ft->getReturnType());
+        if (ret_id)
+          writer.row(Rel::func_ret_types, id, ret_id);
+        if (auto fpt = dyn_cast<FunctionProtoType>(ft)) {
+          unsigned i = 0;
+          for (QualType param : fpt->getParamTypes()) {
+            auto param_id = emit_type(param);
+            if (param_id)
+              writer.row(Rel::func_param_types, id, i, param_id);
+            i++;
+          }
+        }
+      }
+    }
+
+    writer.row(Rel::types, id, flatten_ws(qt.getAsString()));
+    return id;
+  }
+
+  // Record an as-written type spelling, but only when it differs from the canonical
+  // type, i.e. a typedef/nickname was actually used.
+  void emit_written_type(uint32_t id, QualType qt) {
+    if (qt.isNull())
+      return;
+    std::string written = flatten_ws(qt.getAsString());
+    if (written != flatten_ws(qt.getCanonicalType().getAsString()))
+      writer.row(Rel::written_type, id, written);
+  }
+
+  // Emit each source-written attribute on a declaration.
+  void emit_attr(uint32_t id, const Attr *a) {
+    if (a->isImplicit())
+      return;
+    const IdentifierInfo *name = a->getAttrName();
+    if (!name)
+      return;
+
+    llvm::StringRef text =
+        Lexer::getSourceText(CharSourceRange::getTokenRange(a->getRange()), ctx.getSourceManager(), ctx.getLangOpts());
+    uint32_t attr_id = node_id(a);
+    writer.row(Rel::attributes, attr_id, id, name->getName().str(), flatten_ws(text));
+
+    // Split the parenthesized argument list (e.g. __attribute__((format(printf, 2, 3))))
+    // into one row per top-level argument.
+    size_t open = text.find('(');
+    if (open == llvm::StringRef::npos)
+      return;
+    int depth = 0;
+    size_t start = open + 1;
+    unsigned pos = 0;
+    auto emit_arg = [&](llvm::StringRef s) {
+      s = s.trim();
+      if (!s.empty())
+        writer.row(Rel::attribute_args, attr_id, pos++, flatten_ws(s));
+    };
+
+    for (size_t i = open; i < text.size(); i++) {
+      char c = text[i];
+      if (c == '(') {
+        if (++depth == 1)
+          start = i + 1;
+      } else if (c == ',' && depth == 1) {
+        emit_arg(text.slice(start, i));
+        start = i + 1;
+      } else if (c == ')') {
+        if (--depth == 0) {
+          emit_arg(text.slice(start, i));
+          break;
+        }
+      }
+    }
+  }
+
+  void emit_attributes(uint32_t id, const Decl *d) {
+    if (!d->hasAttrs())
+      return;
+    for (const Attr *a : d->attrs())
+      emit_attr(id, a);
+  }
+
+  // Link a declaration's documentation comment (if any) to the entity it documents.
+  void emit_comment_binding(uint32_t entity_id, const Decl *d) {
+    const RawComment *rc = ctx.getRawCommentForAnyRedecl(d);
+    if (!rc)
+      return;
+    uint32_t cid = loc_key_id(writer, ctx.getSourceManager(), "comment", rc->getBeginLoc());
+    if (cid)
+      writer.row(Rel::comment_binding, cid, entity_id);
+  }
+
+  // What makes two walks of a declaration "the same one", for the dedup gate.
+  // Empty means do not gate.
+  //
+  // Three parts, each earning its place:
+  //   kind  what sort of declaration, so two different ones written at the
+  //         same spot by one macro cannot collide.
+  //   usr   the entity, when it has a name. A prototype and its definition
+  //         share one, so this alone would let the first prototype seen
+  //         suppress the definition.
+  //   loc   which declaration of that entity this is, so prototype and
+  //         definition stay apart. Also the whole identity for the unnamed
+  //         kinds, like a static assertion.
+  //   hash  what the declaration actually says. Two files that include a
+  //         header under different -D flags parse different code from the same
+  //         line; without this the first one seen would silently win. ODRHash
+  //         is computed from contents, so two passes over the same text agree.
+  std::string decl_key(const Decl *d) {
+    ODRHash hash;
+    const char *kind;
+    if (const auto *fd = dyn_cast<FunctionDecl>(d)) {
+      kind = "fn";
+      hash.AddFunctionDecl(fd);
+    } else if (const auto *vd = dyn_cast<VarDecl>(d)) {
+      if (isa<ParmVarDecl>(vd) || !vd->hasGlobalStorage())
+        return "";
+      kind = "var";
+      hash.AddQualType(vd->getType());
+      if (vd->hasInit())
+        hash.AddStmt(vd->getInit());
+    } else if (const auto *rd = dyn_cast<RecordDecl>(d)) {
+      // A struct carries expressions in its field types: `BYTE b[MAX_SIZE]` is
+      // an array bound, and a macro like MAX_SIZE expands to thousands of
+      // nodes. A forward declaration holds nothing, so leave it alone.
+      if (!rd->isCompleteDefinition())
+        return "";
+      kind = "record";
+      hash.AddRecordDecl(rd);
+    } else if (const auto *ed = dyn_cast<EnumDecl>(d)) {
+      if (!ed->isCompleteDefinition())
+        return "";
+      kind = "enum";
+      hash.AddEnumDecl(ed);
+    } else if (const auto *td = dyn_cast<TypedefNameDecl>(d)) {
+      kind = "typedef";
+      hash.AddQualType(td->getUnderlyingType());
+    } else if (const auto *sa = dyn_cast<StaticAssertDecl>(d)) {
+      // `_Static_assert(cond, "...")` holds a whole expression and has no name
+      // at all, so it is keyed on where it is written and what it asserts.
+      kind = "assert";
+      hash.AddStmt(sa->getAssertExpr());
+    } else if (const auto *cd = dyn_cast<ConceptDecl>(d)) {
+      kind = "concept";
+      hash.AddStmt(cd->getConstraintExpr());
+    } else if (const auto *fa = dyn_cast<FileScopeAsmDecl>(d)) {
+      kind = "asm";
+      hash.AddStmt(fa->getAsmStringExpr());
+    } else {
+      return "";
+    }
+
+    // Named declarations add their entity; the unnamed ones rely on kind + loc.
+    llvm::SmallString<128> usr;
+    if (const auto *nd = dyn_cast<NamedDecl>(d))
+      index::generateUSRForDecl(nd, usr);
+
+    SourceManager &sm = ctx.getSourceManager();
+    PresumedLoc pl = sm.getPresumedLoc(d->getLocation());
+    if (pl.isInvalid())
+      return "";
+    // Absolute and normalized, like emit_location: each translation unit is
+    // compiled from its own directory, so the same header can be spelled
+    // differently in each, and two spellings of one path would never match.
+    llvm::SmallString<256> path(pl.getFilename());
+    sm.getFileManager().makeAbsolutePath(path);
+    std::string where = std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
+                        std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
+    return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash());
+  }
+
+  ASTContext &ctx;
+  FactWriter &writer;
+  const FunctionDecl *current_function = nullptr;
+  const Stmt *current_block = nullptr;
+  uint32_t current_function_id = 0;
+  std::unordered_map<const void *, uint32_t> node_ids;
+  std::vector<const Stmt *> loops_switches;
+};

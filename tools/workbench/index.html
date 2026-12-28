@@ -1,0 +1,1882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>relic workbench</title>
+<style>
+:root {
+  --bg: #14171c; --panel: #1b1f27; --panel2: #171b22; --border: #2a3040;
+  --text: #d5dae3; --dim: #8a93a3; --accent: #61afef; --err: #e06c75;
+  --ok: #98c379; --warn: #e5c07b;
+  --mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 13px/1.45 system-ui, sans-serif;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+header {
+  display: flex; align-items: center; gap: 10px; padding: 6px 12px;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  flex: none;
+}
+header h1 { font-size: 14px; margin: 0 8px 0 0; font-weight: 600; }
+header h1 span { color: var(--accent); }
+header label { color: var(--dim); display: flex; align-items: center; gap: 4px; }
+select, button {
+  background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer;
+}
+button:hover { border-color: var(--accent); }
+button.primary { background: #2b4a6b; border-color: #3a6ea5; }
+#status { margin-left: auto; color: var(--dim); max-width: 40%; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+#status.err { color: var(--err); }
+#status.ok { color: var(--ok); }
+
+main { flex: 1; display: flex; min-height: 0; }
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#srcPane { flex: 0 0 var(--source-width, 30%); }
+#workPane { flex: 1 1 auto; }
+#graphPane { flex: 0 0 var(--graph-width, 30%); position: relative; }
+#graphPane.collapsed { flex: 0 0 34px; min-width: 34px; }
+#mainLayout.graphCollapsed #graphResize { display: none; }
+.paneResize { flex: 0 0 9px; cursor: col-resize; touch-action: none;
+  background: var(--panel2); border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border); display: grid; place-items: center; }
+.paneResize::before { content: ""; width: 3px; height: 38px;
+  border-radius: 3px; background: var(--dim); }
+.paneResize:hover::before, .paneResize:focus-visible::before { background: var(--accent); }
+#graphPane.collapsed .paneTitle { height: 100%; flex-direction: column;
+  padding: 6px 3px; gap: 10px; }
+#graphPane.collapsed .graphLabel { writing-mode: vertical-rl; }
+#graphPane.collapsed .hint, #graphPane.collapsed #fitBtn,
+#graphPane.collapsed #graph, #graphPane.collapsed #legend,
+#graphPane.collapsed #inspector { display: none; }
+#graphToggle { padding: 2px 5px; line-height: 1; font-size: 16px; }
+.paneTitle {
+  position: relative; z-index: 2;   /* stay clickable above the absolute canvas */
+  flex: none; padding: 4px 10px; color: var(--dim); font-size: 11px;
+  text-transform: uppercase; letter-spacing: .08em;
+  background: var(--panel2); border-bottom: 1px solid var(--border);
+  display: flex; gap: 8px; align-items: center;
+}
+.paneTitle .hint { text-transform: none; letter-spacing: 0; margin-left: auto; }
+
+.editor { position: relative; flex: 1; min-height: 0; }
+.editor pre, .editor textarea {
+  position: absolute; inset: 0 0 0 44px; margin: 0; padding: 8px 10px;
+  font: 12.5px/1.5 var(--mono); tab-size: 4; white-space: pre;
+  border: 0; overflow: auto; background: transparent;
+}
+#srcGutter {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 44px;
+  padding: 8px 6px 8px 0; font: 12.5px/1.5 var(--mono);
+  color: #566073; background: var(--panel2); border-right: 1px solid var(--border);
+  text-align: right; white-space: pre; overflow: hidden; user-select: none;
+}
+.editor pre { color: transparent; z-index: 0; pointer-events: none; overflow: hidden; }
+.editor textarea {
+  color: var(--text); caret-color: #fff; resize: none; outline: none; z-index: 1;
+}
+.editor pre mark { color: transparent; border-radius: 2px; }
+mark.mk-res { background: rgba(229, 192, 123, .30); }
+mark.mk-sel { background: rgba(97, 175, 239, .40); }
+
+#graph { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+#legend {
+  position: absolute; top: 30px; right: 8px; display: flex; flex-direction: column;
+  gap: 2px; background: rgba(23,27,34,.92); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; max-height: 60%; overflow: auto; font-size: 11px;
+}
+.chip { display: flex; align-items: center; gap: 6px; cursor: pointer; color: var(--text);
+  user-select: none; padding: 1px 2px; border-radius: 3px; }
+.chip:hover { background: #232936; }
+.chip.off { opacity: .35; }
+.chip i { width: 10px; height: 10px; border-radius: 2px; flex: none; }
+.chip small { color: var(--dim); margin-left: auto; padding-left: 8px; }
+#tooltip {
+  position: fixed; pointer-events: none; background: #10131a; border: 1px solid var(--border);
+  border-radius: 5px; padding: 6px 9px; font-size: 12px; z-index: 50; display: none;
+  max-width: 340px; box-shadow: 0 4px 16px rgba(0,0,0,.5);
+}
+#tooltip .k { color: var(--dim); }
+#tooltip code { font-family: var(--mono); color: var(--warn); }
+#inspector {
+  position: absolute; left: 0; right: 0; bottom: 0; max-height: 38%;
+  background: rgba(23,27,34,.96); border-top: 1px solid var(--border);
+  overflow: auto; padding: 8px 10px; display: none; font-size: 12px;
+}
+#inspector h4 { margin: 0 0 4px; font-size: 12px; }
+#inspector .facts { font-family: var(--mono); font-size: 11.5px; line-height: 1.6; }
+#inspector .rel { color: var(--dim); }
+#inspector .close { float: right; cursor: pointer; color: var(--dim); }
+#inspector .close:hover { color: var(--text); }
+
+#tabs { display: flex; gap: 0; background: var(--panel2); border-bottom: 1px solid var(--border); flex: none; }
+#tabs div {
+  padding: 6px 14px; cursor: pointer; color: var(--dim); border-bottom: 2px solid transparent;
+}
+#tabs div.active { color: var(--text); border-bottom-color: var(--accent); }
+.tabPane { flex: 1; min-height: 0; display: none; flex-direction: column; }
+.tabPane.active { display: flex; }
+.qEditor { flex: 0 0 38%; display: flex; flex-direction: column; min-height: 110px; }
+.editorResize { flex: 0 0 9px; cursor: row-resize; background: var(--panel2);
+  border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  touch-action: none; display: grid; place-items: center; }
+.editorResize::before { content: ""; width: 38px; height: 3px; border-radius: 3px; background: var(--dim); }
+.editorResize:hover::before { background: var(--accent); }
+.queryCode { position: relative; flex: 1; min-height: 0; }
+.queryCode pre, .queryCode textarea { position: absolute; inset: 0; margin: 0;
+  padding: 8px 10px; font: 12.5px/1.5 var(--mono); tab-size: 4; white-space: pre;
+  overflow: auto; border: 0; background: transparent; }
+.queryCode pre { color: transparent; pointer-events: none; }
+.queryCode textarea { width: 100%; height: 100%; color: var(--text); caret-color: #fff;
+  resize: none; outline: none; }
+.queryCode mark { color: transparent; background: rgba(229, 192, 123, .42);
+  border-radius: 2px; }
+.debugCode pre, .debugCode textarea { left: 44px; width: calc(100% - 44px); }
+.debugGutter { position: absolute; left: 0; top: 0; bottom: 0; width: 44px;
+  overflow: hidden; padding: 8px 0; background: var(--panel2);
+  border-right: 1px solid var(--border); font: 12.5px/1.5 var(--mono); }
+.debugLine { display: block; width: 100%; padding: 0 5px 0 0; border: 0;
+  border-radius: 0; background: transparent; color: var(--dim);
+  text-align: right; font: inherit; line-height: inherit; cursor: default; }
+.debugLine.available { cursor: pointer; }
+.debugLine.available:hover { background: #303845; color: var(--text); }
+.debugLine.active { background: #27394b; color: var(--accent); }
+.debugLine.breakpoint::before { content: "●"; float: left; margin-left: 5px; color: var(--err); }
+.qBar { flex: none; display: flex; gap: 8px; padding: 5px 10px; align-items: center;
+  background: var(--panel2); border-top: 1px solid var(--border); }
+.qBar .note { color: var(--dim); font-size: 11px; }
+#querySearch { width: 145px; min-width: 90px; background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px; padding: 3px 8px; font: inherit; }
+#queryPicker { flex: 1; min-width: 0; }
+.results { flex: 1; overflow: auto; padding: 8px 10px; }
+.console { font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap;
+  color: var(--err); background: #20161a; border: 1px solid #4a2c33;
+  border-radius: 4px; padding: 6px 8px; margin-bottom: 8px; }
+.console.warn { color: var(--warn); background: #211d14; border-color: #4a412c; }
+table.rel { border-collapse: collapse; margin: 4px 0 14px; font-family: var(--mono); font-size: 12px; }
+table.rel th, table.rel td {
+  border: 1px solid var(--border); padding: 2px 9px; text-align: left; white-space: nowrap;
+  max-width: 300px; overflow: hidden; text-overflow: ellipsis;
+}
+table.rel th { background: var(--panel2); color: var(--dim); font-weight: 500; }
+table.rel tr:hover td { background: #212734; }
+.idlink { color: var(--accent); cursor: pointer; text-decoration: none; }
+.idlink:hover { text-decoration: underline; }
+.results h4 { margin: 8px 0 2px; font-size: 12.5px; }
+.results h4 small { color: var(--dim); font-weight: 400; }
+
+.dies { color: var(--err); font-size: 11px; font-weight: 600; flex: none; }
+.flowTables { position: relative; display: flex; flex-direction: column; }
+.flowPanel { width: 100%; padding: 8px; border: 1px solid var(--border);
+  border-radius: 5px; overflow-x: auto; }
+.flowPanel.active { border-color: var(--accent); }
+.flowPanel h5 { margin: 0 0 4px; color: var(--text); font-size: 12px; }
+.flowPanel table { margin-bottom: 4px; }
+.flowGap { height: 64px; flex: none; }
+.flowLinks { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+.flowFocus { background: rgba(97, 175, 239, .18); outline: 1px solid rgba(97, 175, 239, .55); }
+#tab-trace > .qBar { flex-wrap: wrap; }
+.debugControls button { min-width: 30px; font-size: 15px; line-height: 1; }
+
+.astTree { font-family: var(--mono); font-size: 12px; }
+.astTree details { margin-left: 14px; border-left: 1px solid var(--border); padding-left: 8px; }
+.astTree .astRow { padding: 3px 5px; border-radius: 3px; cursor: pointer; overflow-wrap: anywhere; }
+.astTree .astRow:hover { background: #293241; }
+.astTree .astLeaf { margin-left: 14px; }
+.astTree .astKind { color: var(--accent); }
+.astTree .astIndex { color: var(--dim); }
+.astTree .astRole { color: var(--warn); }
+.astTree .astText { color: var(--text); }
+.astTree .astHint { color: var(--dim); font-family: system-ui, sans-serif; }
+.astTree .astLoc { color: var(--dim); font-size: 11px; }
+kbd { background: var(--panel2); border: 1px solid var(--border); border-radius: 3px;
+  padding: 0 4px; font-family: var(--mono); font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>relic</span> workbench</h1>
+  <label>lang <select id="lang"><option value="c">C</option><option value="cpp">C++</option></select></label>
+  <label><input type="checkbox" id="useStdlib" checked> stdlib</label>
+  <label><input type="checkbox" id="auto" checked> auto-run</label>
+  <button class="primary" id="extractBtn">Extract</button>
+  <span id="status">ready</span>
+</header>
+<main id="mainLayout">
+  <div class="pane" id="srcPane">
+    <div class="paneTitle">source <span class="hint">Ctrl+click a token to find its node</span></div>
+    <div class="editor">
+      <div id="srcGutter"></div>
+      <pre id="srcHl"></pre>
+      <textarea id="src" spellcheck="false" wrap="off"></textarea>
+    </div>
+  </div>
+
+  <div class="paneResize" id="sourceResize" role="separator" tabindex="0"
+    aria-orientation="vertical" aria-label="Resize source and middle panes"
+    title="Drag to resize Source and Query"></div>
+
+  <div class="pane" id="workPane">
+    <div id="tabs">
+      <div data-tab="query" class="active">Query</div>
+      <div data-tab="trace">Debug</div>
+      <div data-tab="ast">AST</div>
+      <div data-tab="facts">Facts</div>
+    </div>
+
+    <div class="tabPane active" id="tab-query">
+      <div class="qEditor">
+        <div class="queryCode">
+          <pre id="qHl" aria-hidden="true"></pre>
+          <textarea id="qEd" spellcheck="false" wrap="off"></textarea>
+        </div>
+        <div class="qBar">
+          <input id="querySearch" type="search" placeholder="Search by name…" aria-label="Search queries by name">
+          <select id="queryPicker" aria-label="Choose a query"><option value="">Choose a query…</option></select>
+        </div>
+        <div class="qBar">
+          <button class="primary" id="runBtn">Run</button>
+          <span class="note">stdlib auto-included. <kbd>Ctrl+Enter</kbd> runs. Result ids light up graph + source.</span>
+        </div>
+      </div>
+      <div class="editorResize" role="separator" aria-orientation="horizontal" aria-label="Resize query editor vertically" title="Drag to resize the query editor"></div>
+      <div class="results" id="qOut"><div class="note" style="color:var(--dim)">no results yet</div></div>
+    </div>
+
+    <div class="tabPane" id="tab-trace">
+      <div class="qEditor">
+        <div class="qBar" style="border-top:0">
+          <select id="debugRules" style="flex:1;min-width:0" aria-label="Choose a rule from the query"><option value="">Choose a rule…</option></select>
+          <button id="debugRefresh" title="Read rules from the Debug editor">Refresh rules</button>
+        </div>
+        <div class="queryCode debugCode">
+          <div class="debugGutter" id="trGutter" aria-label="Debug editor line numbers"></div>
+          <pre id="trHl" aria-hidden="true"></pre>
+          <textarea id="trEd" spellcheck="false" wrap="off"></textarea>
+        </div>
+      </div>
+      <div class="editorResize" role="separator" aria-orientation="horizontal" aria-label="Resize trace editor vertically" title="Drag to resize the trace editor"></div>
+      <div class="qBar debugControls" style="border-top:0;border-bottom:1px solid var(--border)">
+        <button id="debugRestart" disabled title="Restart: return to the first condition" aria-label="Restart debugging">↻</button>
+        <button id="debugPrev" disabled title="Step back one condition" aria-label="Step back">⏮</button>
+        <span class="note" id="debugPosition">No trace yet</span>
+        <button id="debugNext" disabled title="Step forward one condition" aria-label="Step forward">⏭</button>
+        <button class="primary" id="debugContinue" title="Start debugging" aria-label="Start debugging">▶</button>
+        <label class="note" title="Pause where the first condition removes all bindings"><input type="checkbox" id="debugPauseEmpty" checked> Stop on empty</label>
+      </div>
+      <div class="results" id="trOut"><div style="color:var(--dim)">Choose a rule, set breakpoints, then press ▶.</div></div>
+    </div>
+
+    <div class="tabPane" id="tab-facts">
+      <div class="qBar" style="border-top:0;border-bottom:1px solid var(--border)">
+        <select id="factRel"></select>
+        <span class="note" id="factCount"></span>
+      </div>
+      <div class="results" id="factsOut"></div>
+    </div>
+
+    <div class="tabPane" id="tab-ast">
+      <div class="qBar" style="border-top:0;border-bottom:1px solid var(--border)">
+        <button id="astExpand">Expand all</button>
+        <button id="astCollapse">Collapse all</button>
+        <span class="note">[0], [1], etc. show child positions. Click a node to highlight its source.</span>
+      </div>
+      <div class="results astTree" id="astOut">Extract source to see its function bodies.</div>
+    </div>
+
+  </div>
+
+  <div class="paneResize" id="graphResize" role="separator" tabindex="0"
+    aria-orientation="vertical" aria-label="Resize middle and graph panes"
+    title="Drag to resize Query and Graph"></div>
+
+  <div class="pane" id="graphPane">
+    <div class="paneTitle"><button id="graphToggle" title="Collapse graph" aria-label="Collapse graph" aria-controls="graph" aria-expanded="true">⟩</button>
+      <span class="graphLabel">graph</span><span class="hint">drag nodes, wheel zoom, click to inspect</span>
+      <button id="fitBtn" style="margin-left:8px">fit</button></div>
+    <canvas id="graph"></canvas>
+    <div id="legend"></div>
+    <div id="inspector"></div>
+  </div>
+</main>
+<div id="tooltip"></div>
+
+<script>
+"use strict";
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const DEFAULT_SRC = `// relic workbench sample: plain, struct-field, and array callbacks.
+void handler(int x);
+void other(int x);
+
+struct S { void (*cb)(int); };
+
+void dispatch(int flag) {
+    void (*fp)(int) = handler;
+    if (flag) fp = other;
+    fp(3);
+}
+
+void field_dispatch(struct S *s) {
+    s->cb = handler;
+    s->cb(3);
+}
+
+void handler(int x) { (void)x; }
+void other(int x) { (void)x; }
+`;
+
+const DEFAULT_QUERY = `// direct calls: who calls what (base facts only, always works)
+.decl result(call_id:Id, caller:symbol, callee:symbol)
+.output result
+result(c, from, to) :-
+    calls(c, caller, callee, _),
+    callee != 0,
+    functions(caller, from, _, _),
+    functions(callee, to, _, _).
+`;
+
+const EXAMPLES = [
+  ["direct calls (base)", DEFAULT_QUERY],
+  ["all calls + line (base)", `// every call site with its source line
+.decl result(call_id:Id, call:symbol, line:number)
+.output result
+result(c, text, line) :-
+    calls(c, _, _, _),
+    expr_text(c, text, _),
+    locations(c, _, line, _, _, _).
+`],
+  ["indirect calls (base)", `// calls through a pointer, unresolved
+.decl result(call_id:Id, callee_expr:symbol)
+.output result
+result(c, text) :-
+    indirect_calls(c, _, _),
+    expr_text(c, text, _).
+`],
+  ["member accesses (base)", `// every s->field or s.field expression
+.decl result(expr_id:Id, expr:symbol)
+.output result
+result(e, text) :-
+    member_refs(e, _, _),
+    expr_text(e, text, _).
+`],
+  ["fn-pointer values (stdlib)", `// which functions can each pointer variable hold?
+.decl result(var_id:Id, var:symbol, holds:symbol)
+.output result
+result(v, var, target) :-
+    fn_ptr_value(v, f),
+    variables(v, var, _, _, _),
+    functions(f, target, _, _).
+`],
+  ["resolved indirect calls (stdlib)", `// which functions can each indirect call reach?
+.decl result(call_id:Id, call:symbol, target:symbol)
+.output result
+result(c, text, target) :-
+    resolve_indirect_call(c, f),
+    expr_text(c, text, _),
+    functions(f, target, _, _).
+`],
+  ["value flow into vars (stdlib)", `// where does each variable get its values from?
+.decl result(var_id:Id, var:symbol, from_expr:symbol)
+.output result
+result(v, var, from) :-
+    var_gets_value(v, e),
+    variables(v, var, _, _, _),
+    expr_text(e, from, _).
+`],
+];
+
+const NODE_COLORS = {
+  function: "#c678dd", call: "#e5a15c", variable: "#61afef",
+  member: "#56b6c2", expr: "#8a93a3",
+};
+const NODE_R = { function: 10, call: 8, variable: 8, member: 8, expr: 5.5 };
+
+// how each relation becomes edges: [fromCol, toCol, color, defaultOn, dashed]
+const EDGE_SPECS = {
+  calls:          { from: 0, to: 2, color: "#e0a458", on: true },
+  contains:       { color: "#49506226", colorLine: "#495062", on: true },  // synthetic: caller -> call
+  call_args:      { from: 0, to: 2, color: "#7b8496", on: false },
+  decl_refs_var:  { from: 0, to: 1, color: "#5b9bd5", on: true },
+  decl_refs_func: { from: 0, to: 1, color: "#b07fd8", on: true },
+  var_inits:      { from: 0, to: 1, color: "#6fc28b", on: true },
+  assigns:        { from: 0, to: 1, color: "#e06c75", on: true },
+  returns:        { from: 0, to: 1, color: "#98c379", on: true },
+  expr_child:       { from: 0, to: 1, color: "#454c5c", on: false },
+  member_refs:    { from: 0, to: 1, color: "#56b6c2", on: true },
+  params:         { from: 1, to: 0, color: "#7f9fd8", on: false },
+};
+
+const S = {
+  session: null, facts: {}, meta: null,
+  nodes: [], nodeById: new Map(), edges: [],
+  loc: new Map(), text: new Map(),
+  relOn: {}, highlight: new Set(), selected: null,
+};
+for (const [rel, spec] of Object.entries(EDGE_SPECS)) S.relOn[rel] = spec.on;
+
+function setStatus(msg, cls) {
+  const el = $("#status");
+  el.textContent = msg; el.className = cls || ""; el.title = msg;
+}
+
+async function api(path, body) {
+  const resp = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return resp.json();
+}
+
+// ---------- extraction ----------
+
+let extracting = false;
+async function extract() {
+  if (extracting) return;
+  extracting = true;
+  setStatus("extracting...");
+  try {
+    const r = await api("/api/extract", { code: $("#src").value, lang: $("#lang").value });
+    if (r.error) {
+      setStatus("extract: " + r.error, "err");
+      if (r.stderr) console.warn(r.stderr);
+      return;
+    }
+    S.session = r.session;
+    S.facts = r.facts;
+    clearDebug();
+    // ids restart at 1 per extraction: stale highlights would light up
+    // unrelated nodes, so drop them
+    S.highlight = new Set();
+    S.selected = null;
+    $("#inspector").style.display = "none";
+    const total = Object.values(r.facts).reduce((n, rows) => n + rows.length, 0);
+    setStatus(`extracted ${total} facts` + (r.warnings ? " (warnings, see console)" : ""), "ok");
+    if (r.warnings) console.warn(r.warnings);
+    buildGraph();
+    renderAstTab();
+    renderFactsTab();
+    paintSource();
+    api("/api/meta").then(m => { S.meta = m; renderFactRel(); }).catch(() => {});
+    if ($("#auto").checked) runQuery();
+  } catch (e) {
+    setStatus("server unreachable: " + e.message, "err");
+  } finally {
+    extracting = false;
+  }
+}
+
+// ---------- graph model ----------
+
+function factRows(rel) { return S.facts[rel] || []; }
+
+function buildGraph() {
+  const info = new Map();   // id -> {label, kind}
+  const put = (id, kind, label) => {
+    if (id === "0") return;
+    const cur = info.get(id);
+    if (!cur) info.set(id, { kind, label });
+    else {
+      if (!cur.label && label) cur.label = label;
+      const rank = { function: 0, call: 1, variable: 2, member: 3, expr: 4 };
+      if (label && rank[kind] < rank[cur.kind]) { cur.kind = kind; cur.label = label; }
+    }
+  };
+
+  // several rows can share one id (a call and its callee expression share
+  // their begin location); keep the longest text and the widest span
+  S.text = new Map();
+  for (const r of factRows("expr_text")) {
+    const cur = S.text.get(r[0]);
+    if (cur === undefined || r[1].length > cur.length) S.text.set(r[0], r[1]);
+  }
+  const spanSize = l => (l.el - l.bl) * 10000 + (l.ec - l.bc);
+  S.loc = new Map();
+  for (const r of factRows("locations")) {
+    const span = { bl: +r[2], bc: +r[3], el: +r[4], ec: +r[5] };
+    const cur = S.loc.get(r[0]);
+    if (!cur || spanSize(span) > spanSize(cur)) S.loc.set(r[0], span);
+  }
+  S.indirect = new Set(factRows("indirect_calls").map(r => r[0]));
+
+  for (const r of factRows("functions")) put(r[0], "function", r[1]);
+  for (const r of factRows("calls")) put(r[0], "call", S.text.get(r[0]) || "call");
+  for (const r of factRows("variables")) put(r[0], "variable", r[1]);
+  for (const r of factRows("member_refs")) {
+    const t = S.text.get(r[0]) || "";
+    const name = t.split(/->|\./).pop().replace(/\(.*/, "").trim();
+    put(r[1], "member", "." + (name || ("#" + r[1])));
+  }
+
+  // edges from enabled relations; nodes referenced by them get expr fallback
+  const edges = [];
+  const need = new Set();
+  const addEdge = (rel, a, b, label) => {
+    if (a === "0" || b === "0" || a === b) return;
+    edges.push({ rel, a, b, label });
+    need.add(a); need.add(b);
+  };
+  for (const [rel, spec] of Object.entries(EDGE_SPECS)) {
+    if (!S.relOn[rel]) continue;
+    if (rel === "contains") {
+      for (const r of factRows("calls")) addEdge("contains", r[1], r[0]);
+      continue;
+    }
+    for (const r of factRows(rel)) {
+      let label;
+      if (rel === "call_args") label = "arg " + r[1];
+      if (rel === "params") label = "param " + r[2];
+      addEdge(rel, r[spec.from], r[spec.to], label);
+    }
+  }
+  for (const id of need) {
+    if (!info.has(id)) {
+      const t = S.text.get(id);
+      put(id, "expr", t ? (t.length > 20 ? t.slice(0, 19) + "…" : t) : "#" + id);
+    }
+  }
+  // named entities always shown even if unconnected
+  for (const [id] of info) need.add(id);
+
+  // keep old positions where possible so the layout doesn't jump
+  const old = S.nodeById;
+  S.nodes = [];
+  S.nodeById = new Map();
+  let i = 0;
+  for (const id of need) {
+    const meta = info.get(id);
+    const prev = old.get(id);
+    const seed = hash(id);
+    const n = {
+      id, kind: meta.kind, label: meta.label || "#" + id,
+      x: prev ? prev.x : Math.cos(seed) * 220 + (seed % 97),
+      y: prev ? prev.y : Math.sin(seed * 1.7) * 220 + (seed % 89),
+      vx: 0, vy: 0, fixed: false,
+    };
+    S.nodes.push(n); S.nodeById.set(id, n); i++;
+  }
+  S.edges = edges.filter(e => S.nodeById.has(e.a) && S.nodeById.has(e.b));
+  renderLegend();
+  restartSim();
+}
+
+function hash(s) {
+  let h = 2166136261;
+  for (const c of String(s)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); }
+  return Math.abs(h) % 10000;
+}
+
+function renderLegend() {
+  const counts = {};
+  for (const e of S.edges) counts[e.rel] = (counts[e.rel] || 0) + 1;
+  const el = $("#legend");
+  el.innerHTML = "";
+  for (const [rel, spec] of Object.entries(EDGE_SPECS)) {
+    const rows = rel === "contains" ? factRows("calls").length : factRows(rel).length;
+    if (!rows) continue;
+    const chip = document.createElement("div");
+    chip.className = "chip" + (S.relOn[rel] ? "" : " off");
+    chip.innerHTML = `<i style="background:${spec.colorLine || spec.color}"></i>${rel}<small>${counts[rel] || rows}</small>`;
+    chip.onclick = () => { S.relOn[rel] = !S.relOn[rel]; buildGraph(); };
+    el.appendChild(chip);
+  }
+}
+
+// ---------- force layout + canvas ----------
+
+const canvas = $("#graph"), ctx = canvas.getContext("2d");
+const view = { x: 0, y: 0, k: 1 };
+let alpha = 0, simRunning = false;
+
+function restartSim() { alpha = 1; if (!simRunning) tick(); fitSoon(); }
+let fitTimer = null;
+function fitSoon() { clearTimeout(fitTimer); fitTimer = setTimeout(fit, 900); }
+
+function tick() {
+  simRunning = true;
+  const N = S.nodes;
+  const k = alpha;
+  for (let i = 0; i < N.length; i++) {
+    const a = N[i];
+    for (let j = i + 1; j < N.length; j++) {
+      const b = N[j];
+      let dx = a.x - b.x, dy = a.y - b.y;
+      let d2 = dx * dx + dy * dy;
+      if (d2 < 1) { dx = (i % 3) - 1 || 1; dy = (j % 3) - 1; d2 = 2; }
+      const f = 2600 / d2 * k;
+      const d = Math.sqrt(d2);
+      dx /= d; dy /= d;
+      a.vx += dx * f; a.vy += dy * f;
+      b.vx -= dx * f; b.vy -= dy * f;
+    }
+  }
+  for (const e of S.edges) {
+    const a = S.nodeById.get(e.a), b = S.nodeById.get(e.b);
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const d = Math.max(1, Math.hypot(dx, dy));
+    const f = (d - 85) * 0.04 * k;
+    a.vx += dx / d * f; a.vy += dy / d * f;
+    b.vx -= dx / d * f; b.vy -= dy / d * f;
+  }
+  for (const n of N) {
+    n.vx -= n.x * 0.003 * k; n.vy -= n.y * 0.003 * k;   // gentle centering
+    if (!n.fixed) { n.x += n.vx; n.y += n.vy; }
+    n.vx *= 0.6; n.vy *= 0.6;
+  }
+  alpha *= 0.985;
+  draw();
+  if (alpha > 0.02) requestAnimationFrame(tick);
+  else simRunning = false;
+}
+
+function resize() {
+  const r = canvas.parentElement.getBoundingClientRect();
+  canvas.width = r.width * devicePixelRatio;
+  canvas.height = r.height * devicePixelRatio;
+  draw();
+}
+new ResizeObserver(resize).observe($("#graphPane"));
+
+function draw() {
+  const w = canvas.width, h = canvas.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
+  ctx.translate(view.x, view.y);
+  ctx.scale(view.k, view.k);
+
+  const hl = S.highlight;
+  const active = hl.size > 0;
+
+  for (const e of S.edges) {
+    const a = S.nodeById.get(e.a), b = S.nodeById.get(e.b);
+    const spec = EDGE_SPECS[e.rel];
+    const lit = !active || hl.has(e.a) || hl.has(e.b);
+    ctx.globalAlpha = lit ? 0.65 : 0.06;
+    ctx.strokeStyle = spec.colorLine || spec.color;
+    ctx.setLineDash(spec.dash ? [4, 3] : []);
+    ctx.lineWidth = 1.2 / view.k;
+    const dx = b.x - a.x, dy = b.y - a.y, d = Math.max(1, Math.hypot(dx, dy));
+    const rb = NODE_R[b.kind] + 3;
+    const tx = b.x - dx / d * rb, ty = b.y - dy / d * rb;
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.setLineDash([]);
+    // arrowhead
+    const ah = 5 / Math.sqrt(view.k);
+    const ang = Math.atan2(dy, dx);
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - ah * Math.cos(ang - 0.42), ty - ah * Math.sin(ang - 0.42));
+    ctx.lineTo(tx - ah * Math.cos(ang + 0.42), ty - ah * Math.sin(ang + 0.42));
+    ctx.fillStyle = spec.colorLine || spec.color;
+    ctx.fill();
+    if (view.k > 1.15 && lit) {
+      ctx.globalAlpha = 0.8;
+      ctx.fillStyle = spec.colorLine || spec.color;
+      ctx.font = `${9 / view.k * Math.min(view.k, 1.6)}px ${getComputedStyle(document.body).getPropertyValue("--mono")}`;
+      ctx.fillText(e.label || e.rel, (a.x + tx) / 2 + 3, (a.y + ty) / 2 - 3);
+    }
+  }
+
+  for (const n of S.nodes) {
+    const lit = !active || hl.has(n.id);
+    ctx.globalAlpha = lit ? 1 : 0.15;
+    const r = NODE_R[n.kind];
+    if (active && hl.has(n.id)) {
+      ctx.shadowColor = "#e5c07b"; ctx.shadowBlur = 14;
+    }
+    ctx.beginPath(); ctx.arc(n.x, n.y, r, 0, 7);
+    ctx.fillStyle = NODE_COLORS[n.kind];
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    if (S.indirect && S.indirect.has(n.id)) {   // indirect call: dashed ring
+      ctx.strokeStyle = "#e5c07b"; ctx.lineWidth = 1.2 / view.k;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 3, 0, 7); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    if (n === S.selected) {
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.6 / view.k;
+      ctx.beginPath(); ctx.arc(n.x, n.y, r + 2.5, 0, 7); ctx.stroke();
+    }
+    if (view.k > 0.55) {
+      ctx.fillStyle = lit ? "#c9cfda" : "#5a6170";
+      ctx.font = `${10.5 / view.k * Math.min(view.k, 1.4)}px ${getComputedStyle(document.body).getPropertyValue("--mono")}`;
+      ctx.fillText(n.label, n.x + r + 3, n.y + 3.5);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function fit() {
+  if (!S.nodes.length) return;
+  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  for (const n of S.nodes) {
+    x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y);
+    x1 = Math.max(x1, n.x); y1 = Math.max(y1, n.y);
+  }
+  const r = canvas.parentElement.getBoundingClientRect();
+  const pad = 60;
+  const k = Math.min(2, Math.min(r.width / (x1 - x0 + pad * 2), r.height / (y1 - y0 + pad * 2)));
+  view.k = Math.max(0.15, k);
+  view.x = r.width / 2 - (x0 + x1) / 2 * view.k;
+  view.y = r.height / 2 - (y0 + y1) / 2 * view.k;
+  draw();
+}
+$("#fitBtn").onclick = fit;
+const mainLayout = $("#mainLayout");
+function savedPaneWidth(key) {
+  const width = Number(localStorage.getItem(key));
+  return Number.isFinite(width) && width >= 10 && width <= 70 ? width : 30;
+}
+mainLayout.style.setProperty("--source-width", `${savedPaneWidth("relic.sourcePaneWidth")}%`);
+mainLayout.style.setProperty("--graph-width", `${savedPaneWidth("relic.graphPaneWidth")}%`);
+
+function resizePane(kind, desiredWidth) {
+  const total = mainLayout.clientWidth;
+  if (!total) return;
+  const other = (kind === "source" ? $("#graphPane") : $("#srcPane"))
+    .getBoundingClientRect().width;
+  const handles = $("#sourceResize").offsetWidth + $("#graphResize").offsetWidth;
+  const minimum = Math.min(kind === "source" ? 180 : 220, total * 0.2);
+  const middleMinimum = Math.min(240, total * 0.3);
+  const maximum = Math.max(minimum, total - other - handles - middleMinimum);
+  const percent = Math.max(minimum, Math.min(maximum, desiredWidth)) / total * 100;
+  const variable = kind === "source" ? "--source-width" : "--graph-width";
+  const storageKey = kind === "source" ? "relic.sourcePaneWidth" : "relic.graphPaneWidth";
+  mainLayout.style.setProperty(variable, `${percent}%`);
+  localStorage.setItem(storageKey, String(percent));
+}
+
+function setGraphCollapsed(collapsed) {
+  $("#graphPane").classList.toggle("collapsed", collapsed);
+  mainLayout.classList.toggle("graphCollapsed", collapsed);
+  const button = $("#graphToggle");
+  button.textContent = collapsed ? "⟨" : "⟩";
+  button.title = collapsed ? "Expand graph" : "Collapse graph";
+  button.setAttribute("aria-label", button.title);
+  button.setAttribute("aria-expanded", String(!collapsed));
+  localStorage.setItem("relic.graphCollapsed", collapsed ? "1" : "0");
+  if (!collapsed) resizePane("source", $("#srcPane").getBoundingClientRect().width);
+  requestAnimationFrame(resize);
+}
+$("#graphToggle").onclick = () =>
+  setGraphCollapsed(!$("#graphPane").classList.contains("collapsed"));
+setGraphCollapsed(localStorage.getItem("relic.graphCollapsed") !== "0");
+
+for (const handle of document.querySelectorAll(".paneResize")) {
+  const kind = handle.id === "sourceResize" ? "source" : "graph";
+  const pane = kind === "source" ? $("#srcPane") : $("#graphPane");
+  let startX = 0;
+  let startWidth = 0;
+  handle.addEventListener("pointerdown", event => {
+    startX = event.clientX;
+    startWidth = pane.getBoundingClientRect().width;
+    handle.setPointerCapture(event.pointerId);
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    event.preventDefault();
+  });
+  handle.addEventListener("pointermove", event => {
+    if (!handle.hasPointerCapture(event.pointerId)) return;
+    const delta = event.clientX - startX;
+    resizePane(kind, startWidth + (kind === "source" ? delta : -delta));
+  });
+  const finish = () => {
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+  };
+  handle.addEventListener("pointerup", finish);
+  handle.addEventListener("pointercancel", finish);
+  handle.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const delta = event.key === "ArrowRight" ? 20 : -20;
+    resizePane(kind, pane.getBoundingClientRect().width +
+      (kind === "source" ? delta : -delta));
+    event.preventDefault();
+  });
+}
+
+function toWorld(mx, my) { return { x: (mx - view.x) / view.k, y: (my - view.y) / view.k }; }
+function nodeAt(mx, my) {
+  const p = toWorld(mx, my);
+  for (let i = S.nodes.length - 1; i >= 0; i--) {
+    const n = S.nodes[i];
+    if (Math.hypot(n.x - p.x, n.y - p.y) <= NODE_R[n.kind] + 3 / view.k) return n;
+  }
+  return null;
+}
+
+let drag = null;
+canvas.addEventListener("mousedown", ev => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const n = nodeAt(mx, my);
+  drag = { n, sx: mx, sy: my, vx: view.x, vy: view.y, moved: false };
+  if (n) { n.fixed = true; }
+});
+canvas.addEventListener("mousemove", ev => {
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  if (drag) {
+    const dx = mx - drag.sx, dy = my - drag.sy;
+    if (Math.hypot(dx, dy) > 3) drag.moved = true;
+    if (drag.n) {
+      const p = toWorld(mx, my);
+      drag.n.x = p.x; drag.n.y = p.y;
+      if (!simRunning) { alpha = 0.12; tick(); } else alpha = Math.max(alpha, 0.12);
+    } else {
+      view.x = drag.vx + dx; view.y = drag.vy + dy; draw();
+    }
+    return;
+  }
+  const n = nodeAt(mx, my);
+  canvas.style.cursor = n ? "pointer" : "grab";
+  const tip = $("#tooltip");
+  if (n) {
+    const loc = S.loc.get(n.id);
+    tip.innerHTML =
+      `<b style="color:${NODE_COLORS[n.kind]}">${esc(n.label)}</b> <span class="k">${n.kind} · id ${n.id}</span>` +
+      (S.text.get(n.id) ? `<br><code>${esc(S.text.get(n.id))}</code>` : "") +
+      (loc ? `<br><span class="k">line ${loc.bl}:${loc.bc}</span>` : "");
+    tip.style.display = "block";
+    tip.style.left = (ev.clientX + 14) + "px";
+    tip.style.top = (ev.clientY + 10) + "px";
+  } else tip.style.display = "none";
+});
+window.addEventListener("mouseup", ev => {
+  if (!drag) return;
+  if (drag.n) drag.n.fixed = false;
+  if (!drag.moved && drag.n) selectNode(drag.n.id);
+  else if (!drag.moved && !drag.n) { selectNode(null); }
+  drag = null;
+});
+canvas.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const k2 = Math.min(6, Math.max(0.1, view.k * Math.exp(-ev.deltaY * 0.0012)));
+  view.x = mx - (mx - view.x) * (k2 / view.k);
+  view.y = my - (my - view.y) * (k2 / view.k);
+  view.k = k2;
+  draw();
+}, { passive: false });
+
+// ---------- selection + inspector ----------
+
+// column indices with type Id for a relation, from the parsed schema.
+// null means unknown (fall back to treating every column as a candidate).
+function idCols(rel) {
+  const m = (S.meta?.relations || []).find(r => r.name === rel);
+  if (!m) return null;
+  return m.args.map((a, i) => a[1] === "Id" ? i : -1).filter(i => i >= 0);
+}
+
+function selectNode(id) {
+  S.selected = id ? S.nodeById.get(id) : null;
+  const insp = $("#inspector");
+  if (!S.selected) { insp.style.display = "none"; paintSource(); draw(); return; }
+  const n = S.selected;
+  const rows = [];
+  for (const [rel, rrows] of Object.entries(S.facts)) {
+    if (rel === "locations" || rel === "expr_text") continue;
+    const ids = idCols(rel);   // only match id-typed columns, not counts/flags
+    for (const r of rrows) {
+      const hit = ids ? ids.some(i => r[i] === id) : r.includes(id);
+      if (hit) {
+        const cells = r.map((v, i) => {
+          const isId = ids ? ids.includes(i) : true;
+          if (isId && v === id) return `<b>${esc(v)}</b>`;
+          if (isId && S.nodeById.has(v)) return `<a class="idlink" data-id="${v}">${v}</a>`;
+          return esc(v);
+        });
+        rows.push(`<span class="rel">${rel}</span>(${cells.join(", ")})`);
+      }
+    }
+  }
+  const loc = S.loc.get(id);
+  insp.innerHTML =
+    `<span class="close" onclick="selectNode(null)">✕ close</span>` +
+    `<h4 style="color:${NODE_COLORS[n.kind]}">${esc(n.label)} <span style="color:var(--dim)">· ${n.kind} · id ${id}` +
+    (loc ? ` · line ${loc.bl}` : "") + `</span></h4>` +
+    `<div class="facts">${rows.join("<br>") || "no facts mention this id"}</div>`;
+  insp.style.display = "block";
+  paintSource();
+  draw();
+}
+window.selectNode = selectNode;
+document.addEventListener("click", ev => {
+  const a = ev.target.closest("a.idlink");
+  if (a) { selectNode(a.dataset.id); }
+});
+
+// ---------- source highlighting ----------
+
+const srcEd = $("#src"), srcHl = $("#srcHl");
+function lineStarts(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === "\n") starts.push(i + 1);
+  return starts;
+}
+function spanToRange(text, starts, loc) {
+  if (loc.bl - 1 >= starts.length) return null;
+  const s = starts[loc.bl - 1] + loc.bc - 1;
+  let e = (loc.el - 1 < starts.length ? starts[loc.el - 1] : text.length) + loc.ec - 1;
+  // clang's end points at the START of the last token; extend across it
+  while (e < text.length && /[A-Za-z0-9_]/.test(text[e])) e++;
+  if (e <= s) e = s + 1;
+  return { s: Math.max(0, s), e: Math.min(text.length, e) };
+}
+
+function paintSource() {
+  const text = srcEd.value;
+  const starts = lineStarts(text);
+  // char class map; smaller (more specific) spans win, selection wins over results
+  const cls = new Array(text.length).fill(null);
+  const spans = [];
+  for (const id of S.highlight) {
+    const loc = S.loc.get(String(id));
+    if (loc) { const r = spanToRange(text, starts, loc); if (r) spans.push({ ...r, c: "mk-res" }); }
+  }
+  if (S.selected) {
+    const loc = S.loc.get(S.selected.id);
+    if (loc) { const r = spanToRange(text, starts, loc); if (r) spans.push({ ...r, c: "mk-sel" }); }
+  }
+  spans.sort((a, b) => (b.e - b.s) - (a.e - a.s));   // biggest first, small overwrite
+  for (const sp of spans) for (let i = sp.s; i < sp.e; i++) cls[i] = sp.c;
+  let html = "", cur = null, buf = "";
+  const flush = () => {
+    if (!buf) return;
+    html += cur ? `<mark class="${cur}">${esc(buf)}</mark>` : esc(buf);
+    buf = "";
+  };
+  for (let i = 0; i < text.length; i++) {
+    if (cls[i] !== cur) { flush(); cur = cls[i]; }
+    buf += text[i];
+  }
+  flush();
+  srcHl.innerHTML = html + "\n";
+  updateGutter();
+  syncScroll();
+}
+function updateGutter() {
+  const n = srcEd.value.split("\n").length;
+  let nums = "";
+  for (let i = 1; i <= n; i++) nums += i + "\n";
+  $("#srcGutter").textContent = nums;
+}
+function syncScroll() {
+  srcHl.scrollTop = srcEd.scrollTop; srcHl.scrollLeft = srcEd.scrollLeft;
+  $("#srcGutter").scrollTop = srcEd.scrollTop;
+}
+srcEd.addEventListener("scroll", syncScroll);
+
+srcEd.addEventListener("click", ev => {
+  if (!(ev.ctrlKey || ev.metaKey)) return;
+  const pos = srcEd.selectionStart;
+  const text = srcEd.value, starts = lineStarts(text);
+  let best = null, bestLen = 1e9;
+  for (const [id, loc] of S.loc) {
+    const r = spanToRange(text, starts, loc);
+    if (r && pos >= r.s && pos < r.e && (r.e - r.s) < bestLen && S.nodeById.has(id)) {
+      best = id; bestLen = r.e - r.s;
+    }
+  }
+  if (best) selectNode(best);
+});
+
+// ---------- highlight plumbing ----------
+
+function setHighlight(ids) {
+  S.highlight = new Set([...ids].map(String).filter(id => S.nodeById.has(id) || S.loc.has(id)));
+  paintSource();
+  draw();
+}
+
+// collect node ids from result rows; `types` (when known) restricts the
+// search to Id-typed columns so a line number 3 can't light up node 3
+function idsFromRows(rows, types) {
+  const out = [];
+  for (const row of rows)
+    row.forEach((v, i) => {
+      if (types && types[i] !== "Id") return;
+      if (/^\d+$/.test(v) && (S.nodeById.has(v) || S.loc.has(v))) out.push(v);
+    });
+  return out;
+}
+
+// ---------- query ----------
+
+function renderTable(columns, rows, container, types) {
+  const tbl = document.createElement("table");
+  tbl.className = "rel";
+  const cols = columns && columns.length ? columns : (rows[0] || []).map((_, i) => "c" + i);
+  tbl.innerHTML = "<tr>" + cols.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>";
+  for (const row of rows) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = row.map((v, i) => {
+      const isId = !types || types[i] === "Id";
+      if (isId && /^\d+$/.test(v) && S.nodeById.has(v)) {
+        const n = S.nodeById.get(v);
+        return `<td><a class="idlink" data-id="${v}" title="${esc(n.label)}">${v}</a></td>`;
+      }
+      return `<td>${esc(v)}</td>`;
+    }).join("");
+    tr.addEventListener("click", ev => {
+      if (ev.target.closest("a")) return;
+      setHighlight(idsFromRows([row], types));
+    });
+    tbl.appendChild(tr);
+  }
+  container.appendChild(tbl);
+}
+
+async function runQuery() {
+  if (!S.session) return;
+  const out = $("#qOut");
+  let r;
+  try {
+    r = await api("/api/query", {
+      session: S.session, query: $("#qEd").value, use_stdlib: $("#useStdlib").checked,
+    });
+  } catch (e) {
+    out.innerHTML = `<div class="console">server unreachable: ${esc(e.message)}</div>`;
+    return;
+  }
+  out.innerHTML = "";
+  if (r.error) { out.innerHTML = `<div class="console">${esc(r.error)}</div>`; return; }
+  if (r.stderr && !r.ok)
+    out.insertAdjacentHTML("beforeend", `<div class="console">${esc(r.stderr)}</div>`);
+  else if (r.stderr)
+    out.insertAdjacentHTML("beforeend", `<div class="console warn">${esc(r.stderr)}</div>`);
+  const rels = Object.entries(r.outputs || {});
+  if (!rels.length && r.ok)
+    out.insertAdjacentHTML("beforeend", `<div style="color:var(--dim)">query ran, but nothing was output. Add <code>.output your_relation</code>.</div>`);
+  const allIds = [];
+  for (const [rel, data] of rels) {
+    const h = document.createElement("h4");
+    h.innerHTML = `${esc(rel)} <small>${data.total} row${data.total === 1 ? "" : "s"}${data.truncated ? " (truncated)" : ""}</small>`;
+    out.appendChild(h);
+    if (data.rows.length) renderTable(data.columns, data.rows, out, data.types);
+    allIds.push(...idsFromRows(data.rows, data.types));
+  }
+  setHighlight(allIds);
+}
+$("#runBtn").onclick = runQuery;
+
+// ---------- query debugger ----------
+
+let availableRules = [];
+let debugSteps = [];
+let debugIndex = -1;
+let debugBreakpoints = new Set();
+let debugStopReason = "";
+let rulesRequest = 0;
+let activeRule = null;
+let flowObserver = null;
+
+function paintCode(editor, overlay, range) {
+  const source = editor.value;
+  if (range && range.start >= 0 && range.end > range.start && range.end <= source.length) {
+    overlay.innerHTML = esc(source.slice(0, range.start)) +
+      `<mark>${esc(source.slice(range.start, range.end))}</mark>` +
+      esc(source.slice(range.end)) + "\n";
+  } else {
+    overlay.textContent = source + "\n";
+  }
+  overlay.scrollTop = editor.scrollTop;
+  overlay.scrollLeft = editor.scrollLeft;
+}
+
+function ruleStartIn(text) {
+  if (!activeRule) return -1;
+  const lines = text.split("\n");
+  const start = lines.slice(0, activeRule.line - 1).reduce((n, line) => n + line.length + 1, 0);
+  if (text.slice(start, start + activeRule.source.length) === activeRule.source) return start;
+  return text.indexOf(activeRule.source);
+}
+
+function debugLineSteps() {
+  const byLine = new Map();
+  if (!activeRule) return byLine;
+  const elements = debugSteps.length ? debugSteps : activeRule.elements || [];
+  elements.forEach((step, index) => {
+    if (typeof step.start !== "number") return;
+    const line = activeRule.line + activeRule.source.slice(0, step.start).split("\n").length - 1;
+    if (!byLine.has(line)) byLine.set(line, []);
+    byLine.get(line).push(index);
+  });
+  return byLine;
+}
+
+function renderDebugGutter() {
+  const editor = $("#trEd");
+  const gutter = $("#trGutter");
+  const byLine = debugLineSteps();
+  const activeStep = debugSteps[debugIndex];
+  const activeLine = activeStep && typeof activeStep.start === "number" ?
+    activeRule.line + activeRule.source.slice(0, activeStep.start).split("\n").length - 1 : -1;
+  gutter.replaceChildren();
+  for (let line = 1, count = editor.value.split("\n").length; line <= count; line++) {
+    const steps = byLine.get(line) || [];
+    const marked = steps.some(index => debugBreakpoints.has(index));
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "debugLine" + (steps.length ? " available" : "") +
+      (marked ? " breakpoint" : "") + (line === activeLine ? " active" : "");
+    button.textContent = String(line);
+    button.title = steps.length ?
+      `${marked ? "Remove" : "Set"} breakpoint on line ${line}` : `Line ${line}`;
+    button.setAttribute("aria-label", button.title);
+    if (steps.length) button.onclick = () => {
+      if (steps.every(index => debugBreakpoints.has(index)))
+        steps.forEach(index => debugBreakpoints.delete(index));
+      else steps.forEach(index => debugBreakpoints.add(index));
+      renderDebugGutter();
+      updateDebugControls();
+    };
+    gutter.appendChild(button);
+  }
+  gutter.scrollTop = editor.scrollTop;
+}
+
+function showCodeStep(step) {
+  const traceEditor = $("#trEd");
+  const queryEditor = $("#qEd");
+  const traceStart = ruleStartIn(traceEditor.value);
+  const queryStart = ruleStartIn(queryEditor.value);
+  const range = offset => offset < 0 ? null :
+    { start: offset + step.start, end: offset + step.end };
+  paintCode(traceEditor, $("#trHl"), range(traceStart));
+  paintCode(queryEditor, $("#qHl"), range(queryStart));
+  if (traceStart < 0 || typeof step.start !== "number") return;
+  const line = traceEditor.value.slice(0, traceStart + step.start).split("\n").length - 1;
+  const lineHeight = parseFloat(getComputedStyle(traceEditor).lineHeight);
+  traceEditor.scrollTop = Math.max(0, line * lineHeight - traceEditor.clientHeight / 3);
+  $("#trHl").scrollTop = traceEditor.scrollTop;
+  $("#trGutter").scrollTop = traceEditor.scrollTop;
+  if (queryStart >= 0) {
+    const queryLine = queryEditor.value.slice(0, queryStart + step.start).split("\n").length - 1;
+    queryEditor.scrollTop = Math.max(0, queryLine * lineHeight - queryEditor.clientHeight / 3);
+    $("#qHl").scrollTop = queryEditor.scrollTop;
+  }
+}
+
+for (const [editor, overlay] of [["#qEd", "#qHl"], ["#trEd", "#trHl"]]) {
+  $(editor).addEventListener("scroll", () => {
+    $(overlay).scrollTop = $(editor).scrollTop;
+    $(overlay).scrollLeft = $(editor).scrollLeft;
+    if (editor === "#trEd") $("#trGutter").scrollTop = $(editor).scrollTop;
+  });
+}
+
+function clearDebug(keepBreakpoints = false) {
+  if (flowObserver) { flowObserver.disconnect(); flowObserver = null; }
+  debugSteps = [];
+  debugIndex = -1;
+  debugStopReason = "";
+  if (!keepBreakpoints) debugBreakpoints.clear();
+  $("#debugRestart").disabled = true;
+  $("#debugPrev").disabled = true;
+  $("#debugNext").disabled = true;
+  $("#debugContinue").disabled = false;
+  $("#debugContinue").title = "Start debugging";
+  $("#debugContinue").setAttribute("aria-label", "Start debugging");
+  $("#debugPosition").textContent = "No trace yet";
+  $("#trOut").textContent = "Choose a rule, set breakpoints, then press ▶.";
+  paintCode($("#qEd"), $("#qHl"), null);
+  paintCode($("#trEd"), $("#trHl"), null);
+  renderDebugGutter();
+}
+
+function updateDebugControls() {
+  if (debugIndex < 0) {
+    $("#debugContinue").disabled = false;
+    $("#debugContinue").title = "Start debugging";
+    $("#debugContinue").setAttribute("aria-label", "Start debugging");
+    $("#debugPosition").textContent = "No trace yet";
+    return;
+  }
+  const atEnd = debugIndex === debugSteps.length - 1;
+  $("#debugRestart").disabled = debugIndex <= 0;
+  $("#debugPrev").disabled = debugIndex <= 0;
+  $("#debugNext").disabled = atEnd;
+  $("#debugContinue").disabled = atEnd;
+  $("#debugContinue").title = "Continue to the next breakpoint, first empty result, or end";
+  $("#debugContinue").setAttribute("aria-label", "Continue debugging");
+  $("#debugPosition").textContent = `Step ${debugIndex + 1} of ${debugSteps.length}` +
+    (debugStopReason ? ` · ${debugStopReason}` : "");
+}
+
+async function refreshDebugRules() {
+  const request = ++rulesRequest;
+  const select = $("#debugRules");
+  try {
+    const rules = await api("/api/rules", { query: $("#trEd").value });
+    if (!Array.isArray(rules)) throw new Error("rule list unavailable");
+    if (request !== rulesRequest) return;
+    availableRules = rules;
+    select.replaceChildren();
+    const first = document.createElement("option");
+    first.value = "";
+    first.textContent = rules.length ? `Choose a rule… (${rules.length})` : "No rules in Query editor";
+    select.appendChild(first);
+    rules.forEach((rule, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = `${rule.name} · line ${rule.line}`;
+      select.appendChild(option);
+    });
+    const oldSource = activeRule?.source;
+    const chosen = rules.findIndex(rule => rule.source === oldSource);
+    activeRule = rules[chosen >= 0 ? chosen : 0] || null;
+    if (activeRule) select.value = String(chosen >= 0 ? chosen : 0);
+    renderDebugGutter();
+  } catch (e) {
+    if (request !== rulesRequest) return;
+    select.replaceChildren();
+    const option = document.createElement("option");
+    option.textContent = "Restart server to load rules";
+    select.appendChild(option);
+  }
+}
+
+$("#debugRules").addEventListener("change", () => {
+  const rule = availableRules[Number($("#debugRules").value)];
+  if (!rule || $("#debugRules").value === "") return;
+  activeRule = rule;
+  clearDebug();
+});
+$("#debugRefresh").onclick = refreshDebugRules;
+
+function bindingOrigins(previous, current, row) {
+  if (!previous) return [];
+  const shared = previous.vars.map((name, index) => [index, current.vars.indexOf(name)])
+    .filter(([, index]) => index >= 0);
+  return previous.rows.flatMap((before, index) =>
+    shared.every(([beforeCol, afterCol]) => before[beforeCol] === row[afterCol]) ? [index + 1] : []);
+}
+
+function renderBindings(step, container, previous) {
+  if (!step.rows.length) {
+    container.insertAdjacentHTML("beforeend", `<div class="note">No bindings</div>`);
+    return null;
+  }
+  const table = document.createElement("table");
+  table.className = "rel";
+  const head = document.createElement("tr");
+    for (const label of ["#", ...(previous ? ["from previous"] : []), ...(step.vars.length ? step.vars : ["match"])]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    head.appendChild(th);
+  }
+  table.appendChild(head);
+  step.rows.forEach((row, index) => {
+    const tr = document.createElement("tr");
+    tr.dataset.bindingRow = String(index);
+    const number = document.createElement("td");
+    number.textContent = `#${index + 1}`;
+    tr.appendChild(number);
+    if (previous) {
+      const from = document.createElement("td");
+      const origins = bindingOrigins(previous, step, row);
+      from.textContent = origins.length ? origins.map(n => "#" + n).join(", ") : "not shown";
+      tr.appendChild(from);
+    }
+    for (const [column, value] of row.entries()) {
+      const cell = document.createElement("td");
+      cell.dataset.bindingColumn = String(column);
+      if (step.types[column] === "Id" && S.nodeById.has(value)) {
+        const link = document.createElement("a");
+        link.className = "idlink";
+        link.dataset.id = value;
+        link.textContent = value;
+        cell.appendChild(link);
+      } else cell.textContent = value;
+      tr.appendChild(cell);
+    }
+    tr.addEventListener("click", ev => {
+      if (!ev.target.closest("a")) setHighlight(idsFromRows([row], step.types));
+    });
+    table.appendChild(tr);
+  });
+  container.appendChild(table);
+  if (step.rows.length < step.count) {
+    const note = document.createElement("div");
+    note.className = "note";
+    note.textContent = `Showing ${step.rows.length} of ${step.count} bindings; origin labels use visible rows.`;
+    container.appendChild(note);
+  }
+  return table;
+}
+
+function drawFlowLinks(panels, tables, lastStep, focusedCell, focusStep) {
+  panels.querySelector("svg.flowLinks")?.remove();
+  panels.querySelectorAll(".flowFocus").forEach(cell => cell.classList.remove("flowFocus"));
+  if (!focusedCell) return;
+  focusedCell.classList.add("flowFocus");
+  const column = Number(focusedCell.dataset.bindingColumn);
+  const name = debugSteps[focusStep].vars[column];
+  if (!name) return;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.classList.add("flowLinks");
+  const defs = document.createElementNS(ns, "defs");
+  svg.appendChild(defs);
+  const base = panels.getBoundingClientRect();
+  const gaps = panels.querySelectorAll(".flowGap");
+  const links = [];
+  const collect = (stepIndex, active, backward) => {
+    const before = debugSteps[stepIndex - 1];
+    const after = debugSteps[stepIndex];
+    const beforeTable = tables[stepIndex - 1];
+    const afterTable = tables[stepIndex];
+    const next = new Set();
+    if (!beforeTable || !afterTable || !gaps[stepIndex - 1]) return next;
+    const beforeCol = before.vars.indexOf(name);
+    const afterCol = after.vars.indexOf(name);
+    if (beforeCol < 0 || afterCol < 0) return next;
+    for (const [afterRow, row] of after.rows.entries()) {
+      if (links.length >= 24) break;
+      const afterRowEl = afterTable.querySelector(`tr[data-binding-row="${afterRow}"]`);
+      const target = afterRowEl?.querySelector(`td[data-binding-column="${afterCol}"]`);
+      if (!target || (backward && !active.has(target))) continue;
+      for (const origin of bindingOrigins(before, after, row)) {
+        const beforeRow = beforeTable.querySelector(`tr[data-binding-row="${origin - 1}"]`);
+        const source = beforeRow?.querySelector(`td[data-binding-column="${beforeCol}"]`);
+        if (!source || (!backward && !active.has(source))) continue;
+        links.push({ stepIndex, source, target, type: before.types[beforeCol] });
+        next.add(backward ? source : target);
+        if (links.length >= 24) break;
+      }
+    }
+    return next;
+  };
+  let active = new Set([focusedCell]);
+  for (let stepIndex = focusStep; stepIndex >= 1 && active.size; stepIndex--)
+    active = collect(stepIndex, active, true);
+  active = new Set([focusedCell]);
+  for (let stepIndex = focusStep + 1; stepIndex <= lastStep && active.size; stepIndex++)
+    active = collect(stepIndex, active, false);
+  for (const link of links) {
+    link.source.classList.add("flowFocus");
+    link.target.classList.add("flowFocus");
+  }
+
+  const portRanks = (key, other) => {
+    const groups = new Map();
+    for (const link of links) {
+      if (!groups.has(link[key])) groups.set(link[key], []);
+      groups.get(link[key]).push(link);
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) => {
+        const ar = a[other].getBoundingClientRect();
+        const br = b[other].getBoundingClientRect();
+        return (ar.left + ar.right) - (br.left + br.right) || links.indexOf(a) - links.indexOf(b);
+      });
+      group.forEach((link, rank) => {
+        link[key === "source" ? "sourcePort" : "targetPort"] = (rank + 1) / (group.length + 1);
+      });
+    }
+  };
+  portRanks("source", "target");
+  portRanks("target", "source");
+
+  const byStep = new Map();
+  for (const link of links) {
+    if (!byStep.has(link.stepIndex)) byStep.set(link.stepIndex, []);
+    byStep.get(link.stepIndex).push(link);
+  }
+  gaps.forEach(gap => { gap.style.height = "64px"; });
+  const width = panels.scrollWidth;
+  const height = panels.scrollHeight;
+  if (!width || !height) return;
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", height);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const typeHues = { Id: 205, symbol: 135, number: 42, row: 275 };
+  const shadeCounts = new Map();
+  for (const [stepIndex, group] of byStep) {
+    const gap = gaps[stepIndex - 1].getBoundingClientRect();
+    const laneTop = gap.top - base.top + 5;
+    const laneHeight = gap.height - 10;
+    group.forEach((link, index) => {
+      const a = link.source.getBoundingClientRect();
+      const b = link.target.getBoundingClientRect();
+      const x1 = a.left - base.left + a.width * link.sourcePort;
+      const y1 = gap.top - base.top + 3;
+      const x2 = b.left - base.left + b.width * link.targetPort;
+      const y2 = gap.bottom - base.top - 3;
+      const lane = laneTop + laneHeight * (index + 1) / (group.length + 1);
+      const shade = shadeCounts.get(link.type) || 0;
+      shadeCounts.set(link.type, shade + 1);
+      const color = `hsl(${typeHues[link.type] ?? 190} 75% ${48 + (shade % 6) * 6}%)`;
+      const marker = document.createElementNS(ns, "marker");
+      marker.setAttribute("id", `flowArrowHead${stepIndex}_${index}`);
+      marker.setAttribute("markerWidth", "7");
+      marker.setAttribute("markerHeight", "7");
+      marker.setAttribute("refX", "5");
+      marker.setAttribute("refY", "3.5");
+      marker.setAttribute("orient", "auto");
+      const tip = document.createElementNS(ns, "path");
+      tip.setAttribute("d", "M0 0 L7 3.5 L0 7 Z");
+      tip.setAttribute("fill", color);
+      marker.appendChild(tip);
+      defs.appendChild(marker);
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", `M${x1} ${y1} L${x1} ${lane} L${x2} ${lane} L${x2} ${y2}`);
+      path.setAttribute("fill", "none");
+      path.setAttribute("stroke", color);
+      path.setAttribute("stroke-width", "1.6");
+      path.setAttribute("stroke-opacity", "0.85");
+      path.setAttribute("marker-end", `url(#flowArrowHead${stepIndex}_${index})`);
+      svg.appendChild(path);
+    });
+  }
+  panels.appendChild(svg);
+}
+
+function showDebugStep() {
+  const step = debugSteps[debugIndex];
+  if (!step) return;
+  updateDebugControls();
+  renderDebugGutter();
+  const out = $("#trOut");
+  out.replaceChildren();
+  const firstZero = debugSteps.findIndex((s, i) => !s.error && s.count === 0 &&
+    (i === 0 || debugSteps[i - 1].count > 0));
+  const panels = document.createElement("div");
+  panels.className = "flowTables";
+  const tables = [];
+  for (let index = 0; index <= debugIndex; index++) {
+    const part = debugSteps[index];
+    if (index) {
+      const gap = document.createElement("div");
+      gap.className = "flowGap";
+      panels.appendChild(gap);
+    }
+    const panel = document.createElement("div");
+    panel.className = "flowPanel" + (index === debugIndex ? " active" : "");
+    panel.dataset.stepIndex = String(index);
+    const heading = document.createElement("h5");
+    heading.textContent = `Step ${index + 1}: ${part.text}`;
+    panel.appendChild(heading);
+    const count = document.createElement("div");
+    count.className = part.count ? "note" : "dies";
+    count.textContent = part.error ? "This step has an error" :
+      `${part.count} matching binding${part.count === 1 ? "" : "s"}`;
+    panel.appendChild(count);
+    if (index === firstZero) {
+      const note = document.createElement("div");
+      note.className = "dies";
+      note.textContent = "First step with no matching bindings.";
+      panel.appendChild(note);
+    }
+    if (part.error) {
+      const error = document.createElement("div");
+      error.className = "console";
+      error.textContent = part.error;
+      panel.appendChild(error);
+    } else tables[index] = renderBindings(part, panel, index ? debugSteps[index - 1] : null);
+    panels.appendChild(panel);
+  }
+  out.appendChild(panels);
+  if (flowObserver) flowObserver.disconnect();
+  const defaultCell = tables[debugIndex]?.querySelector("td[data-binding-column]") || null;
+  let focusedCell = defaultCell;
+  let focusStep = debugIndex;
+  const redraw = () => requestAnimationFrame(() =>
+    drawFlowLinks(panels, tables, debugIndex, focusedCell, focusStep));
+  flowObserver = new ResizeObserver(redraw);
+  flowObserver.observe(panels);
+  panels.addEventListener("pointerover", event => {
+    const cell = event.target.closest("td[data-binding-column]");
+    if (!cell || cell === focusedCell) return;
+    focusedCell = cell;
+    focusStep = Number(cell.closest(".flowPanel").dataset.stepIndex);
+    redraw();
+  });
+  panels.addEventListener("pointerleave", () => {
+    focusedCell = defaultCell;
+    focusStep = debugIndex;
+    redraw();
+  });
+  for (const panel of panels.querySelectorAll(".flowPanel")) panel.addEventListener("scroll", redraw);
+  redraw();
+  out.scrollTop = out.scrollHeight;
+  showCodeStep(step);
+  setHighlight(idsFromRows(step.rows, step.types));
+}
+
+async function runTrace() {
+  if (!S.session) {
+    $("#trOut").textContent = "Extract source before starting the debugger.";
+    return;
+  }
+  if (!activeRule) await refreshDebugRules();
+  if (!activeRule) { $("#trOut").textContent = "The Debug editor has no rule to run."; return; }
+  clearDebug(true);
+  const out = $("#trOut");
+  out.textContent = "Running rule steps…";
+  let result;
+  try {
+    result = await api("/api/trace", {
+      session: S.session, rule: activeRule.source,
+      context: $("#trEd").value.includes(".decl") ? $("#trEd").value : $("#qEd").value,
+      use_stdlib: $("#useStdlib").checked,
+    });
+  } catch (e) {
+    out.textContent = `Server unreachable: ${e.message}`;
+    return;
+  }
+  if (result.error) { out.textContent = result.error; return; }
+  debugSteps = result.steps || [];
+  if (!debugSteps.length) { out.textContent = "The rule has no body steps."; return; }
+  debugBreakpoints = new Set([...debugBreakpoints].filter(index => index < debugSteps.length));
+  const stop = nextDebugStop(-1);
+  debugIndex = stop.index;
+  debugStopReason = stop.reason;
+  showDebugStep();
+}
+$("#debugRestart").onclick = () => {
+  if (debugIndex > 0) { debugIndex = 0; debugStopReason = "start"; showDebugStep(); }
+};
+$("#debugPrev").onclick = () => {
+  if (debugIndex > 0) { debugIndex--; debugStopReason = ""; showDebugStep(); }
+};
+$("#debugNext").onclick = () => {
+  if (debugIndex + 1 < debugSteps.length) { debugIndex++; debugStopReason = ""; showDebugStep(); }
+};
+function nextDebugStop(fromIndex) {
+  for (let index = fromIndex + 1; index < debugSteps.length; index++) {
+    const firstEmpty = debugSteps[index].count === 0 &&
+      (index === 0 || debugSteps[index - 1].count > 0);
+    const emptyStop = $("#debugPauseEmpty").checked && firstEmpty;
+    if (!debugBreakpoints.has(index) && !emptyStop && index < debugSteps.length - 1) continue;
+    return { index, reason: debugBreakpoints.has(index) ? "breakpoint" :
+      emptyStop ? "first empty result" : "end" };
+  }
+  return null;
+}
+function continueTrace() {
+  const stop = nextDebugStop(debugIndex);
+  if (!stop) return;
+  debugIndex = stop.index;
+  debugStopReason = stop.reason;
+  showDebugStep();
+}
+$("#debugContinue").onclick = () => debugIndex < 0 ? runTrace() : continueTrace();
+
+// ---------- AST tab ----------
+
+const AST_KIND_HELP = {
+  CompoundStmt: "braced block", IfStmt: "if statement", ForStmt: "for loop",
+  WhileStmt: "while loop", ReturnStmt: "return statement", DeclStmt: "declaration",
+  CallExpr: "function call", DeclRefExpr: "reference to a named declaration",
+  ImplicitCastExpr: "conversion inserted by the compiler", ParenExpr: "parenthesized expression",
+  IntegerLiteral: "integer literal", StringLiteral: "string literal",
+  BinaryOperator: "binary operation", Assign: "assignment",
+};
+
+function renderAstTab() {
+  const out = $("#astOut");
+  out.replaceChildren();
+  const kinds = new Map();
+  for (const r of factRows("stmts")) kinds.set(r[0], r[1]);
+  for (const r of factRows("exprs")) kinds.set(r[0], r[1]);
+
+  const roles = new Map(factRows("stmt_role").map(r => [r[0] + ":" + r[1], r[2]]));
+  const children = new Map();
+  for (const rel of ["stmt_child", "expr_child"]) {
+    for (const r of factRows(rel)) {
+      if (!children.has(r[0])) children.set(r[0], []);
+      const list = children.get(r[0]);
+      if (!list.some(item => item.id === r[1]))
+        list.push({ id: r[1], index: +r[2], role: roles.get(r[0] + ":" + r[1]) });
+    }
+  }
+  for (const list of children.values()) list.sort((a, b) => a.index - b.index);
+
+  function row(id, kind, code, role, index) {
+    const el = document.createElement("div");
+    el.className = "astRow";
+    const add = (cls, value) => {
+      const span = document.createElement("span");
+      span.className = cls;
+      span.textContent = value;
+      el.appendChild(span);
+    };
+    if (index !== undefined) add("astIndex", `[${index}] `);
+    if (role) add("astRole", `[${role}] `);
+    add("astKind", kind);
+    if (code) add("astText", `  ${code.replace(/\s+/g, " ").slice(0, 100)}`);
+    if (AST_KIND_HELP[kind]) add("astHint", `  — ${AST_KIND_HELP[kind]}`);
+    const loc = S.loc.get(id);
+    if (loc) add("astLoc", `  ${loc.bl}:${loc.bc}`);
+    el.addEventListener("click", () => setHighlight([id]));
+    return el;
+  }
+
+  function node(id, role, depth, ancestors, index) {
+    const kind = kinds.get(id) || "Node";
+    const code = S.text.get(id) || "";
+    const descendants = children.get(id) || [];
+    if (!descendants.length || ancestors.has(id)) {
+      const leaf = row(id, kind, code, role, index);
+      leaf.classList.add("astLeaf");
+      return leaf;
+    }
+    const branch = document.createElement("details");
+    branch.open = depth < 3;
+    const summary = document.createElement("summary");
+    summary.appendChild(row(id, kind, code, role, index));
+    branch.appendChild(summary);
+    const next = new Set(ancestors);
+    next.add(id);
+    for (const child of descendants)
+      branch.appendChild(node(child.id, child.role, depth + 1, next, child.index));
+    return branch;
+  }
+
+  const functions = new Map(factRows("functions").map(r => [r[0], r[1]]));
+  const vars = new Map(factRows("variables").map(r => [r[0], r[1]]));
+  const types = new Map(factRows("types").map(r => [r[0], r[1]]));
+  const roots = factRows("blockscope").filter(r => r[1] === "0" && functions.has(r[2]));
+  roots.sort((a, b) => (S.loc.get(a[0])?.bl || 0) - (S.loc.get(b[0])?.bl || 0));
+  if (!roots.length) {
+    out.textContent = "No function body was extracted from this source.";
+    return;
+  }
+  for (const [body, , func] of roots) {
+    const branch = document.createElement("details");
+    branch.open = true;
+    const summary = document.createElement("summary");
+    summary.appendChild(row(func, "Function", functions.get(func), ""));
+    branch.appendChild(summary);
+    const params = factRows("func_params").filter(r => r[2] === func).sort((a, b) => +a[3] - +b[3]);
+    for (const p of params) {
+      const param = row(p[0], "Parameter", `${vars.get(p[0]) || "?"}: ${types.get(p[1]) || "?"}`, "");
+      param.classList.add("astLeaf");
+      branch.appendChild(param);
+    }
+    branch.appendChild(node(body, "body", 0, new Set()));
+    out.appendChild(branch);
+  }
+}
+
+for (const [button, open] of [["#astExpand", true], ["#astCollapse", false]]) {
+  $(button).addEventListener("click", () => {
+    for (const branch of document.querySelectorAll("#astOut details")) branch.open = open;
+  });
+}
+
+// ---------- facts + schema tabs ----------
+
+function renderFactsTab() {
+  const sel = $("#factRel");
+  const prev = sel.value;
+  sel.innerHTML = "";
+  const all = document.createElement("option");
+  all.value = "__all__";
+  all.textContent = "All facts";
+  sel.appendChild(all);
+  for (const rel of Object.keys(S.facts).sort()) {
+    const o = document.createElement("option");
+    o.value = rel; o.textContent = `${rel} (${S.facts[rel].length})`;
+    sel.appendChild(o);
+  }
+  if (prev === "__all__" || S.facts[prev]) sel.value = prev;
+  renderFactRel();
+}
+function renderFactRel() {
+  const rel = $("#factRel").value;
+  const out = $("#factsOut");
+  out.innerHTML = "";
+  if (!rel) return;
+  if (rel === "__all__") {
+    const names = Object.keys(S.facts).filter(name => S.facts[name].length).sort();
+    const total = names.reduce((sum, name) => sum + S.facts[name].length, 0);
+    $("#factCount").textContent = `${total} rows in ${names.length} relations`;
+    for (const name of names) {
+      const heading = document.createElement("h4");
+      heading.textContent = `${name} (${S.facts[name].length})`;
+      out.appendChild(heading);
+      const meta = (S.meta?.relations || []).find(r => r.name === name);
+      renderTable(meta ? meta.args.map(a => a[0]) : null, S.facts[name], out,
+                  meta ? meta.args.map(a => a[1]) : null);
+    }
+    return;
+  }
+  const meta = (S.meta?.relations || []).find(r => r.name === rel);
+  $("#factCount").textContent = meta ? meta.doc.split("\n")[0] : "";
+  renderTable(meta ? meta.args.map(a => a[0]) : null, S.facts[rel], out,
+              meta ? meta.args.map(a => a[1]) : null);
+}
+$("#factRel").addEventListener("change", renderFactRel);
+
+// ---------- tabs, wiring, init ----------
+
+for (const t of document.querySelectorAll("#tabs div")) {
+  t.onclick = () => {
+    document.querySelectorAll("#tabs div").forEach(x => x.classList.remove("active"));
+    document.querySelectorAll(".tabPane").forEach(x => x.classList.remove("active"));
+    t.classList.add("active");
+    $("#tab-" + t.dataset.tab).classList.add("active");
+    if (t.dataset.tab === "trace") refreshDebugRules();
+    if (debugIndex >= 0 && (t.dataset.tab === "query" || t.dataset.tab === "trace"))
+      requestAnimationFrame(() => showCodeStep(debugSteps[debugIndex]));
+  };
+}
+
+for (const handle of document.querySelectorAll(".editorResize")) {
+  const editor = handle.previousElementSibling;
+  let startY = 0;
+  let startHeight = 0;
+  handle.addEventListener("pointerdown", ev => {
+    startY = ev.clientY;
+    startHeight = editor.getBoundingClientRect().height;
+    handle.setPointerCapture(ev.pointerId);
+    ev.preventDefault();
+  });
+  handle.addEventListener("pointermove", ev => {
+    if (!handle.hasPointerCapture(ev.pointerId)) return;
+    const max = Math.max(110, handle.parentElement.clientHeight - handle.offsetHeight - 80);
+    const height = Math.min(max, Math.max(110, startHeight + ev.clientY - startY));
+    editor.style.flex = `0 0 ${height}px`;
+  });
+}
+
+function debounce(fn, ms) {
+  let t = null;
+  return () => { clearTimeout(t); t = setTimeout(fn, ms); };
+}
+const autoExtract = debounce(() => { if ($("#auto").checked) extract(); }, 1000);
+const autoQuery = debounce(() => { if ($("#auto").checked) runQuery(); }, 900);
+const autoRules = debounce(refreshDebugRules, 400);
+let lastQueryCopiedToDebug = "";
+
+function copyQueryToDebug(force = false) {
+  const shouldCopy = force || $("#trEd").value === lastQueryCopiedToDebug;
+  lastQueryCopiedToDebug = $("#qEd").value;
+  if (!shouldCopy) return;
+  $("#trEd").value = $("#qEd").value;
+  localStorage.setItem("relic.trace", $("#trEd").value);
+  activeRule = null;
+  clearDebug();
+  autoRules();
+}
+
+srcEd.addEventListener("input", () => {
+  localStorage.setItem("relic.src", srcEd.value);
+  paintSource();
+  autoExtract();
+});
+$("#qEd").addEventListener("input", () => {
+  localStorage.setItem("relic.query", $("#qEd").value);
+  copyQueryToDebug();
+  autoQuery();
+});
+$("#trEd").addEventListener("input", () => {
+  localStorage.setItem("relic.trace", $("#trEd").value);
+  activeRule = null;
+  clearDebug();
+  autoRules();
+});
+$("#qEd").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); runQuery(); }
+});
+$("#trEd").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); runTrace(); }
+});
+$("#extractBtn").onclick = extract;
+$("#useStdlib").addEventListener("change", () => { if ($("#auto").checked) runQuery(); });
+$("#lang").addEventListener("change", extract);
+
+let libraryQueries = [];
+let queryListError = false;
+function renderQueryPicker() {
+  const picker = $("#queryPicker");
+  const search = $("#querySearch").value.trim().toLowerCase();
+  picker.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = queryListError ? "Restart server to load queries" :
+    (search ? "Choose a match…" : `Choose a query… (${libraryQueries.length} files)`);
+  picker.appendChild(placeholder);
+  for (const [groupName, items] of [
+    ["Query library", libraryQueries.map(q => [q.name, `file:${q.name}`])],
+    ["Examples", EXAMPLES.map((example, index) => [example[0], `example:${index}`])],
+  ]) {
+    const matches = items.filter(([name]) => name.toLowerCase().includes(search));
+    if (!matches.length) continue;
+    const group = document.createElement("optgroup");
+    group.label = groupName;
+    for (const [name, value] of matches) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = name;
+      group.appendChild(option);
+    }
+    picker.appendChild(group);
+  }
+  if (picker.options.length === 1 && search) placeholder.textContent = "No matching query";
+}
+
+function loadQueryChoice() {
+  const choice = $("#queryPicker").value;
+  let source;
+  if (choice.startsWith("file:"))
+    source = libraryQueries.find(q => q.name === choice.slice(5))?.source;
+  else if (choice.startsWith("example:"))
+    source = EXAMPLES[Number(choice.slice(8))]?.[1];
+  if (source === undefined) return;
+  $("#qEd").value = source;
+  localStorage.setItem("relic.query", source);
+  copyQueryToDebug(true);
+  if (choice.startsWith("example:")) runQuery();
+}
+$("#querySearch").addEventListener("input", renderQueryPicker);
+$("#querySearch").addEventListener("keydown", ev => {
+  if (ev.key !== "Enter") return;
+  const first = [...$("#queryPicker").options].find(option => option.value);
+  if (!first) return;
+  ev.preventDefault();
+  $("#queryPicker").value = first.value;
+  loadQueryChoice();
+});
+$("#queryPicker").addEventListener("change", loadQueryChoice);
+
+async function init() {
+  srcEd.value = localStorage.getItem("relic.src") || DEFAULT_SRC;
+  $("#qEd").value = localStorage.getItem("relic.query") || DEFAULT_QUERY;
+  $("#trEd").value = localStorage.getItem("relic.trace") ?? $("#qEd").value;
+  lastQueryCopiedToDebug = $("#qEd").value;
+  paintSource();
+  paintCode($("#qEd"), $("#qHl"), null);
+  paintCode($("#trEd"), $("#trHl"), null);
+  renderDebugGutter();
+  refreshDebugRules();
+  try { S.meta = await api("/api/meta"); } catch (e) { /* server down */ }
+  try {
+    const loaded = await api("/api/queries");
+    if (!Array.isArray(loaded)) throw new Error("query list unavailable");
+    libraryQueries = loaded;
+  } catch (e) { queryListError = true; }
+  renderQueryPicker();
+  resize();
+  extract();
+}
+init();
+</script>
+</body>
+</html>

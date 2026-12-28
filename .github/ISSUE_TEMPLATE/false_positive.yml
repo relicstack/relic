@@ -1,0 +1,45 @@
+name: False positive
+description: A query reports a finding that should be absent.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a synthetic example without private data. For vulnerabilities
+        in Relic, use [private reporting](https://github.com/relicstack/relic/security/advisories/new).
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and environment
+      description: Include the engine and query revisions, operating system and Docker tag or native toolchain versions.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal code example
+      description: Specify the language and include the smallest example that reproduces the problem.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands to reproduce
+      description: Include the build, extraction or query commands, including inputs and compiler flags.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Why should the query omit this finding?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Which unexpected row did the query return?
+    validations:
+      required: true

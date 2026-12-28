@@ -1,0 +1,18 @@
+#pragma once
+
+// A branded id type for every node/entity.
+.type Id <: number
+
+// A source file.
+.decl files(file_id:Id, name:symbol)
+.input files
+
+// The absolute parent directory of a file in files. Files in the same
+// directory contribute one shared folder row.
+.decl folders(folder_id:Id, name:symbol)
+.input folders
+
+// The location of an element: a span from (beginLine, beginColumn) to
+// (endLine, endColumn) within `file`.
+.decl locations(node_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
+.input locations

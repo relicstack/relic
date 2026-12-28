@@ -1,0 +1,25 @@
+# Rust
+/target/
+
+# C++ extractor build trees (build/, build-asan/, build-dbg/, ...)
+languages/cpp/extractor/build*/
+
+# Generated Souffle facts and query outputs
+**/facts/
+**/out/
+
+# Editor / OS junk
+.DS_Store
+*.swp
+
+# Locally-built Souffle engine + wrapper
+/souffle/
+/queries/
+
+# Local reference material
+ref/
+/docs/internal/
+/tests/oracle/
+
+# Local agent instructions
+AGENTS.md

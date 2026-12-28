@@ -1,0 +1,113 @@
+name: CI
+
+# Compiles the extractor + CLI and runs every test on each PR and on pushes to
+# main, so a change that breaks the build or a query is caught before merge.
+# Enable branch protection on main (require the "build-and-test" check) to
+# actually block merging a red PR; this workflow only reports the status.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same branch/PR cancels the older, still-running job.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    # Pinned to jammy to match the Dockerfile's LLVM 22 apt repo. If you bump
+    # the runner, bump the llvm.org repo codename below to match.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Configure RELIC_APPROVED_CONTRIBUTORS as a JSON array of GitHub
+      # logins. Check the original PR author before checking out any code.
+      - name: Require an approved engine contributor
+        if: github.event_name == 'pull_request'
+        shell: python
+        env:
+          APPROVED_LOGINS: ${{ vars.RELIC_APPROVED_CONTRIBUTORS }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          import json
+          import os
+          import sys
+
+          try:
+              logins = json.loads(os.environ["APPROVED_LOGINS"])
+          except ValueError:
+              sys.exit("Set RELIC_APPROVED_CONTRIBUTORS to a JSON array of GitHub logins.")
+          if not isinstance(logins, list) or not all(
+              isinstance(login, str) and login.strip() for login in logins
+          ):
+              sys.exit("Invalid RELIC_APPROVED_CONTRIBUTORS configuration.")
+          if os.environ["PR_AUTHOR"].casefold() not in {login.casefold() for login in logins}:
+              sys.exit("The pull request author is not approved for engine contributions.")
+
+      - name: Check out the engine
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the query library
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: relicstack/relic-queries
+          ref: refs/tags/v0.1.0
+          path: queries
+          persist-credentials: false
+
+      - name: Install base toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git curl ca-certificates gnupg bear
+
+      - name: Install LLVM/Clang 22
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-22 clang-format-22 libclang-22-dev llvm-22-dev
+
+      - name: Install Soufflé
+        run: |
+          curl -fsSL https://souffle-lang.github.io/ppa/souffle-key.public \
+            | sudo gpg --dearmor -o /usr/share/keyrings/souffle.gpg
+          echo "deb [signed-by=/usr/share/keyrings/souffle.gpg] https://souffle-lang.github.io/ppa/ubuntu/ stable main" \
+            | sudo tee /etc/apt/sources.list.d/souffle.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends souffle
+
+      - name: Set up Rust
+        run: |
+          rustup default stable
+          rustup component add rustfmt clippy
+
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+
+      - name: C++ format check
+        run: clang-format-22 --dry-run --Werror languages/cpp/extractor/src/*.cpp languages/cpp/extractor/src/*.h
+
+      - name: Build extractor + CLI
+        run: make build
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+
+      - name: Unit tests
+        run: cargo test --all --locked
+
+      - name: End-to-end query tests
+        run: ./scripts/test.sh

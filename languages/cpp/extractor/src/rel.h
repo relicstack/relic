@@ -1,0 +1,40 @@
+#pragma once
+
+#include <cstddef>
+
+// clang-format off
+// Add new relations to the RELIC_RELATIONS macro below, and they will be added 
+// to the Rel enum and kRelName array.
+#define RELIC_RELATIONS(X)                                                    \
+  X(functions) X(func_decls) X(func_params) X(decl_refs_func) X(variables)    \
+  X(calls) X(call_args) X(decl_refs_var) X(var_inits) X(assigns) X(returns)   \
+  X(expr_child) X(files) X(locations) X(expr_text) X(indirect_calls)          \
+  X(member_refs) X(subscript_refs) X(modifies) X(exprs) X(stmts)              \
+  X(stmt_child) X(stmt_role) X(jump) X(blockscope) X(cfg_edge)                \
+  X(decl_stmt_vars) X(expr_types) X(const_values) X(types) X(func_ret)        \
+  X(derived_types) X(builtin_types) X(array_sizes) X(user_types)              \
+  X(func_ret_types) X(func_param_types) X(user_type_sizes) X(written_type)    \
+  X(fields) X(bit_fields) X(enum_constants) X(pointer_sizes) X(type_uses)     \
+  X(decl_specifiers) X(attributes) X(static_asserts) X(casts) X(macros)       \
+  X(includes) X(preproc_conds) X(macro_uses) X(macro_undefs)                  \
+  X(macro_generated) X(pragmas) X(embeds) X(var_decls) X(field_inits)         \
+  X(element_inits) X(macro_args_pre) X(macro_args_post) X(vla_sizes)          \
+  X(attribute_args) X(builtin_functions) X(comments) X(comment_binding)        \
+  X(folders)
+
+enum class Rel {
+#define X(name) name,
+  RELIC_RELATIONS(X)
+#undef X
+  count
+};
+
+static constexpr const char *kRelName[] = {
+#define X(name) #name,
+  RELIC_RELATIONS(X)
+#undef X
+};
+// clang-format on
+
+static_assert(sizeof(kRelName) / sizeof(*kRelName) == static_cast<size_t>(Rel::count),
+              "kRelName is out of sync with enum Rel");

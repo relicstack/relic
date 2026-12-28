@@ -1,0 +1,26 @@
+# relic configuration. Paths are relative to this file (the repo root).
+
+# Souffle binary or wrapper. This repo ships a wrapper around a locally-built
+# Souffle; point at a system `souffle` instead if you have one on PATH.
+souffle = "./scripts/souffle.sh"
+
+# bear: used by `create-db --build` to trace a build into a compilation database.
+bear = "bear"
+
+# Policy facts (source/sink/sanitizer lists), layered into every query. Live in
+# the separate query library repo, checked out at ./queries.
+data_dir = "queries/data/cpp"
+
+# The schema root: the fact contract the extractor emits and queries are written
+# against. Passed to Souffle so `stdlib.dl` can `#include "schema/cpp.dl"`.
+model_dir = "model"
+
+# The query library (`lib/`, `queries/`) is its own repo, checked out at
+# ./queries. Passed to Souffle as an extra include root so a query can
+# `#include "lib/stdlib.dl"`.
+include_dirs = ["queries"]
+
+# Languages, selected explicitly via `create-db --lang <name>`.
+# Add a block here to register a new language frontend.
+[languages.cpp]
+extractor = "languages/cpp/extractor/build/relic-cpp-extractor"

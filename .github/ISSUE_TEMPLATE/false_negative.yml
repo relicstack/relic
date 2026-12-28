@@ -1,0 +1,45 @@
+name: False negative
+description: A query misses an expected result.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a synthetic example without private data. For vulnerabilities
+        in Relic, use [private reporting](https://github.com/relicstack/relic/security/advisories/new).
+  - type: textarea
+    id: environment
+    attributes:
+      label: Versions and environment
+      description: Include the engine and query revisions, operating system and Docker tag or native toolchain versions.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal code example
+      description: Specify the language and include the smallest example that reproduces the problem.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands to reproduce
+      description: Include the build, extraction or query commands, including inputs and compiler flags.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: Which row should the query return, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What did the query return instead?
+    validations:
+      required: true

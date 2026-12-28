@@ -1,0 +1,19 @@
+# Changelog
+
+## 0.1.0
+
+First public preview for C on Linux. Use the [Docker quickstart](README.md#quickstart-with-docker)
+or build with LLVM/Clang 22, Rust, and Soufflé.
+
+- Build a database from C files, a compilation database, or a build recorded
+  by Bear. Set `--project-root` to limit extraction to project declarations.
+- Trace the [TPM simulator build](docs/example.md) and follow a call from the
+  simulator entry point to its definition in the TPM library.
+- Run [34 queries](https://github.com/relicstack/relic-queries/tree/v0.1.0)
+  against schema version 1. Inspect results as tables or JSON, or use the
+  JSON-RPC query server.
+- Explore the syntax tree, inspect facts, and step through Datalog rules
+  with breakpoints in the [Workbench](tools/workbench/).
+
+The CLI and schema can change between previews. Check the
+[known limitations](docs/limitations.md) before interpreting results.

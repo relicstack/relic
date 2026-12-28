@@ -1,0 +1,773 @@
+#pragma once
+#include "core.dl"
+
+// functions(func_id, name, kind, is_variadic): a function entity, keyed by a
+// stable id (its USR).
+//   e.g. `int main() {...}` -> (id, "main", "Function", 0)
+//   kind: Function | Method | Constructor | Destructor
+//   is_variadic: 1 for a variadic function, 0 otherwise
+// joins:
+//   func_id : join get_location(func_id, ...) for the source span (only a
+//             definition emits one)
+//   func_id : join func_decls(_, func_id, is_definition) for its declaration
+//             sites, func_ret / func_params for its return type and parameters
+.decl functions(func_id:Id, name:symbol, kind:symbol, is_variadic:number)
+.input functions
+
+// builtin_functions(func_id): the function is a compiler builtin recognized by Clang
+// (`__builtin_*`, and libc functions Clang knows such as `memcpy`/`malloc`). This
+// lets a query treat a known builtin apart from a user function of the same name.
+//   e.g. a call to `memcpy` -> builtin_functions(<memcpy>)
+// joins:
+//   func_id : join functions(func_id, name, kind, _) for the function
+.decl builtin_functions(func_id:Id)
+.input builtin_functions
+
+// func_decls(decl_id, func_id, is_definition): one declaration site of a function,
+// keyed on a fresh id (decl_id) and the function's stable id (func_id).
+// Each declaration is a separate row, even if they share the same func_id.
+// is_definition is 1 for a definition, 0 for a prototype.
+//   e.g. `void f(); void f(){}` -> two rows, same func_id, is_definition 0 then 1
+// joins:
+//   decl_id : join get_location(decl_id, ...) for this declaration site's
+//             source span
+//   func_id : join functions(func_id, name, kind, _) for the function it declares
+.decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
+.input func_decls
+
+// func_params(param_id, type_id, func_id, index): a parameter of `func_id`, at position
+// `index`, of type `type_id`.
+//   e.g. `void run(char *cmd)` -> cmd is (id, <id of "char *">, run, 0)
+// joins:
+//   param_id : join get_location(param_id, ...) for its source span
+//   param_id : join variables(param_id, ...) for the parameter as a variable
+//   type_id  : join types(type_id, name) for its spelling
+//   func_id  : join functions(func_id, name, kind, _) for the owning function
+.decl func_params(param_id:Id, type_id:Id, func_id:Id, index:number)
+.input func_params
+
+// var_decls(decl_id, var_id, kind): one declaration site of a variable, keyed on a
+// fresh node id (decl_id) and the variable's stable id (var_id, the same id as in
+// `variables`). Each site is its own row even when they share var_id. kind is
+// "definition", "tentative" (a file-scope `int x;` with no initializer), or
+// "declaration" (`extern int x;`).
+//   e.g. `extern int x; int x = 5;` -> (d1, x, "declaration"), (d2, x, "definition")
+// joins:
+//   decl_id : join get_location(decl_id, ...) for this declaration site's
+//             source span
+//   var_id  : join variables(var_id, ...) for the variable
+.decl var_decls(decl_id:Id, var_id:Id, kind:symbol)
+.input var_decls
+
+// variables(var_id, name, kind, type_id, func_id): a variable declaration, keyed by
+// a stable id (its USR).
+//   e.g. `char *p;` inside f() -> (id, "p", "Local", <id of "char *">, <f's id>)
+//   kind: Parameter | Local | Global
+//   func_id: the enclosing function for a local/parameter; 0 for a global.
+// joins:
+//   var_id  : join get_location(var_id, ...) for its source span, var_decls(_,
+//             var_id, _) for its declaration sites
+//   type_id : join types(type_id, name) for its spelling
+//   func_id : join functions(func_id, name, kind, _) for the enclosing function (0
+//             for a global)
+.decl variables(var_id:Id, name:symbol, kind:symbol, type_id:Id, func_id:Id)
+.input variables
+
+// var_inits(var_id, init_expr_id, enc_func_id): `var_id` is declared with an
+// initializer `init_expr_id`.
+//   e.g. `char *p = getenv("X")` -> (<p var>, <getenv call>)
+// joins:
+//   var_id       : join variables(var_id, ...) for the variable
+//   init_expr_id : join get_location / expr_text for the initializer's span and
+//                  text; for a scalar initializer join exprs / const_values /
+//                  decl_refs_var. For a written initializer list, join its
+//                  InitListExpr ID to field_inits.agg_id or element_inits.agg_id.
+//   enc_func_id  : join functions(enc_func_id, ...) for the enclosing function
+//                  (0 at file scope)
+.decl var_inits(var_id:Id, init_expr_id:Id, enc_func_id:Id)
+.input var_inits
+
+// field_inits(agg_id, init_id, field_id, position, is_designated): a struct/union
+// aggregate initializer `struct S s = {.x = 1}` and, per value, the field it initializes.
+// `position` is the value's order inside `{...}` (0-based), not the field's
+// declaration order. `is_designated` is 1 for a `.field = v` designator and 0
+// for a positional value.
+//   e.g. `struct S { int a, b; }; struct S s = { .b = 2, .a = 1 };`
+//        -> (<ile>, <2>, b, 0, 1), (<ile>, <1>, a, 1, 1)
+// joins:
+//   agg_id   : join get_location(agg_id, ...) for the `{...}` span
+//   init_id  : join get_location / expr_text for the value, exprs /
+//              const_values / decl_refs_var for what it is
+//   field_id : join fields(field_id, ...) for the initialized field
+.decl field_inits(agg_id:Id, init_id:Id, field_id:Id, position:number, is_designated:number)
+.input field_inits
+
+// element_inits(agg_id, init_id, index, position, is_designated): an array aggregate
+// initializer `{ ... }` and, per value, the element index it initializes. index is the
+// array element position. `position` is source order (0-based). `is_designated` is 1 for
+// an `[i] = v` designator, 0 for a positional value.
+//   e.g. `int a[] = { [2] = 9, 8 };` -> (<ile>, <9>, 2, 0, 1), (<ile>, <8>, 3, 1, 0)
+// joins:
+//   agg_id  : join get_location(agg_id, ...) for the `{...}` span
+//   init_id : join get_location / expr_text for the value, exprs / const_values
+//             / decl_refs_var for what it is
+.decl element_inits(agg_id:Id, init_id:Id, index:number, position:number, is_designated:number)
+.input element_inits
+
+// calls(call_id, caller_id, callee_id, kind): a call, the function it sits in,
+// and the function it invokes. kind is "Method", "Operator", "Function" or "Indirect".
+//   e.g. `void f(){ system(p); }` -> (call, f, system, "Function")
+// joins:
+//   call_id   : join get_location / expr_text for the call's span and text,
+//               exprs / call_args for the node and its arguments
+//   caller_id : join functions(caller_id, ...) for the caller (0 outside any
+//               function, and for indirect calls)
+//   callee_id : join functions(callee_id, ...) for the callee (0 for an
+//               indirect call)
+.decl calls(call_id:Id, caller_id:Id, callee_id:Id, kind:symbol)
+.input calls
+
+// indirect_calls(call_id, ptr_id, enc_func_id): a call through a function pointer.
+//  e.g. `void f(){ (*fp)(p); }` -> (call, fp)
+// joins:
+//   call_id     : join calls(call_id, ...) for the call row, get_location for
+//                 its span
+//   ptr_id      : join get_location / expr_text / exprs / decl_refs_var for the
+//                 function-pointer expression
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl indirect_calls(call_id:Id, ptr_id:Id, enc_func_id:Id)
+.input indirect_calls
+
+// call_args(call_id, pos, arg_id, enc_func_id): the argument expression at
+// position `pos` (0-based) of `call`.
+//   e.g. `system(p)` -> (call, 0, <p expr_id>)
+// joins:
+//   call_id     : join calls(call_id, ...) for the call
+//   arg_id      : join get_location / expr_text / exprs / decl_refs_var for the
+//                 argument expression
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl call_args(call_id:Id, pos:number, arg_id:Id, enc_func_id:Id)
+.input call_args
+
+// decl_refs_var(expr_id, var_id, func_id): expression `expr_id` is a reference to
+// variable `var_id`, occurring inside function `func_id`.
+//   e.g. the `p` in `void f(){ system(p); }` -> (<p expr_id>, <p var_id>, <f's id>)
+// joins:
+//   expr_id : join get_location / expr_text for this reference's span and text,
+//             exprs for its node
+//   var_id  : join variables(var_id, ...) for the referenced variable
+//   func_id : join functions(func_id, ...) for the enclosing function (0 at
+//             file scope)
+.decl decl_refs_var(expr_id:Id, var_id:Id, func_id:Id)
+.input decl_refs_var
+
+// decl_refs_func(expr_id, func_id, enc_func_id): expression `expr_id` is a
+// reference to function `func_id`, occurring inside function `enc_func_id`.
+//   e.g. the `system` in `system(p)` -> (<system expr_id>, <system func_id>, <enclosing fn>)
+// joins:
+//   expr_id     : join get_location / expr_text / exprs for this reference
+//   func_id     : join functions(func_id, ...) for the referenced function
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+//                 (0 at file scope)
+.decl decl_refs_func(expr_id:Id, func_id:Id, enc_func_id:Id)
+.input decl_refs_func
+
+// assigns(lhs_id, rhs_id, enc_func_id): an assignment `lhs = rhs` (the `=` operator).
+// A full replacement of the lhs, distinct from `modifies`.
+//   e.g. `p = q;` -> (<p expr_id>, <q expr_id>)
+// joins:
+//   lhs_id      : join get_location / expr_text / exprs for the lhs;
+//                 decl_refs_var(lhs_id, ...) when it is a plain variable
+//                 reference
+//   rhs_id      : join get_location / expr_text / exprs for the rhs
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl assigns(lhs_id:Id, rhs_id:Id, enc_func_id:Id)
+.input assigns
+
+// returns(expr_id, enc_func_id): function `enc_func_id` returns the value of
+// expression `expr_id`.
+//   e.g. `char *f() { return p; }` -> (<p expr_id>, f)
+// joins:
+//   expr_id     : join get_location / expr_text / exprs for the returned
+//                 expression
+//   enc_func_id : join functions(enc_func_id, ...) for the returning function
+.decl returns(expr_id:Id, enc_func_id:Id)
+.input returns
+
+// member_refs(expr_id, member_id, enc_func_id): expression `expr_id` is a
+// reference to member `member_id`, occurring inside function `enc_func_id`.
+//   e.g. the `x` in `p->x` -> (<x expr_id>, <x member_id>, <enclosing fn>)
+// joins:
+//   expr_id     : join get_location / expr_text / exprs for this access
+//   member_id   : join fields(member_id, ...) for the accessed field (member_id
+//                 is the field's USR)
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+//                 (0 at file scope)
+.decl member_refs(expr_id:Id, member_id:Id, enc_func_id:Id)
+.input member_refs
+
+// subscript_refs(ase_id, array_id, index_id, enc_func_id): expression `ase_id` is an
+// array subscript `array[index]`, occurring inside function `enc_func_id`.
+//   e.g. the `arr[i]` -> (<arr[i] expr_id>, <arr var_id>, <i expr_id>, <enclosing fn>)
+// joins:
+//   ase_id      : join get_location / expr_text / exprs for the `a[i]`
+//                 expression
+//   array_id    : join variables(array_id, ...) for the array variable (a USR,
+//                 same as decl_refs_var.var_id)
+//   index_id    : join const_values(index_id, ...) for a constant index, exprs
+//                 / decl_refs_var for a runtime one
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl subscript_refs(ase_id:Id, array_id:Id, index_id:Id, enc_func_id:Id)
+.input subscript_refs
+
+// modifies(target_id, source_id, kind, enc_func_id): a read-modify-write of the lvalue
+// `target_id` - a `++`/`--` or a compound assignment (`+=`, `|=`, ...). Counts as a
+// write. source_id is the operand that flows into target for a compound assignment, or
+// 0 for ++/-- (no operand). kind is "inc"/"dec" for ++/--, or the operator ("+=", "-=",
+// ...) for a compound assignment. Distinct from `assigns`, which is a full replacement
+// of the lhs - so kill-on-reassignment analysis can tell them apart.
+//   e.g. `g++;` -> (<g ref>, 0, "inc");   `g += x;` -> (<g ref>, <x expr id>, "+=")
+// joins:
+//   target_id   : join get_location / expr_text / exprs for the modified
+//                 lvalue; decl_refs_var(target_id, ...) when it is a plain
+//                 variable reference
+//   source_id   : join exprs / expr_text for the operand of a compound
+//                 assignment (0 for ++/--)
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl modifies(target_id:Id, source_id:Id, kind:symbol, enc_func_id:Id)
+.input modifies
+
+// exprs(expr_id, kind, enc_func_id): the kind of an expression node. One row per expression.
+// Binary/unary operators fold in the operator, so the operator is queryable
+// without parsing text.
+//   e.g. `a + b` -> "Add";  `*p` -> "Deref";  `&x` -> "AddrOf";  `a = b` -> "Assign";
+//        `p` -> "DeclRefExpr";  `"hi"` -> "StringLiteral";  `f()` -> "CallExpr"
+//   full list of every kind string, with examples: docs/cpp/expr-kinds.md
+// joins:
+//   expr_id     : join get_location(expr_id, ...) for its span,
+//                 expr_text(expr_id, ...) for its text
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+//                 (0 at file scope)
+.decl exprs(expr_id:Id, kind:symbol, enc_func_id:Id)
+.input exprs
+
+// expr_child(parent_id, child_id, index, enc_func_id): expression `parent` has `child` as its
+// immediate sub-expression at operand position `index` (0-based, in AST order -
+// e.g. the left operand of a binary op is 0, the right is 1).
+//   e.g. `a - b` -> (<a-b>, <a>, 0), (<a-b>, <b>, 1)
+// joins:
+//   parent_id   : join exprs(parent_id, ...) / get_location for the parent
+//                 expression
+//   child_id    : join exprs(child_id, ...) / get_location / expr_text for the
+//                 child expression
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl expr_child(parent_id:Id, child_id:Id, index:number, enc_func_id:Id)
+.input expr_child
+
+// stmts(stmt_id, kind, enc_func_id): the kind of a statement node, one row per statement. The
+// kind is Clang's statement class name, except `if constexpr`/`if consteval`/
+// `if !consteval` get distinct kinds (ConstexprIfStmt/ConstevalIfStmt/
+// NegatedConstevalIfStmt) since Clang folds them into one IfStmt class.
+//   e.g. `return p;` -> "ReturnStmt";  `if (x) { ... }` -> "IfStmt";  `for(...) { ... }` -> "ForStmt"
+//   full list of every kind string, with examples: docs/cpp/stmt-kinds.md
+// joins:
+//   stmt_id     : join get_location(stmt_id, ...) for its source span
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+//                 (0 at file scope)
+.decl stmts(stmt_id:Id, kind:symbol, enc_func_id:Id)
+.input stmts
+
+// stmt_child(parent_id, child_id, index, enc_func_id): statement `parent_id` has `child_id`
+// as its immediate child at position `index` (0-based, in AST child order,
+// stable across omitted slots like the empty clauses of `for (;;)`). The child
+// may be a statement or an expression (e.g. an `if`'s condition).
+//   e.g. `{ a(); b(); }` -> (block, <a()>, 0), (block, <b()>, 1)
+// joins:
+//   parent_id   : join stmts(parent_id, ...) for the parent statement
+//   child_id    : join get_location(child_id, ...) for its span; join stmts
+//                 (statement child) or exprs (expression child) for its kind,
+//                 expr_text for an expression child's text
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl stmt_child(parent_id:Id, child_id:Id, index:number, enc_func_id:Id)
+.input stmt_child
+
+// stmt_role(parent_id, child_id, role, enc_func_id): the semantic role of a
+// control statement's child, so a query names the part instead of guessing a
+// child index. Only named children get a row. role is one of: "init", "cond",
+// "then", "else", "body", "inc".
+//   e.g. `if (c) t; else e;` -> (if, c, "cond"), (if, t, "then"), (if, e, "else")
+//        `for (i=0; i<n; i++) b;` -> (for, i=0, "init"), (for, i<n, "cond"),
+//                                    (for, i++, "inc"), (for, b, "body")
+// joins:
+//   parent_id   : join stmts(parent_id, ...) for the control statement
+//   child_id    : join get_location(child_id, ...) for its span; join stmts or
+//                 exprs for its kind, expr_text for an expression child
+//                 (cond/inc)
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl stmt_role(parent_id:Id, child_id:Id, role:symbol, enc_func_id:Id)
+.input stmt_role
+
+// cfg_edge(pred_id, succ_id, enc_func_id): the next statement or expression
+// in Clang's control-flow graph. Edges connect consecutive nodes in a block
+// and the last node of a block to each successor's first node. Empty blocks
+// are skipped. A branch can have more than one successor.
+// Join either endpoint to stmts or exprs and enc_func_id to functions.
+.decl cfg_edge(pred_id:Id, succ_id:Id, enc_func_id:Id)
+.input cfg_edge
+
+// expr_types(expr_id, type_id, value_category, enc_func_id): the type of an
+// expression and its value category.
+//   e.g. `p` of type char* used as an lvalue -> (<p>, <id of "char *">, "lvalue")
+//   value_category: "lvalue" | "xvalue" | "prvalue"
+// xvalue and prvalue are both rvalues, but xvalues are "expiring" (e.g. a
+// function returning a reference, or a cast to an rvalue reference), while prvalues
+// are "pure" (e.g. a literal, or a function returning by value).
+// joins:
+//   expr_id     : join exprs(expr_id, ...) / get_location for the expression
+//   type_id     : join types(type_id, name) for its spelling
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl expr_types(expr_id:Id, type_id:Id, value_category:symbol, enc_func_id:Id)
+.input expr_types
+
+// const_values(expr_id, value, enc_func_id): the folded constant value of an expression, if
+// it has one. String literals record their content; anything reducible to an
+// integer constant (a literal, `1 + 2`, `sizeof(int)`, an enum constant) records
+// the integer. Null pointer constants, including C's `((void *)0)`, record
+// "0". Non-constant expressions get no row.
+//   e.g. `1 + 2` -> (<expr_id>, "3");  `"sh"` -> (<expr_id>, "sh")
+// joins:
+//   expr_id     : join exprs(expr_id, ...) / get_location / expr_text for the
+//                 expression
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl const_values(expr_id:Id, value:symbol, enc_func_id:Id)
+.input const_values
+
+// expr_text(expr_id, text, enc_func_id): the source text of an expression, if relic can recover it.
+//   For a macro subexpression with no contiguous source text, use the written
+//   argument where possible. Otherwise Clang prints the expanded expression.
+//   e.g. `system(p)` -> (<system call expr_id>, "system(p)")
+// joins:
+//   expr_id     : join exprs(expr_id, ...) / get_location for the expression
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl expr_text(expr_id:Id, text:symbol, enc_func_id:Id)
+.input expr_text
+
+// jump(jump_id, label, target_id, enc_func_id): where a jump transfers control.
+// jump_id is a goto/break/continue statement. target_id is the statement control
+// goes to: for `goto L` the LabelStmt of `L`; for `break`/`continue` the nearest
+// enclosing loop (or switch, for `break`). label is the target label name for a
+// goto, "" for break/continue.
+//   e.g. `goto done;`            -> (goto, "done", <done: LabelStmt>, <fn>)
+//        `break;` in a while     -> (break, "", <while>, <fn>)
+//        `continue;` in a for    -> (continue, "", <for>, <fn>)
+// joins:
+//   jump_id     : join stmts(jump_id, ...) / get_location for the
+//                 goto/break/continue statement
+//   target_id   : join stmts(target_id, ...) / get_location for the destination
+//                 statement
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+.decl jump(jump_id:Id, label:symbol, target_id:Id, enc_func_id:Id)
+.input jump
+
+// blockscope(block_id, enclosing_block_id, enc_func_id): a `{ ... }` block and the
+// block that immediately encloses it. enclosing_block_id is 0 when the block is a
+// function body (no outer block) — use enc_func_id for the function in that case.
+//   e.g. `void f(){ int x; { int y; } }` -> blockscope(B0, 0, f), blockscope(B1, B0, f)
+// To find the block a statement or expression sits in, take the nearest CompoundStmt
+// that has it as a `descendant`, then follow enclosing_block_id up this relation to
+// walk the enclosing block chain outward.
+// joins:
+//   block_id           : join stmts(block_id, ...) / get_location for the
+//                        `{...}` block
+//   enclosing_block_id : join stmts / blockscope for the enclosing block (0 for
+//                        a function body)
+//   enc_func_id        : join functions(enc_func_id, ...) for the enclosing
+//                        function
+.decl blockscope(block_id:Id, enclosing_block_id:Id, enc_func_id:Id)
+.input blockscope
+
+// decl_stmt_vars(decl_stmt_id, index, var_id, enc_func_id): a DeclStmt (`int x, y;`)
+// and the variables it declares, in source order. index is the variable's 0-based
+// position in the statement. Only variables are bound (local types/typedefs are
+// skipped, they have no variables row to join).
+//   e.g. `int x, y;` -> (<declstmt>, 0, <x>, <fn>), (<declstmt>, 1, <y>, <fn>)
+// joins:
+//   decl_stmt_id : join stmts(decl_stmt_id, ...) / get_location for the
+//                  DeclStmt
+//   var_id       : join variables(var_id, ...) for the declared variable
+//   enc_func_id  : join functions(enc_func_id, ...) for the enclosing function
+.decl decl_stmt_vars(decl_stmt_id:Id, index:number, var_id:Id, enc_func_id:Id)
+.input decl_stmt_vars
+
+// types(type_id, name): a type entity, keyed by a stable id (its USR). The name is
+// the type as written, e.g. "int", "char *", "struct foo". Each type is emitted
+// only once, even if it appears in multiple declarations.
+//   e.g. `int x; char *p;` -> (id1, "int"), (id2, "char *")
+// joins:
+//   type_id : join derived_types / builtin_types / user_types / array_sizes /
+//             pointer_sizes for its structure and size
+.decl types(type_id:Id, name:symbol)
+.input types
+
+// func_ret(func_id, type_id): the return type of a declared function entity.
+// A `void` function gets a row too, pointing at the `void` type. Distinct from
+// `func_ret_types`, which is the return of a function *type* (a function-pointer target).
+//   e.g. `char *f() {...}` -> (<f's id>, <id of "char *">)
+// joins:
+//   func_id : join functions(func_id, ...) for the function
+//   type_id : join types(type_id, name) for the return type spelling
+.decl func_ret(func_id:Id, type_id:Id)
+.input func_ret
+
+// derived_types(type_id, kind, element_id): a type built from another type - a
+// pointer, reference, or member-pointer. `type_id` is the derived type, and
+// `element_id` the type it is built from. `kind` is the derivation (from type_kind:
+// "Pointer", "Reference", "MemberPointer").
+//   e.g. `char *` -> (<id of "char *">, "Pointer", <id of "char">)
+// A chain decomposes fully: `char **` -> Pointer to `char *` -> Pointer to `char`,
+// so following `element_id` through `derived_types` walks the type down to its
+// innermost element.
+// joins:
+//   type_id    : join types(type_id, name) for the derived type's spelling
+//   element_id : join types(element_id, name) for the type it is built from
+//                (follow derived_types again to walk the chain)
+.decl derived_types(type_id:Id, kind:symbol, element_id:Id)
+.input derived_types
+
+// builtin_types(type_id, kind, size, sign, alignment): a built-in leaf type (int, char,
+// double, void, ...) with its size in bytes, its signedness, and its byte alignment.
+// Every type chain bottoms out at one of these.
+//   kind: Clang's builtin tag ("Int", "Char_S", "Bool", "Double", "Void", ...), stable across
+//         spelling and platform, so `int` and `long` are distinct even at the same size/sign
+//   size: bytes; 0 for void and other incomplete/unknown-size types
+//   sign: "Signed" | "Unsigned" | "None" (floats, void, non-integers are None)
+//   alignment: bytes; 0 when the size is unknown (void)
+//   e.g. `int` -> (<id of "int">, "Int", 4, "Signed", 4);  `void` -> (<id>, "Void", 0, "None", 0)
+// joins:
+//   type_id : join types(type_id, name) for its spelling
+.decl builtin_types(type_id:Id, kind:symbol, size:number, sign:symbol, alignment:number)
+.input builtin_types
+
+// array_sizes(type_id, num_elements, byte_size, alignment): a fixed-size array's
+// element count, total size in bytes, and byte alignment. Only constant-size arrays
+// get a row - a flexible/incomplete array (`char[]`) or a VLA (`char[n]`) has no
+// compile-time count, so it appears in `types`/`derived_types` but not here.
+//   e.g. `char buf[16]` -> (<id>, 16, 16, 1);  `int m[4]` -> (<id>, 4, 16, 4)
+// joins:
+//   type_id : join types(type_id, name) for its spelling,
+//             derived_types(type_id, ...) for the element type
+.decl array_sizes(type_id:Id, num_elements:number, byte_size:number, alignment:number)
+.input array_sizes
+
+// vla_sizes(var_id, size_expr_id): a C99 variable-length array variable `T v[n]` and its
+// runtime size expression. Keyed on the variable, not the type, because distinct VLAs
+// (`int[n]`, `int[m]`) share one canonical type id. Only VLA-typed variables get a row.
+//   e.g. `void f(int n){ int a[n + 1]; }` -> (<a>, <n + 1 expr>)
+// joins:
+//   var_id       : join variables(var_id, ...) for the VLA variable
+//   size_expr_id : join exprs / get_location / expr_text for the size
+//                  expression; follow expr_child / decl_refs_var for what
+//                  controls it
+.decl vla_sizes(var_id:Id, size_expr_id:Id)
+.input vla_sizes
+
+// user_types(type_id, kind): a user-defined tagged type - a struct, union, class,
+// or enum. kind refines what `type_kind` calls "Record"/"Enum" into the exact tag.
+//   kind: "Struct" | "Union" | "Class" | "Enum"
+//   e.g. `struct S {...}` -> (<id of "struct S">, "Struct")
+// joins:
+//   type_id : join types(type_id, name) for its spelling, user_type_sizes for
+//             its size, fields for its members (struct/union), enum_constants
+//             for its values (enum)
+.decl user_types(type_id:Id, kind:symbol)
+.input user_types
+
+// func_ret_types(type_id, return_type_id): the return type of a function *type*
+// (e.g. a function-pointer target). Distinct from `func_ret`, which is a declared
+// function entity's return.
+//   e.g. `int (*fp)(char*)` -> its `int(char*)` type has (<id>, <id of "int">)
+// joins:
+//   type_id        : join types(type_id, name) for the function type's spelling
+//   return_type_id : join types(return_type_id, name) for the return spelling
+.decl func_ret_types(type_id:Id, return_type_id:Id)
+.input func_ret_types
+
+// func_param_types(type_id, index, arg_type_id): a function type's parameter type
+// at position `index` (0-based). Only prototype function types (with declared
+// params) get rows; an old-style `int()` with unknown params gets none.
+//   e.g. `int(char*, int)` -> (<id>, 0, <id of "char *">), (<id>, 1, <id of "int">)
+// joins:
+//   type_id     : join types(type_id, name) for the function type's spelling
+//   arg_type_id : join types(arg_type_id, name) for the parameter type's
+//                 spelling
+.decl func_param_types(type_id:Id, index:number, arg_type_id:Id)
+.input func_param_types
+
+// user_type_sizes(type_id, byte_size, alignment): the size in bytes and byte alignment
+// of a complete struct/union/class/enum (its `sizeof`/`alignof`). Only complete types
+// get a row: a forward declaration (`struct S;` with no body) has no known size, so it
+// appears in `types`/`user_types` but not here.
+//   e.g. `struct S { int a; char b[8]; }` -> (<id>, 12, 4);  a `union` -> max member
+// joins:
+//   type_id : join types(type_id, name) for its spelling, user_types(type_id,
+//             ...) for its tag
+.decl user_type_sizes(type_id:Id, byte_size:number, alignment:number)
+.input user_type_sizes
+
+// pointer_sizes(type_id, byte_size, alignment): the size in bytes and byte alignment
+// of a pointer type.
+//   e.g. `char *` on a 64-bit target -> (<id of "char *">, 8, 8)
+// joins:
+//   type_id : join types(type_id, name) for its spelling,
+//             derived_types(type_id, ...) for the pointee
+.decl pointer_sizes(type_id:Id, byte_size:number, alignment:number)
+.input pointer_sizes
+
+// type_uses(use_id, type_id, enc_func_id): one row per spot in the source where a type
+// is written by name - a cast `(int)x`, a `sizeof(T)`, a declaration `struct S s;`. It
+// locates uses: the same type named in two places gets two rows, each with its own location.
+//   e.g. `int x; y = (int)z;` -> two rows, same type_id (int), different locations
+// joins:
+//   use_id      : join get_location(use_id, ...) for where the type is written
+//   type_id     : join types(type_id, name) for what type it is
+//   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
+//                 (0 at file scope)
+.decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
+.input type_uses
+
+// decl_specifiers(decl_id, spec): one row per specifier written on a function or
+// variable declaration.
+//   spec: "static" | "extern" | "register" | "inline" | "noreturn" (functions) |
+//         "const" | "volatile" (top-level cv on a variable)
+//   noreturn covers C11 `_Noreturn`, `__attribute__((noreturn))`, and `[[noreturn]]`.
+//   e.g. `static inline int f()` -> (<f>, "static"), (<f>, "inline")
+//        `const int x`           -> (<x>, "const")
+// joins:
+//   decl_id : join functions(decl_id, ...) for a function or variables(decl_id,
+//             ...) for a variable (the USR of whichever it is)
+.decl decl_specifiers(decl_id:Id, spec:symbol)
+.input decl_specifiers
+
+// attributes(attr_id, entity_id, name, text): one row per source-written attribute on a
+// declaration, type, or statement - `__attribute__((...))` or `[[...]]`. name is the
+// attribute name; text is the whole attribute as written.
+//   e.g. `__attribute__((packed)) struct S {...}` -> (a1, <struct S type>, "packed", "packed")
+//        `int x __attribute__((aligned(16)))`      -> (a2, <x>, "aligned", "aligned(16)")
+//        `[[fallthrough]];`                         -> (a3, <stmt>, "fallthrough", "fallthrough")
+// joins:
+//   attr_id   : join attribute_args(attr_id, ...) for its split arguments
+//   entity_id : join functions / variables / fields / enum_constants (a USR),
+//               user_types (a type id), or stmts (a statement node) for the
+//               attributed entity
+.decl attributes(attr_id:Id, entity_id:Id, name:symbol, text:symbol)
+.input attributes
+
+// attribute_args(attr_id, position, text): one row per top-level argument of an attribute,
+// split from its parenthesized list. position is 0-based; text is the argument as written.
+// An attribute with no `(...)` has no rows here.
+//   e.g. `aligned(16)`          -> (a, 0, "16")
+//        `format(printf, 1, 2)` -> (a, 0, "printf"), (a, 1, "1"), (a, 2, "2")
+// joins:
+//   attr_id : join attributes(attr_id, ...) for the attribute
+.decl attribute_args(attr_id:Id, position:number, text:symbol)
+.input attribute_args
+
+// static_asserts(assert_id, cond_id, message): a `_Static_assert` / `static_assert`.
+// message is the diagnostic text ("" when omitted, as C23 allows).
+//   e.g. `_Static_assert(sizeof(int)==4, "int must be 4")` -> (<id>, <cond>, "int must be 4")
+// joins:
+//   assert_id : join get_location(assert_id, ...) for its source span
+//   cond_id   : join exprs / const_values / expr_text for the condition (0 when
+//               absent)
+.decl static_asserts(assert_id:Id, cond_id:Id, message:symbol)
+.input static_asserts
+
+// casts(cast_id, kind, operand_id, is_implicit): a cast or conversion. kind is Clang's
+// cast-kind name (e.g. "IntegralCast", "BitCast", "PointerToIntegral", "NoOp", "ToVoid",
+// "LValueToRValue", "ArrayToPointerDecay"). is_implicit is 1 for a compiler-inserted
+// conversion, 0 for an explicit C-style cast `(T)x`. A load is an implicit cast of kind
+// "LValueToRValue".
+//   e.g. `(char)big` where big is long -> (<cast>, "IntegralCast", <big>, 0)
+//        reading `x` (lvalue-to-rvalue)  -> (<cast>, "LValueToRValue", <x ref>, 1)
+// joins:
+//   cast_id    : join exprs(cast_id, ...) / get_location for the cast
+//                expression
+//   operand_id : join exprs / get_location / expr_text for the operand
+.decl casts(cast_id:Id, kind:symbol, operand_id:Id, is_implicit:number)
+.input casts
+
+// macros(macro_id, name, kind, body): a `#define` written in the project. kind is
+// "function" for `#define SQ(x) ...` or "object" for `#define MAX ...`. body is the
+// replacement text as written (empty for a bare `#define FLAG`).
+//   e.g. `#define MAX 10`          -> (<id>, "MAX", "object", "10")
+//        `#define SQ(x) ((x)*(x))` -> (<id>, "SQ", "function", "((x)*(x))")
+// joins:
+//   macro_id : join get_location(macro_id, ...) for the #define site,
+//              macro_uses(_, _, macro_id, _) for its uses, macro_undefs(_, _,
+//              macro_id) for its #undef
+.decl macros(macro_id:Id, name:symbol, kind:symbol, body:symbol)
+.input macros
+
+// includes(include_id, name, is_angled, included_path, is_next): a `#include` or
+// `#include_next` written in the project. name is the spelling ("stdio.h"). is_angled is 1
+// for `<...>`, 0 for `"..."`. included_path is the absolute path the include resolves to
+// (empty if the header was not found). is_next is 1 for `#include_next`, 0 for a plain
+// `#include`.
+//   e.g. `#include <stdio.h>` -> (<id>, "stdio.h", 1, "/usr/include/stdio.h", 0)
+// joins:
+//   include_id    : join get_location(include_id, ...) for the #include site
+//   included_path : join files(_, included_path) for the included file
+.decl includes(include_id:Id, name:symbol, is_angled:number, included_path:symbol, is_next:number)
+.input includes
+
+// preproc_conds(cond_id, kind, condition, opens_id, taken): a preprocessor conditional
+// directive written in the project. kind is "ifdef" | "ifndef" | "if" | "elif" |
+// "elifdef" | "elifndef" | "else" | "endif". condition is the macro name
+// (ifdef/ifndef/elifdef/elifndef) or the expression text (if/elif), "" for else/endif.
+// taken is 1 when the branch was selected, 0 when it was evaluated and rejected, -1 when
+// the preprocessor did not evaluate it.
+//   e.g. `#ifdef FOO ... #endif` with FOO defined -> (o, "ifdef", "FOO", 0, 1), (e, "endif", "", o, -1)
+// joins:
+//   cond_id  : join get_location(cond_id, ...) for the directive's site
+//   opens_id : join preproc_conds(opens_id, ...) for the #if/#ifdef/#ifndef
+//              that opened the block (0 for an opener)
+.decl preproc_conds(cond_id:Id, kind:symbol, condition:symbol, opens_id:Id, taken:number)
+.input preproc_conds
+
+// macro_uses(use_id, name, macro_id, kind): a macro used at a project site. For an
+// expansion its location spans the whole invocation (the name, plus the arguments for a
+// function-like macro). kind is "expansion" when the macro is expanded, or "reference"
+// when it is named without expanding (`#ifdef`, `#ifndef`, `defined(...)`).
+//   e.g. `int y = SQ(3);` -> (<id spanning "SQ(3)">, "SQ", <SQ's macros id>, "expansion")
+//        `#ifdef MAX`     -> (<id>, "MAX", <MAX's macros id>, "reference")
+// joins:
+//   use_id   : join get_location(use_id, ...) for the use site, macro_args_pre
+//              / macro_args_post for a function-like macro's arguments
+//   macro_id : join macros(macro_id, ...) for the used macro's definition (0 if
+//              defined outside the project)
+.decl macro_uses(use_id:Id, name:symbol, macro_id:Id, kind:symbol)
+.input macro_uses
+
+// macro_args_pre(use_id, position, text): an argument passed at a function-like macro expansion.
+// position is the 0-based argument slot; text is the argument's source as written
+// (unexpanded), flattened to one line.
+//   e.g. `MIN(a, b + 1)` -> (<use>, 0, "a"), (<use>, 1, "b + 1")
+// joins:
+//   use_id : join macro_uses(use_id, ...) for the expansion
+.decl macro_args_pre(use_id:Id, position:number, text:symbol)
+.input macro_args_pre
+
+// macro_args_post(use_id, position, text): the same argument after its own macros are
+// expanded. Matches `macro_args_pre` unless the argument is itself a macro or contains one.
+//   e.g. `#define TWO 2` then `SQ(TWO)` -> (<use>, 0, "2")   [`macro_args_pre` has "TWO"]
+// joins:
+//   use_id : join macro_uses(use_id, ...) for the expansion
+.decl macro_args_post(use_id:Id, position:number, text:symbol)
+.input macro_args_post
+
+// macro_undefs(undef_id, name, macro_id): an `#undef` at a project site. name is the
+// macro's name.
+//   e.g. `#undef MAX` -> (<id>, "MAX", <MAX's macros id>)
+// joins:
+//   undef_id : join get_location(undef_id, ...) for the #undef site
+//   macro_id : join macros(macro_id, ...) for the removed macro (0 if defined
+//              outside the project)
+.decl macro_undefs(undef_id:Id, name:symbol, macro_id:Id)
+.input macro_undefs
+
+// macro_generated(node_id, name): an expression or statement whose tokens were produced
+// by a macro expansion. name is the innermost macro that produced the node.
+//   e.g. in `int y = SQ(3);`, the `(3)*(3)` subexpressions -> (<node>, "SQ")
+// joins:
+//   node_id : join exprs or stmts for the generated node, get_location for its
+//             span
+//   name    : join macros(name, ...) for the producing macro's definition
+.decl macro_generated(node_id:Id, name:symbol)
+.input macro_generated
+
+// pragmas(pragma_id, text): a `#pragma` written in the project. text is the directive's
+// source line, flattened to a single line.
+//   e.g. `#pragma once` -> (<id>, "#pragma once")
+// joins:
+//   pragma_id : join get_location(pragma_id, ...) for the #pragma site
+.decl pragmas(pragma_id:Id, text:symbol)
+.input pragmas
+
+// embeds(embed_id, name, is_angled, resolved_path): a C23 `#embed` written in the project.
+// name is the spelling. is_angled is 1 for `<...>`, 0 for `"..."`. resolved_path is the
+// absolute path the resource resolves to.
+//   e.g. `#embed <logo.png>` -> (<id>, "logo.png", 1, "/assets/logo.png")
+// joins:
+//   embed_id      : join get_location(embed_id, ...) for the #embed site
+//   resolved_path : join files(_, resolved_path) for the embedded resource
+.decl embeds(embed_id:Id, name:symbol, is_angled:number, resolved_path:symbol)
+.input embeds
+
+// comments(comment_id, text, kind): a comment written in the project. text is the comment
+// as written, flattened to one line. kind is "line" (`//`), "block" (`/* */`), or "doc"
+// (`///`, `//!`, `/**`, `/*!`).
+//   e.g. `// TODO: fix` -> (<id>, "// TODO: fix", "line")
+// joins:
+//   comment_id : join get_location(comment_id, ...) for its span,
+//                comment_binding(comment_id, ...) for the entity it documents
+.decl comments(comment_id:Id, text:symbol, kind:symbol)
+.input comments
+
+// comment_binding(comment_id, entity_id): a documentation comment attached to the declaration it
+// documents.
+//   e.g. `/** the widget */ int w;` -> (<comment>, <w>)
+// joins:
+//   comment_id : join comments(comment_id, ...) for the comment text
+//   entity_id  : join functions / variables (a USR) or user_types / types (a
+//                type id) for the documented entity
+.decl comment_binding(comment_id:Id, entity_id:Id)
+.input comment_binding
+
+// written_type(decl_id, spelling): the type as literally written at a use site, when it
+// used a typedef/nickname that differs from the canonical type. The type itself is stored
+// canonically via `type_id`; this preserves the name the programmer wrote.
+//   e.g. `typedef char *str; str p;` -> (<p's id>, "str")  [p's type_id is char*]
+// joins:
+//   decl_id : join variables (var_id), func_params (param_id), fields
+//             (field_id), functions (func_id), or casts (cast_id) for the
+//             entity the type is written on
+.decl written_type(decl_id:Id, spelling:symbol)
+.input written_type
+
+// fields(field_id, name, type_id, record_type_id, index, byteoffset, bitoffset): a field
+// of a struct/union, in declaration order. index is the 0-based position. byteoffset/
+// bitoffset are the field's offset from the start of the record, whole bytes plus
+// leftover bits.
+//   e.g. `struct Point { int x; int y; };`
+//        -> (<x>, "x", <int>, <struct Point>, 0, 0, 0), (<y>, "y", <int>, <struct Point>, 1, 4, 0)
+// joins:
+//   field_id       : join get_location(field_id, ...) for its span,
+//                    member_refs(_, field_id, _) for accesses,
+//                    bit_fields(field_id, ...) for a bitfield width
+//   type_id        : join types(type_id, name) for the field's type
+//   record_type_id : join types(record_type_id, name) /
+//                    user_types(record_type_id, ...) for the enclosing
+//                    struct/union (same id as variables.type_id)
+.decl fields(field_id:Id, name:symbol, type_id:Id, record_type_id:Id, index:number, byteoffset:number, bitoffset:number)
+.input fields
+
+// bit_fields(field_id, bits, declared_bits): the bit width of a bitfield field.
+//   e.g. `unsigned flags : 3;` -> (<flags>, 3, 3)
+// joins:
+//   field_id : join fields(field_id, ...) for the field's name/type/struct
+.decl bit_fields(field_id:Id, bits:number, declared_bits:number)
+.input bit_fields
+
+// enum_constants(const_id, name, value, enum_type_id, index): a constant of an enum,
+// in declaration order. value is the integer value as a string, so negatives and wide
+// values survive and it compares directly against const_values (the `case` labels).
+// index is the 0-based position.
+//   e.g. `enum Color { RED, GREEN, BLUE };`
+//        -> (<RED>, "RED", "0", <enum Color>, 0), (<GREEN>, "GREEN", "1", <enum Color>, 1)
+// joins:
+//   const_id     : join get_location(const_id, ...) for its span
+//   enum_type_id : join types(enum_type_id, name) / user_types(enum_type_id,
+//                  ...) for the enum; expr_types(_, enum_type_id, _) to match a
+//                  switch on the enum
+.decl enum_constants(const_id:Id, name:symbol, value:symbol, enum_type_id:Id, index:number)
+.input enum_constants
