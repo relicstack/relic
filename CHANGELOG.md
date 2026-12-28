@@ -9,7 +9,7 @@ or build with LLVM/Clang 22, Rust, and Soufflé.
   by Bear. Set `--project-root` to limit extraction to project declarations.
 - Trace the [TPM simulator build](docs/example.md) and follow a call from the
   simulator entry point to its definition in the TPM library.
-- Run [34 queries](https://github.com/relicstack/relic-queries/tree/v0.1.0)
+- Run the [included queries](https://github.com/relicstack/relic-queries/tree/v0.1.0)
   against schema version 1. Inspect results as tables or JSON, or use the
   JSON-RPC query server.
 - Explore the syntax tree, inspect facts, and step through Datalog rules

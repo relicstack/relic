@@ -53,13 +53,11 @@ Add `--format json` to the query command for machine-readable results.
 
 ## Explore and contribute
 
-- Browse the [34 included queries](https://github.com/relicstack/relic-queries#query-catalog).
+- [Browse included queries](https://github.com/relicstack/relic-queries/blob/main/CATALOG.md).
 - [Write a query](docs/writing-a-query.md) using the [fact schema](model/schema/cpp.dl).
 - Look up [IDs](docs/cpp/ids.md), [statements](docs/cpp/stmt-kinds.md)
   and [expressions](docs/cpp/expr-kinds.md) when reading the database.
 - Open the [Workbench](tools/workbench/) to inspect syntax trees, browse facts,
   and step through a rule.
-- Run `./scripts/test.sh` with Python 3 to check extracted facts, compare
-  query results with the library's examples, and exercise the CLI and server.
-- See the [roadmap](docs/roadmap.md), [contribution guide](CONTRIBUTING.md),
-  and [security reporting instructions](SECURITY.md).
+- See the [contribution guide](CONTRIBUTING.md) and
+  [security reporting instructions](SECURITY.md).
