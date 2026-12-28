@@ -18,12 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          submodules: true
           persist-credentials: false
       - name: Build from the release tag
         run: |
+          test -f queries/lib/stdlib.dl
+          test "$(git -C queries rev-parse HEAD)" = "$(git rev-parse HEAD:queries)"
           docker build --tag "$IMAGE" \
             --label org.opencontainers.image.source=https://github.com/relicstack/relic \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label io.relicstack.queries.revision="$(git rev-parse HEAD:queries)" \
             --label org.opencontainers.image.version=0.1.0 .
       - name: Test the standalone image
         run: |

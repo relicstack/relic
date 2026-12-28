@@ -51,8 +51,8 @@ run_q() {
 	"$RELIC" query "${QUERIES}/${q}.dl" --db "$DB" "$@"
 }
 
-# Expected results are in the comments; cases that currently disagree are
-# written up in docs/internal/known_issues.md.
+# The comments describe expected results. See docs/limitations.md for
+# known differences and queries/tests/cpp/ for the checked examples.
 
 # Taint (from taint.c). Reported: init_flow, assign_flow, chained_flow, run,
 # return_flow, expr_flow, direct_source, ternary_flow, field_flow, outparam_flow,

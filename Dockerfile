@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # default repos, so pull from apt.llvm.org.
 RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
         | gpg --dearmor -o /usr/share/keyrings/llvm.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
         > /etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends \
         clang-22 libclang-22-dev llvm-22-dev \
@@ -39,7 +39,7 @@ COPY . .
 # Query CI supplies a local checkout. A standalone engine build uses the
 # matching query release and discards the cloned history in the same layer.
 ARG RELIC_QUERIES_REF=v0.1.0
-RUN if [ ! -d queries ]; then \
+RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
         git clone --depth 1 --branch "$RELIC_QUERIES_REF" \
             https://github.com/relicstack/relic-queries queries && rm -rf queries/.git; \
     fi && test -f queries/lib/stdlib.dl && test -f queries/queries/get_loops.dl

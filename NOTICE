@@ -16,12 +16,13 @@ LLVM / Clang (libclang-cpp, LLVM tooling headers)
 
 Soufflé
     Used as the Datalog evaluation engine, invoked as an external binary.
-    Copyright (c) 2016 Oracle and/or its affiliates.
+    Copyright (c) 2016-22 The Souffle Developers. All Rights reserved
+    Copyright (c) 2013-16 Oracle and/or its affiliates. All Rights reserved
     Licensed under the Universal Permissive License (UPL), Version 1.0.
     https://souffle-lang.github.io
 
 CodeQL (github/codeql)
-    Some relic queries in model/queries/ re-implement analyses modeled on
+    Some queries in the relic-queries submodule implement analyses modeled on
     CodeQL's open-source queries and dbscheme. No CodeQL source is included or
     redistributed; only independently written Datalog is shipped.
     Copyright (c) 2006-2025 GitHub, Inc.
@@ -29,6 +30,6 @@ CodeQL (github/codeql)
     https://github.com/github/codeql
 
 Rust crates
-    The relic CLI depends on Rust crates (including clap, serde, toml, tempfile,
-    and indexmap), each licensed under the MIT and/or Apache-2.0 licenses. See
-    Cargo.toml and each crate for details.
+    See Cargo.lock for versions and each crate for its license terms.
+    The dependencies offer MIT or Apache-2.0 terms. The unicode-ident
+    crate also includes data under the Unicode License v3.
