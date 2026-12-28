@@ -20,10 +20,15 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
-      - name: Build from the release tag
+      - name: Verify the query checkout and public release tag
         run: |
           test -f queries/lib/stdlib.dl
-          test "$(git -C queries rev-parse HEAD)" = "$(git rev-parse HEAD:queries)"
+          pin=$(git rev-parse HEAD:queries)
+          test "$(git -C queries rev-parse HEAD)" = "$pin"
+          git -C queries fetch --depth=1 origin "refs/tags/$GITHUB_REF_NAME"
+          test "$(git -C queries rev-parse 'FETCH_HEAD^{commit}')" = "$pin"
+      - name: Build from the release tag
+        run: |
           docker build --tag "$IMAGE" \
             --label org.opencontainers.image.source=https://github.com/relicstack/relic \
             --label org.opencontainers.image.revision="$GITHUB_SHA" \

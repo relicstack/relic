@@ -3,7 +3,7 @@
 #
 #   make docker                 # or: docker build -t relic:latest .
 #   docker run --rm relic:latest --help
-FROM ubuntu:22.04
+FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Base toolchain. `bear` is needed only for `create-db --build`.
@@ -26,22 +26,24 @@ RUN curl -fsSL https://souffle-lang.github.io/ppa/souffle-key.public \
         | gpg --dearmor -o /usr/share/keyrings/souffle.gpg \
     && echo "deb [signed-by=/usr/share/keyrings/souffle.gpg] https://souffle-lang.github.io/ppa/ubuntu/ stable main" \
         > /etc/apt/sources.list.d/souffle.list \
-    && apt-get update && apt-get install -y --no-install-recommends souffle \
+    && apt-get update && apt-get install -y --no-install-recommends souffle=2.4 \
     && rm -rf /var/lib/apt/lists/*
 
 # Rust via rustup (the 22.04 apt cargo is too old for our dependencies).
-RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.101.0
 ENV PATH="/root/.cargo/bin:/relic/target/release:${PATH}"
 
 WORKDIR /relic
 COPY . .
 
 # Query CI supplies a local checkout. A standalone engine build uses the
-# matching query release and discards the cloned history in the same layer.
-ARG RELIC_QUERIES_REF=v0.1.0
+# same revision as the gitlink and discards the cloned history in the same layer.
+ARG RELIC_QUERIES_REF=2b40b1e0967121daf363ab90bf0124bc10f292b4
 RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
-        git clone --depth 1 --branch "$RELIC_QUERIES_REF" \
-            https://github.com/relicstack/relic-queries queries && rm -rf queries/.git; \
+        git init -q queries \
+        && git -C queries fetch --depth=1 https://github.com/relicstack/relic-queries.git "$RELIC_QUERIES_REF" \
+        && git -C queries checkout -q --detach FETCH_HEAD \
+        && rm -rf queries/.git; \
     fi && test -f queries/lib/stdlib.dl && test -f queries/queries/get_loops.dl
 
 # Point relic at the system souffle instead of the repo's local wrapper.
@@ -52,5 +54,11 @@ RUN cmake -S languages/cpp/extractor -B languages/cpp/extractor/build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     && cmake --build languages/cpp/extractor/build -j"$(nproc)" \
     && cargo build --release --locked
+
+# Keep the licenses of the linked dependencies readable by image users.
+RUN for crate in /root/.cargo/registry/src/*/*; do \
+        dest="/usr/share/doc/relic/crates/${crate##*/}"; \
+        mkdir -p "$dest" && cp "$crate"/LICENSE* "$dest/" || exit 1; \
+    done
 
 ENTRYPOINT ["relic"]

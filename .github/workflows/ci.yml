@@ -27,8 +27,9 @@ jobs:
       run:
         shell: bash
     steps:
-      # Configure RELIC_APPROVED_CONTRIBUTORS as a JSON array of GitHub
-      # logins. Check the original PR author before checking out any code.
+      # This PR-controlled workflow can report a bad author early. Enforce
+      # the policy with GitHub collaborator restrictions and required owner
+      # review. Set RELIC_APPROVED_CONTRIBUTORS to a JSON array of logins.
       - name: Require an approved engine contributor
         if: github.event_name == 'pull_request'
         shell: python
@@ -80,11 +81,11 @@ jobs:
           echo "deb [signed-by=/usr/share/keyrings/souffle.gpg] https://souffle-lang.github.io/ppa/ubuntu/ stable main" \
             | sudo tee /etc/apt/sources.list.d/souffle.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends souffle
+          sudo apt-get install -y --no-install-recommends souffle=2.4
 
       - name: Set up Rust
         run: |
-          rustup default stable
+          rustup default 1.101.0
           rustup component add rustfmt clippy
 
       - name: Rust format check
@@ -104,3 +105,18 @@ jobs:
 
       - name: End-to-end query tests
         run: ./scripts/test.sh
+
+      - name: Test Docker with the submodule and with a source archive
+        run: |
+          pin=$(git rev-parse HEAD:queries)
+          test "$(git -C queries rev-parse HEAD)" = "$pin"
+          grep -Fx "ARG RELIC_QUERIES_REF=$pin" Dockerfile
+          docker build --tag relic:checkout .
+          git archive --format=tar HEAD | docker build --tag relic:archive -
+          for image in relic:checkout relic:archive; do
+            docker run --rm --network none --cap-drop ALL --user 65534:65534 \
+              --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g \
+              --security-opt no-new-privileges --pids-limit 512 --memory 4g \
+              --env RELIC_SKIP_BUILD=1 \
+              --entrypoint /relic/scripts/test.sh "$image"
+          done

@@ -29,6 +29,12 @@ CodeQL (github/codeql)
     Licensed under the MIT License.
     https://github.com/github/codeql
 
+Container image
+    The image bundles Clang, LLVM, Bear and Soufflé under their respective
+    licenses. See /usr/share/doc/<package>/copyright for Debian packages
+    and /relic/third-party/souffle/ for the Soufflé 2.4 license notices.
+    Rust dependency licenses are in /usr/share/doc/relic/crates/.
+
 Rust crates
     See Cargo.lock for versions and each crate for its license terms.
     The dependencies offer MIT or Apache-2.0 terms. The unicode-ident

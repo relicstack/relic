@@ -27,7 +27,7 @@ cd relic
 ```
 
 In an existing checkout, run `git submodule update --init --recursive`
-after pulling changes. Docker can also fetch the matching query release
+after pulling changes. Docker can also fetch the same query commit
 when the submodule is absent.
 
 ```sh

@@ -161,14 +161,14 @@ mod tests {
         let cfg_path = dir.path().join("relic.toml");
         std::fs::write(
             &cfg_path,
-            "souffle = \"souffle\"\ndata_dir = \"model/data/cpp\"\n\
+            "souffle = \"souffle\"\ndata_dir = \"queries/data/cpp\"\n\
              [languages.cpp]\nextractor = \"build/extractor\"\n",
         )
         .unwrap();
 
         let cfg = Config::from_file(&cfg_path).unwrap();
         assert_eq!(cfg.souffle, PathBuf::from("souffle")); // Keep the command name unchanged.
-        assert_eq!(cfg.data_dir, Some(dir.path().join("model/data/cpp")));
+        assert_eq!(cfg.data_dir, Some(dir.path().join("queries/data/cpp")));
         assert_eq!(
             cfg.languages["cpp"].extractor,
             dir.path().join("build/extractor")
