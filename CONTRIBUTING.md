@@ -1,9 +1,8 @@
 # Contributing to Relic
 
-Everyone can report bugs, suggest features and share query results. The
-engine accepts pull requests only from contributors on the maintainers'
-approved list. If you want to contribute engine code, open an issue first
-and wait for a maintainer to confirm approval before opening a pull request.
+We are not accepting pull requests for the Relic engine at this time.
+This may change in the future. Bug reports, feature requests and feedback
+on query results are welcome.
 
 The [query library](https://github.com/relicstack/relic-queries) welcomes
 pull requests from everyone. Submit query rules, shared Datalog helpers
@@ -15,11 +14,10 @@ Include the Relic version, build environment, commands, a minimal code example
 and the expected and actual output. Remove private code and data before
 posting. For a vulnerability in Relic, use [private reporting](SECURITY.md).
 
-## Prepare an engine pull request
+## Run the engine tests locally
 
-For approved contributors, start from the [build instructions](README.md).
-Keep each change focused on one issue. Add a regression case for a behavior
-change, then run these checks from the engine directory.
+To reproduce a problem, run these checks from the engine directory with
+the query library checked out under `queries/`.
 
 ```sh
 cargo fmt --all -- --check
@@ -29,14 +27,6 @@ cargo test --all
 ./scripts/test.sh
 ```
 
-For extractor and schema changes, add examples under `tests/cpp/extractor/`
-or `tests/cpp/schema/` and check the raw facts in `scripts/check_facts.py`.
-After `make build`, run `python3 scripts/check_facts.py` independently of
-the query library. Keep query examples and expected results in the
-[query repository](https://github.com/relicstack/relic-queries/tree/main/tests/cpp).
-Run `python3 scripts/check_queries.py get_callers` to check a single query.
-The full script runs both suites before the shared smoke tests.
-
-Describe the failure, the resulting behavior and the checks that exercise
-it. If a change affects a fact relation, update its schema comment and link
-the corresponding query library changes.
+After `make build`, run `python3 scripts/check_facts.py` to check the raw
+extractor facts or `python3 scripts/check_queries.py get_callers` to check
+one query against its [expected results](https://github.com/relicstack/relic-queries/tree/main/tests/cpp).
