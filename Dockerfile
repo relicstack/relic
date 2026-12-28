@@ -3,7 +3,7 @@
 #
 #   make docker                 # or: docker build -t relic:latest .
 #   docker run --rm relic:latest --help
-FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f AS toolchain
 ENV DEBIAN_FRONTEND=noninteractive
 
 # Base toolchain. `bear` is needed only for `create-db --build`.
@@ -34,6 +34,29 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-to
 ENV PATH="/root/.cargo/bin:/relic/target/release:${PATH}"
 
 WORKDIR /relic
+
+# Build each language independently. Query and fixture edits reuse both.
+FROM toolchain AS extractor
+COPY languages/cpp/extractor/ languages/cpp/extractor/
+RUN cmake -S languages/cpp/extractor -B languages/cpp/extractor/build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+    && cmake --build languages/cpp/extractor/build -j"$(nproc)"
+
+FROM toolchain AS cli
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN cargo build --release --locked
+
+# Keep the licenses of the linked dependencies readable by image users.
+RUN for crate in /root/.cargo/registry/src/*/*; do \
+        dest="/usr/share/doc/relic/crates/${crate##*/}"; \
+        mkdir -p "$dest" && cp "$crate"/LICENSE* "$dest/" || exit 1; \
+    done
+
+FROM toolchain
+COPY --from=extractor /relic/languages/cpp/extractor/build/relic-cpp-extractor languages/cpp/extractor/build/
+COPY --from=cli /relic/target/release/relic target/release/
+COPY --from=cli /usr/share/doc/relic/ /usr/share/doc/relic/
 COPY . .
 
 # Query CI supplies a local checkout. A standalone engine build uses the
@@ -48,17 +71,5 @@ RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
 
 # Point relic at the system souffle instead of the repo's local wrapper.
 RUN sed -i 's|^souffle = .*|souffle = "souffle"|' relic.toml
-
-# Build the extractor (cmake) and the CLI (cargo).
-RUN cmake -S languages/cpp/extractor -B languages/cpp/extractor/build \
-        -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-    && cmake --build languages/cpp/extractor/build -j"$(nproc)" \
-    && cargo build --release --locked
-
-# Keep the licenses of the linked dependencies readable by image users.
-RUN for crate in /root/.cargo/registry/src/*/*; do \
-        dest="/usr/share/doc/relic/crates/${crate##*/}"; \
-        mkdir -p "$dest" && cp "$crate"/LICENSE* "$dest/" || exit 1; \
-    done
 
 ENTRYPOINT ["relic"]

@@ -58,11 +58,45 @@ jobs:
           submodules: true
           persist-credentials: false
 
+      # Refresh network-backed inputs weekly. Only successful main runs save caches.
+      - name: Select cache generation
+        id: epoch
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore APT downloads
+        id: packages
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/relic-debs
+          key: packages-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('.github/workflows/ci.yml') }}
+
+      - name: Restore Rust toolchain and Cargo dependencies
+        id: rust
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.101.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: rust-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-1.101.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}-${{ hashFiles('crates/**/*.rs') }}
+          restore-keys: rust-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-1.101.0-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}-
+
+      - name: Restore C++ object files
+        id: objects
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: objects-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-llvm22-${{ hashFiles('languages/cpp/extractor/CMakeLists.txt', 'languages/cpp/extractor/src/**') }}
+          restore-keys: objects-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-llvm22-
+
       - name: Install base toolchain
         run: |
+          mkdir -p "$RUNNER_TEMP/relic-debs"
+          echo "Dir::Cache::archives \"$RUNNER_TEMP/relic-debs\";" | sudo tee /etc/apt/apt.conf.d/99relic-cache
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake git curl ca-certificates gnupg bear
+            build-essential cmake git curl ca-certificates gnupg bear ccache
 
       - name: Install LLVM/Clang 22
         run: |
@@ -82,6 +116,14 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/souffle.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends souffle=2.4
+
+      - name: Prepare compiler caches
+        run: |
+          # Keep only verified APT packages, excluding root-only lock and partial files.
+          sudo rm -rf "$RUNNER_TEMP/relic-debs/partial" "$RUNNER_TEMP/relic-debs/lock"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
       - name: Set up Rust
         run: |
@@ -104,15 +146,45 @@ jobs:
         run: cargo test --all --locked
 
       - name: End-to-end query tests
-        run: ./scripts/test.sh
+        run: RELIC_SKIP_BUILD=1 ./scripts/test.sh
 
-      - name: Test Docker with the submodule and with a source archive
+      - name: Verify the query revision
         run: |
           pin=$(git rev-parse HEAD:queries)
           test "$(git -C queries rev-parse HEAD)" = "$pin"
           grep -Fx "ARG RELIC_QUERIES_REF=$pin" Dockerfile
-          docker build --tag relic:checkout .
-          git archive --format=tar HEAD | docker build --tag relic:archive -
+
+      - name: Restore Docker layers
+        id: layers
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/relic-layers
+          key: layers-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('Dockerfile', '.dockerignore', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/**/*.rs', 'languages/cpp/extractor/CMakeLists.txt', 'languages/cpp/extractor/src/**') }}
+          restore-keys: layers-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-
+
+      - name: Build with cached Docker layers
+        env:
+          EXPORT_CACHE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.layers.outputs.cache-hit != 'true' }}
+        run: |
+          docker buildx create --use --driver docker-container \
+            --driver-opt image=moby/buildkit@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          cache="$RUNNER_TEMP/relic-layers"
+          flags=()
+          if [[ -f "$cache/index.json" ]]; then
+            flags+=(--cache-from "type=local,src=$cache")
+          fi
+          if [[ "$EXPORT_CACHE" == true ]]; then
+            flags+=(--cache-to "type=local,dest=$cache-new,mode=max")
+          fi
+          docker buildx build --load "${flags[@]}" --tag relic:checkout .
+          if [[ "$EXPORT_CACHE" == true ]]; then
+            if [[ -d "$cache" ]]; then mv "$cache" "$cache-old"; fi
+            mv "$cache-new" "$cache"
+          fi
+
+      - name: Test Docker with the submodule and with a source archive
+        run: |
+          git archive --format=tar HEAD | docker buildx build --load --tag relic:archive -
           for image in relic:checkout relic:archive; do
             docker run --rm --network none --cap-drop ALL --user 65534:65534 \
               --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g \
@@ -120,3 +192,35 @@ jobs:
               --env RELIC_SKIP_BUILD=1 \
               --entrypoint /relic/scripts/test.sh "$image"
           done
+
+      - name: Save APT downloads
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/relic-debs
+          key: ${{ steps.packages.outputs.cache-primary-key }}
+
+      - name: Save Rust toolchain and Cargo dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/1.101.0-x86_64-unknown-linux-gnu
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+
+      - name: Save C++ object files
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
+      - name: Save Docker layers
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.layers.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/relic-layers
+          key: ${{ steps.layers.outputs.cache-primary-key }}
