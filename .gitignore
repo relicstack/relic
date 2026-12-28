@@ -14,7 +14,6 @@ languages/cpp/extractor/build*/
 
 # Locally-built Souffle engine + wrapper
 /souffle/
-/queries/
 
 # Local reference material
 ref/

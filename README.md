@@ -18,9 +18,17 @@ and eventually surpass it. Relic is not a toy, see [the TPM simulator example](d
 
 ## Quickstart with Docker
 
-Start in the engine checkout. The build uses a local copy of
-[relic-queries](https://github.com/relicstack/relic-queries) in `queries/`
-when present. Otherwise it fetches the matching release tag.
+Clone Relic with its [query library](https://github.com/relicstack/relic-queries).
+The `queries/` submodule pins the revision tested with the engine.
+
+```sh
+git clone --recurse-submodules https://github.com/relicstack/relic.git
+cd relic
+```
+
+In an existing checkout, run `git submodule update --init --recursive`
+after pulling changes. Docker can also fetch the same query commit
+when the submodule is absent.
 
 ```sh
 make docker

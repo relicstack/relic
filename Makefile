@@ -24,10 +24,10 @@ extractor: fmt
 	cmake --build $(BUILD) -j$(shell nproc)
 
 relic:
-	cargo build --release
+	cargo build --release --locked
 
 test:
-	cargo test
+	cargo test --locked
 
 # Build the all-in-one relic image
 docker:

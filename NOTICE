@@ -16,19 +16,29 @@ LLVM / Clang (libclang-cpp, LLVM tooling headers)
 
 Soufflé
     Used as the Datalog evaluation engine, invoked as an external binary.
-    Copyright (c) 2016 Oracle and/or its affiliates.
+    Copyright (c) 2016-22 The Souffle Developers. All Rights reserved
+    Copyright (c) 2013-16 Oracle and/or its affiliates. All Rights reserved
     Licensed under the Universal Permissive License (UPL), Version 1.0.
     https://souffle-lang.github.io
 
 CodeQL (github/codeql)
-    Some relic queries in model/queries/ re-implement analyses modeled on
+    Some queries in the relic-queries submodule implement analyses modeled on
     CodeQL's open-source queries and dbscheme. No CodeQL source is included or
     redistributed; only independently written Datalog is shipped.
     Copyright (c) 2006-2025 GitHub, Inc.
     Licensed under the MIT License.
     https://github.com/github/codeql
 
+Container image
+    The image bundles Clang, LLVM, Bear and Soufflé under their respective
+    licenses. See /usr/share/doc/<package>/copyright for Debian packages
+    and /relic/third-party/souffle/ for the Soufflé 2.4 license notices.
+    The query library includes /relic/queries/LICENSE and /relic/queries/NOTICE.
+    The build image retains the Rust toolchain installed by rustup. See
+    https://www.rust-lang.org/policies/licenses for its license terms.
+    Rust dependency licenses are in /usr/share/doc/relic/crates/.
+
 Rust crates
-    The relic CLI depends on Rust crates (including clap, serde, toml, tempfile,
-    and indexmap), each licensed under the MIT and/or Apache-2.0 licenses. See
-    Cargo.toml and each crate for details.
+    See Cargo.lock for versions and each crate for its license terms.
+    The dependencies offer MIT or Apache-2.0 terms. The unicode-ident
+    crate also includes data under the Unicode License v3.

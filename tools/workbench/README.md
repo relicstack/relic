@@ -6,10 +6,11 @@ temporary directories.
 
 ## Start the server
 
-Check out the query library under `queries/` in the engine root.
-From that root, build Relic and start the server with Python 3.
+From the engine root, initialize the query library, build Relic and start
+the server with Python 3.
 
 ```sh
+git submodule update --init --recursive
 make build
 python3 tools/workbench/server.py
 ```
