@@ -57,6 +57,13 @@ those results. Debug follows Query edits until you edit the Debug copy.
 Reloading restores both editors. Loading a library query replaces the
 Debug copy.
 
+## Inspect string literals
+
+For a query that returns literal values, use `.output result(IO=jsonfile)`.
+The workbench reads each value as one cell, even when it contains a tab or
+newline. Debug steps use this format automatically. See the [example
+query](../../docs/writing-a-query.md#return-string-literals).
+
 ## Inspect relationships
 
 - Ctrl+click a source token to select its facts and graph node. Expand

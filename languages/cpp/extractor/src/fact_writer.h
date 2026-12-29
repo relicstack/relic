@@ -7,6 +7,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/Support/JSON.h"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -35,6 +36,22 @@ class FactWriter {
     if (it == files.end())
       it = files.emplace(table, std::ofstream(dir + "/" + table + ".facts")).first;
     return it->second;
+  }
+
+  // A string can contain a tab, a NUL or several consecutive newlines.
+  // Use Souffle's JSON reader for constants. Write the separator only
+  // when a row is committed. A failed compilation can discard its rows.
+  bool has_constants = false;
+  void write_row(size_t index, const std::string &line) {
+    auto &out = file(kRelName[index]);
+    if (index == static_cast<size_t>(Rel::const_values)) {
+      if (has_constants)
+        out << ",\n";
+      has_constants = true;
+      out << line;
+    } else {
+      out << line << '\n';
+    }
   }
 
 public:
@@ -120,9 +137,8 @@ public:
       if (pending[i].empty())
         continue;
       if (keep) {
-        auto &out = file(kRelName[i]);
         for (auto *line : pending[i])
-          out << *line << '\n';
+          write_row(i, *line);
       } else {
         for (auto *line : pending[i])
           seen[i].erase(*line);
@@ -208,10 +224,25 @@ public:
     decl.ids.assign(nodes.begin() + start, nodes.end());
   }
 
-  // Dump the id high-water mark so a future incremental extraction can
-  // continue from here instead of colliding with existing ids. The CLI folds
-  // this into relic-db.json.
-  void write_id_state() { std::ofstream(dir + "/id_state.json") << "{\"next_id\": " << next_id << "}\n"; }
+  // Close the JSON array even when no constants were committed. Check
+  // each stream before the CLI records the database as complete.
+  // Save the next unused ID for the CLI to include in relic-db.json.
+  bool finish() {
+    file("const_values") << "]\n";
+    for (auto &[name, stream] : files) {
+      stream.close();
+      if (!stream) {
+        llvm::errs() << "Cannot finish writing " << name << ".facts\n";
+        return false;
+      }
+    }
+    std::ofstream state(dir + "/id_state.json");
+    state << "{\"next_id\": " << next_id << "}\n";
+    state.close();
+    if (!state)
+      llvm::errs() << "Cannot finish writing id_state.json\n";
+    return state.good();
+  }
 
   FactWriter(std::string d, std::filesystem::path root) : project_root(std::move(root)), dir(std::move(d)) {
     if (!project_root.empty()) {
@@ -223,6 +254,7 @@ public:
     // Pre-create every relation so a database always has the full set.
     for (const char *name : kRelName)
       file(name);
+    file("const_values") << '[';
 
     // An external header also has a folder with no parent. Record
     // the requested root even when no command produces project nodes.
@@ -231,6 +263,16 @@ public:
       row(Rel::folders, id, project_root.string());
       row(Rel::project_roots, id);
     }
+  }
+
+  // The value column is a symbol even when the expression is an integer.
+  void constant(uint32_t expr, llvm::StringRef value, uint32_t function) {
+    std::string line;
+    llvm::raw_string_ostream out(line);
+    llvm::json::Value text = llvm::json::isUTF8(value) ? value.str() : llvm::json::fixUTF8(value);
+    out << llvm::json::Value(llvm::json::Array{expr, std::move(text), function});
+    out.flush();
+    record(Rel::const_values, std::move(line));
   }
 
   template <class... Cols> void row(Rel rel, const Cols &...cols) {
@@ -244,8 +286,11 @@ public:
       first = false;
     };
     (write_one(cols), ...);
-    std::string line = oss.str();
+    record(rel, oss.str());
+  }
 
+private:
+  void record(Rel rel, std::string line) {
     size_t index = static_cast<size_t>(rel);
     auto [it, inserted] = seen[index].insert(std::move(line));
     if (!inserted)
@@ -253,10 +298,9 @@ public:
     if (staging)
       pending[index].push_back(&*it);
     else
-      file(kRelName[index]) << *it << '\n';
+      write_row(index, *it);
   }
 
-private:
   // Rows already written, per relation, so duplicates are dropped.
   std::array<std::unordered_set<std::string>, static_cast<size_t>(Rel::count)> seen;
   // Unordered containers preserve element addresses across rehashes. Only

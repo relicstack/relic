@@ -1877,7 +1877,7 @@ private:
           content.push_back(cu < 0x80 ? static_cast<char>(cu) : '?');
         }
       }
-      writer.row(Rel::const_values, id, flatten_ws(content), enc_func());
+      writer.constant(id, content, enc_func());
       return;
     }
 
@@ -1888,7 +1888,7 @@ private:
     // on that pointer expression so it joins directly to the assignment.
     if (t->isPointerType() || t->isNullPtrType()) {
       if (e->isNullPointerConstant(ctx, Expr::NPC_ValueDependentIsNotNull))
-        writer.row(Rel::const_values, id, "0", enc_func());
+        writer.constant(id, "0", enc_func());
       return;
     }
     if (!t->isIntegralOrEnumerationType() && !t->isRealFloatingType())
@@ -1903,7 +1903,7 @@ private:
         res.Val.getFloat().toString(buf);
       else
         return;
-      writer.row(Rel::const_values, id, std::string(buf.str()), enc_func());
+      writer.constant(id, buf.str(), enc_func());
     }
   }
 

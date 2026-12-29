@@ -58,7 +58,7 @@ pub struct DbMeta {
 
 const DB_META_VERSION: u32 = 1;
 /// The fact schema that this release writes.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 const DB_META_FILE: &str = "relic-db.json";
 
 /// Select one source for the facts:
@@ -326,7 +326,7 @@ fn unix_now() -> u64 {
 }
 
 /// Prepare a temporary directory and run `query` with Souffle.
-/// Return the query results from the CSV files.
+/// Return the query results from CSV or JSON files.
 ///
 /// Do not change the database. Put these facts in a temporary directory:
 ///   1. Add the extracted database facts.
@@ -340,6 +340,16 @@ pub fn run_query(
     db: &Path,
     inputs: &[(String, String)],
 ) -> Result<QueryOutput> {
+    // Schema 8 stores constants as JSON. Older databases contain
+    // tab-separated values and cannot recover the original line breaks.
+    // Bare fact directories supplied directly to Souffle have no metadata.
+    if db.join(DB_META_FILE).exists() && read_meta(db)?.schema_version != Some(SCHEMA_VERSION) {
+        bail!(
+            "incompatible database schema in {}. Rebuild the database with relic create-db (schema {SCHEMA_VERSION})",
+            db.display()
+        );
+    }
+
     let run = tempfile::tempdir()?;
     let run_dir = run.path();
 
@@ -405,9 +415,10 @@ fn write_inputs(inputs: &[(String, String)], dst: &Path) -> Result<()> {
     Ok(())
 }
 
-// Read each *.csv file from Souffle into a result table.
+// Read each result file from Souffle into a table.
 // Souffle writes one file for each .output relation.
-// Its rows have tab separators and no header.
+// Default output uses tabs and has no header. Use IO=jsonfile for
+// symbols that contain tabs or line breaks.
 // Read column names and types from the matching `.decl` in the query file.
 fn collect_outputs(out: &Path, query: &Path) -> Result<QueryOutput> {
     let query_text = std::fs::read_to_string(query)
@@ -415,7 +426,7 @@ fn collect_outputs(out: &Path, query: &Path) -> Result<QueryOutput> {
 
     let mut files: Vec<PathBuf> = std::fs::read_dir(out)?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("csv"))
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("csv" | "json")))
         .collect();
     files.sort();
 
@@ -426,13 +437,37 @@ fn collect_outputs(out: &Path, query: &Path) -> Result<QueryOutput> {
             .and_then(|s| s.to_str())
             .unwrap_or("?")
             .to_string();
-        let rows: Vec<Vec<String>> = std::fs::read_to_string(file)?
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| l.split('\t').map(str::to_string).collect())
-            .collect();
+        let text = std::fs::read_to_string(file)?;
+        let rows: Vec<Vec<String>> = if file.extension().is_some_and(|ext| ext == "json") {
+            // Souffle writes one array per tuple. Keep symbols verbatim,
+            // including the empty string and a literal backslash.
+            let tuples: Vec<Vec<serde_json::Value>> = serde_json::from_str(&text)
+                .with_context(|| format!("reading Souffle JSON output {}", file.display()))?;
+            tuples
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|cell| match cell {
+                            serde_json::Value::String(value) => value,
+                            other => other.to_string(),
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            text.lines()
+                .filter(|l| !l.is_empty())
+                .map(|l| l.split('\t').map(str::to_string).collect())
+                .collect()
+        };
         let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         let columns = parse_columns(&query_text, &name, width);
+        if rows.iter().any(|row| row.len() != columns.len()) {
+            bail!(
+                "unexpected row width in {}. Use tab-separated columns or .output {name}(IO=jsonfile) for values with tabs or newlines",
+                file.display()
+            );
+        }
         relations.push(RelationTable {
             name,
             columns,
@@ -481,10 +516,9 @@ fn parse_columns(query_text: &str, relation: &str, width: usize) -> Vec<Column> 
                 })
             })
             .collect();
-        if width == 0 || columns.len() == width {
+        if !columns.is_empty() {
             return columns;
         }
-        // Use positional names if the declaration cannot describe every cell.
         break;
     }
     (0..width)
@@ -508,11 +542,35 @@ pub fn render_table(output: &QueryOutput) -> String {
             .len()
             .max(rel.rows.iter().map(|r| r.len()).max().unwrap_or(0));
 
+        // A terminal control character can change the layout of other rows.
+        // Keep the original value for JSON and escape it only for display.
+        let rows: Vec<Vec<std::borrow::Cow<'_, str>>> = rel
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| {
+                        if !cell.contains(|ch: char| ch.is_control() || ch == '\\') {
+                            return std::borrow::Cow::Borrowed(cell.as_str());
+                        }
+                        let mut shown = String::with_capacity(cell.len());
+                        for ch in cell.chars() {
+                            if ch.is_control() || ch == '\\' {
+                                shown.extend(ch.escape_default());
+                            } else {
+                                shown.push(ch);
+                            }
+                        }
+                        std::borrow::Cow::Owned(shown)
+                    })
+                    .collect()
+            })
+            .collect();
         let mut widths = vec![0usize; cols];
         for (i, h) in header.iter().enumerate() {
             widths[i] = h.chars().count();
         }
-        for row in &rel.rows {
+        for row in &rows {
             for (i, cell) in row.iter().enumerate() {
                 widths[i] = widths[i].max(cell.chars().count());
             }
@@ -536,8 +594,8 @@ pub fn render_table(output: &QueryOutput) -> String {
         let mut table = String::new();
         table.push_str(&fmt_row(&header));
         table.push('\n');
-        for row in &rel.rows {
-            let cells: Vec<&str> = row.iter().map(String::as_str).collect();
+        for row in &rows {
+            let cells: Vec<&str> = row.iter().map(|cell| cell.as_ref()).collect();
             table.push_str(&fmt_row(&cells));
             table.push('\n');
         }
@@ -947,6 +1005,47 @@ mod tests {
             query_output_to_json(&output),
             serde_json::json!({"result": [{"name": "flags", "offset": 4, "file": "header.h"}]})
         );
+    }
+
+    #[test]
+    fn report_split_cells_in_tab_separated_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let query = dir.path().join("query.dl");
+        std::fs::write(
+            &query,
+            ".decl result(text:symbol, line:number)\n.output result",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("result.csv"), "a\tb\t1\n").unwrap();
+        let error = collect_outputs(dir.path(), &query).err().unwrap();
+        assert!(error.to_string().contains("IO=jsonfile"));
+    }
+
+    #[test]
+    fn json_file_preserves_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let query = dir.path().join("query.dl");
+        std::fs::write(
+            &query,
+            ".decl result(text:symbol, line:number)\n.output result(IO=jsonfile)",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("result.json"),
+            r#"[["a\tb\r\n",1],["a\\tb\\r\\n",2],["",3]]"#,
+        )
+        .unwrap();
+        let output = collect_outputs(dir.path(), &query).unwrap();
+        assert_eq!(
+            query_output_to_json(&output),
+            serde_json::json!({"result":[
+                {"text":"a\tb\r\n","line":1},{"text":r"a\tb\r\n","line":2},{"text":"","line":3}
+            ]})
+        );
+        let table = render_table(&output);
+        assert_eq!(table.lines().count(), 4);
+        assert!(table.contains(r"a\tb\r\n"));
+        assert!(table.contains(r"a\\tb\\r\\n"));
     }
 
     #[test]

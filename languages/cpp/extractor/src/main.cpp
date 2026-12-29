@@ -364,6 +364,7 @@ int main(int argc, const char **argv) {
         rc = CompilationErrors;
     }
   }
-  writer.write_id_state();
+  if (!writer.finish())
+    return 1;
   return rc;
 }

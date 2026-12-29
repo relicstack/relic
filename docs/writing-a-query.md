@@ -99,6 +99,37 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Return string literals
+
+A C string can contain tabs and newlines. Use Soufflé's JSON file output
+when a result includes the literal value. The default output uses a tab
+between fields and a newline between rows.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(id:Id, value:symbol)
+.output result(IO=jsonfile)
+result(id, value) :- exprs(id, "StringLiteral", _), const_values(id, value, _).
+```
+
+The CLI and server read each JSON tuple as one row. With `--format json`,
+a newline is encoded as `\n` and a literal backslash followed by n as `\\n`.
+The table view escapes control characters and backslashes to keep each
+result on one line. For your own queries, use JSON output for any symbol
+that may include a tab or newline. A plain `.output result` can silently
+split one value across several fields or rows.
+
+Schema 8 stores `const_values.facts` as a JSON array of rows. Each row
+contains an expression ID, a string and a function ID. The other inputs
+still use tab-separated fields. Rebuild older databases before running
+queries. A regular expression that uses a dot to match any character can
+stop at a newline. Use `contains()` for substring checks.
+
+This column represents text. Invalid UTF-8 in a narrow string becomes the
+Unicode replacement character. Non-ASCII code units in wide strings appear
+as `?`. Use the source spelling when you need to inspect byte escapes.
+
 ## Find an enum constant
 
 In the [enum fixture](../tests/cpp/extractor/enum_references/unit.c),

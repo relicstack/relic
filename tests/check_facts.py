@@ -14,6 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/cpp"
 
 
+def read_facts(path):
+    if path.stem == "const_values":
+        return [[str(cell) for cell in row] for row in json.loads(path.read_text())]
+    return [line.split("\t") for line in path.read_text().splitlines()]
+
+
 class FactTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -34,12 +40,12 @@ class FactTests(unittest.TestCase):
             )
             cls.metadata = json.loads((db / "relic-db.json").read_text())
             cls.facts = {
-                path.stem: [line.split("\t") for line in path.read_text().splitlines()]
+                path.stem: read_facts(path)
                 for path in db.glob("*.facts")
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 7)
+        self.assertEqual(self.metadata["schema_version"], 8)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -171,7 +177,7 @@ class CompilationTests(unittest.TestCase):
                     arguments=["clang", *flags, "-c", str(self.source)])
 
     def rows(self, name):
-        return [line.split("\t") for line in (self.db / f"{name}.facts").read_text().splitlines()]
+        return read_facts(self.db / f"{name}.facts")
 
     def membership(self):
         for unit, first, last in self.rows("compilation_node_ranges"):
@@ -737,6 +743,49 @@ void f(int n, int a[n][n]) {
                                (4, 0, "variable"), (5, 0, "unspecified")])
         self.assertTrue(all(e in expressions if k != "unspecified" else e == "0"
                             for _, _, _, e, k in dims))
+
+    def test_literal_controls(self):
+        self.load_fixture("literal_controls")
+        first = self.command()
+        self.source = self.root / "other.c"
+        self.source.write_text(r'const char *another = "line\nnext";')
+        self.extract(first, self.command())
+        expected = ["a\tb\r\n", r"a\tb\r\n", '"quote"', "a\0b", "", "\n\n", "line\nnext"]
+        self.assertCountEqual([v for _, v, _ in self.rows("const_values")], expected)
+        output = json.loads(self.relic("query", self.root / "values.dl", "--db", self.db,
+                                       "--format", "json"))
+        self.assertCountEqual([row["value"] for row in output["result"]], expected)
+
+    def test_literal_values_across_failed_compilation(self):
+        self.load_fixture("literal_controls")
+        commands = []
+        for i, value in enumerate(["first", "discarded", "last"]):
+            self.source = self.root / f"part{i}.c"
+            source = f'const char *v{i} = "{value}\\n";\n'
+            if i == 1:
+                source += '#error compilation failed\n'
+            self.source.write_text(source)
+            commands.append(self.command())
+        for partial in (False, True):
+            self.extract(*commands, allow_partial=partial)
+            expected = ["first\n", "last\n"]
+            if partial:
+                expected.append("discarded\n")
+            output = json.loads(self.relic("query", self.root / "values.dl", "--db", self.db,
+                                           "--format", "json"))
+            self.assertCountEqual([row["value"] for row in output["result"]], expected)
+
+    def test_query_requires_json_literal_schema(self):
+        self.load_fixture("literal_controls")
+        self.extract()
+        path = self.db / "relic-db.json"
+        metadata = json.loads(path.read_text())
+        metadata["schema_version"] = 7
+        path.write_text(json.dumps(metadata))
+        (self.db / "const_values.facts").write_text('1\t"\t0\n')
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.relic("query", self.root / "values.dl", "--db", self.db)
+        self.assertIn("Rebuild the database", error.exception.stderr)
 
     def test_parameter_sites(self):
         self.load_fixture("parameter_sites")
@@ -2825,7 +2874,7 @@ int skipped;
         self.load_fixture("failed_command")
         self.extract(self.command())
         self.assertEqual(self.rows("compilations")[0][-1], "0")
-        self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
+        self.assertEqual({p.stem for p in self.db.glob("*.facts") if read_facts(p)},
                          {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
                           "file_folders", "diagnostics", "extractor_builds", "project_roots",
                           "compilation_timings"})

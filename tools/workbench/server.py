@@ -249,11 +249,10 @@ def do_extract(code, lang):
         return {"error": "extraction failed", "stderr": proc.stderr[-4000:]}
     facts = {}
     for f in sorted(db.glob("*.facts")):
-        rows = []
-        for line in f.read_text().splitlines():
-            if line:
-                rows.append(line.split("\t"))
-        facts[f.stem] = rows
+        if f.stem == "const_values":
+            facts[f.stem] = [[str(cell) for cell in row] for row in json.loads(f.read_text())]
+        else:
+            facts[f.stem] = [line.split("\t") for line in f.read_text().splitlines() if line]
     return {
         "session": sid,
         "facts": facts,
@@ -293,13 +292,18 @@ def run_souffle(program, factdir, outdir, tag="query"):
         return {}, "souffle timed out", False
     except FileNotFoundError:
         return {}, f"souffle not found (looked for {souffle})", False
+    if proc.returncode:
+        return {}, proc.stderr, False
     outputs = {}
     for f in sorted(outdir.glob("*.csv")):
-        rows = []
-        for line in f.read_text().splitlines():
-            rows.append(line.split("\t"))
-        outputs[f.stem] = rows
-    return outputs, proc.stderr, proc.returncode == 0
+        with f.open(newline="\n") as stream:
+            outputs[f.stem] = [line.rstrip("\n").split("\t") for line in stream]
+    for f in sorted(outdir.glob("*.json")):
+        outputs[f.stem] = [
+            [cell if isinstance(cell, str) else json.dumps(cell) for cell in row]
+            for row in json.loads(f.read_text())
+        ]
+    return outputs, proc.stderr, True
 
 
 def fix_error_lines(stderr, offset):
@@ -466,13 +470,13 @@ def trace_step_program(header, context, elements, i, decls):
         head_args = ", ".join(var_types.keys())
         prog = (
             f"{header}\n{context}\n"
-            f".decl {rel}({decl_args})\n.output {rel}\n"
+            f".decl {rel}({decl_args})\n.output {rel}(IO=jsonfile)\n"
             f"{rel}({head_args}) :-\n    {body}.\n"
         )
     else:
         prog = (
             f"{header}\n{context}\n"
-            f".decl {rel}(one:number)\n.output {rel}\n"
+            f".decl {rel}(one:number)\n.output {rel}(IO=jsonfile)\n"
             f"{rel}(1) :-\n    {body}.\n"
         )
     return prog, rel, list(var_types.keys()), list(var_types.values())
