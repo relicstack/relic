@@ -1,3 +1,5 @@
+// Test: Resolve V in an alias, a case label and a nested scope.
+// Regression: The inner V and the file-scope V share a target because their names match.
 enum E { V = 123, ALIAS = V };
 int val = V;
 int other = ALIAS;

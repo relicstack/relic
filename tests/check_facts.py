@@ -111,7 +111,7 @@ class FactTests(unittest.TestCase):
         self.assertEqual(body, "((a) + (b))")
         self.assertEqual(
             [(start, end) for mid, _, start, _, end, _ in self.facts["locations"] if mid == macro],
-            [("3", "5")],
+            [("5", "7")],
         )
 
     def test_macro_expressions(self):
@@ -229,12 +229,13 @@ class CompilationTests(unittest.TestCase):
         spans = {node: tuple(map(int, coords)) for node, _, *coords in self.rows("locations")}
         self.assertCountEqual([spans[node] for node, kind, _ in self.rows("exprs")
                                if kind in {"IntegerLiteral", "StringLiteral"}], [
-            (4, 9, 4, 11), (5, 9, 5, 14), (6, 9, 6, 15), (7, 14, 8, 2), (9, 11, 9, 16),
+            (6, 9, 6, 11), (7, 9, 7, 14), (8, 9, 8, 15), (9, 14, 10, 2), (11, 11, 11, 16),
         ])
         self.assertCountEqual([spans[node] for node, *_ in self.rows("comments")],
-                              [(4, 14, 4, 18), (5, 17, 5, 22), (10, 1, 11, 11)])
+                              [(1, 1, 1, 79), (2, 1, 2, 85),
+                               (6, 14, 6, 18), (7, 17, 7, 22), (12, 1, 13, 11)])
         self.assertCountEqual([spans[node] for node, *_ in self.rows("macros")],
-                              [(1, 1, 1, 18), (2, 1, 2, 17), (3, 1, 3, 13)])
+                              [(3, 1, 3, 18), (4, 1, 4, 17), (5, 1, 5, 13)])
 
     def test_line_directive_spans(self):
         for name, end in [("unit.c", (3, 1)), ("other.c", (1, 1))]:
@@ -399,11 +400,11 @@ int *c(int *p) { return __builtin_addressof(*p); }
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         sites = {decl: func for decl, func, _ in self.rows("func_decls")}
         self.assertCountEqual([(lines[d], kind) for d, kind in self.rows("func_prototypes")], [
-            (1, "none"), (2, "written"), (3, "written"), (4, "written"),
-            (5, "none"), (6, "written"), (7, "inherited"), (8, "none"),
-            (9, "written"), (11, "written"),
+            (3, "none"), (4, "written"), (5, "written"), (6, "written"),
+            (7, "none"), (8, "written"), (9, "inherited"), (10, "none"),
+            (11, "written"), (13, "written"),
         ])
-        self.assertEqual(len({sites[d] for d in sites if lines[d] in (5, 6, 7)}), 1)
+        self.assertEqual(len({sites[d] for d in sites if lines[d] in (7, 8, 9)}), 1)
 
     def test_empty_parameters_by_language(self):
         self.source.write_text("int f();")
@@ -432,12 +433,12 @@ int *c(int *p) { return __builtin_addressof(*p); }
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         sites = {alias: lines[site] for site, alias in self.rows("typedef_decls")}
         self.assertCountEqual([(name, types[t], sites.get(base)) for alias, name, t, base in self.rows("typedefs")], [
-            ("Count", "int", None), ("Size", "int", 1), ("Length", "int", 2),
-            ("Count", "long", None), ("Local", "long", 7),
+            ("Count", "int", None), ("Size", "int", 3), ("Length", "int", 4),
+            ("Count", "long", None), ("Local", "long", 9),
         ])
         self.assertCountEqual([(lines[use], names[alias], sites[alias]) for use, alias in self.rows("typedef_uses")], [
-            (2, "Count", 1), (3, "Size", 2), (4, "Size", 2), (5, "Length", 3),
-            (8, "Count", 7), (9, "Local", 8),
+            (4, "Count", 3), (5, "Size", 4), (6, "Size", 4), (7, "Length", 5),
+            (10, "Count", 9), (11, "Local", 10),
         ])
 
     def test_typedef_base_changes(self):
@@ -510,11 +511,11 @@ Size another;
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         edges = self.rows("macro_parents")
         self.assertCountEqual([(lines[parent], uses[child], uses[parent]) for child, parent in edges], [
-            (8, "NUM", "OUTER"), (8, "INNER", "OUTER"),
-            (9, "OUTER", "WRAP"), (9, "INNER", "OUTER"),
-            (10, "INNER", "PAIR"), (10, "INNER", "PAIR"),
-            (11, "INNER", "FORWARD"), (12, "INNER", "REF"), (12, "NUM", "INNER"),
-            (13, "INNER", "OUTER"), (13, "NUM", "INNER"), (13, "INNER", "OUTER"),
+            (10, "NUM", "OUTER"), (10, "INNER", "OUTER"),
+            (11, "OUTER", "WRAP"), (11, "INNER", "OUTER"),
+            (12, "INNER", "PAIR"), (12, "INNER", "PAIR"),
+            (13, "INNER", "FORWARD"), (14, "INNER", "REF"), (14, "NUM", "INNER"),
+            (15, "INNER", "OUTER"), (15, "NUM", "INNER"), (15, "INNER", "OUTER"),
         ])
         self.assertEqual(len(dict(edges)), len(edges))
         self.assertEqual(len(uses), 18)
@@ -580,8 +581,8 @@ int b = M;
         success, error, quiet = self.rows("compilations")
         self.assertEqual([success[-1], error[-1], quiet[-1]], ["1", "0", "1"])
         self.assertEqual(self.rows("diagnostics"), [
-            [success[0], "0", "warning", "check build", success[1], "1", "2"],
-            [error[0], "0", "error", "check build", error[1], "1", "2"],
+            [success[0], "0", "warning", "check build", success[1], "3", "2"],
+            [error[0], "0", "error", "check build", error[1], "3", "2"],
         ])
         self.assertEqual({u for u, _ in self.membership()}, {success[0], quiet[0]})
 
@@ -644,16 +645,16 @@ int b = M;
         bounds = self.rows("param_array_bounds")
         self.assertCountEqual([(lines[site], int(index), expressions.get(expr, ""), modifier)
                                for site, index, expr, modifier in bounds], [
-            (1, 1, "len", "static"), (1, 2, "len", "normal"),
-            (2, 1, "n", "static"), (2, 2, "n", "normal"),
-            (3, 0, "8", "normal"), (3, 1, "", "normal"), (3, 2, "", "star"),
-            (4, 2, "n+1", "normal"),
+            (3, 1, "len", "static"), (3, 2, "len", "normal"),
+            (4, 1, "n", "static"), (4, 2, "n", "normal"),
+            (5, 0, "8", "normal"), (5, 1, "", "normal"), (5, 2, "", "star"),
+            (6, 2, "n+1", "normal"),
         ])
         for site, index, expr, _ in bounds:
             self.assertIn((sites[site], index), parameters)
             if expr != "0":
                 self.assertEqual(lines[expr], lines[site])
-            if lines[site] in (1, 2):
+            if lines[site] in (3, 4):
                 self.assertEqual(refs[expr], parameters[sites[site], "0"])
         self.assertFalse(self.rows("vla_sizes"))
 
@@ -744,8 +745,8 @@ void f(int n, int a[n][n]) {
         params = {(fn, i): p for p, _, fn, i in self.rows("func_params")}
         self.assertEqual(len({s for s, *_ in rows}), 6)
         self.assertCountEqual([(lines[s], int(i), name) for s, _, i, _, name in rows],
-                              [(1, 0, ""), (1, 1, "right"), (2, 0, "left"),
-                               (2, 1, ""), (3, 0, "x"), (3, 1, "y")])
+                              [(3, 0, ""), (3, 1, "right"), (4, 0, "left"),
+                               (4, 1, ""), (5, 0, "x"), (5, 1, "y")])
         for site, decl, index, param, _ in rows:
             self.assertEqual(lines[site], lines[decl])
             self.assertEqual(param, params[sites[decl], index])
@@ -782,15 +783,15 @@ int old(n) int n; { return n; }
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         sites = self.rows("decl_stmt_decls")
         self.assertCountEqual([(lines[s], int(i), lines[d]) for s, i, d in sites],
-                              [(3, 0, 3), (4, 0, 4), (5, 0, 5), (5, 1, 5),
-                               (6, 0, 6), (7, 0, 7), (8, 0, 8)])
+                              [(5, 0, 5), (6, 0, 6), (7, 0, 7), (7, 1, 7),
+                               (8, 0, 8), (9, 0, 9), (10, 0, 10)])
         self.assertEqual(len({d for _, _, d in sites}), 7)
         variables = {d: v for d, v, _ in self.rows("var_decls")}
-        self.assertEqual(len({variables[d] for _, _, d in sites if lines[d] in (3, 4, 6)}), 1)
+        self.assertEqual(len({variables[d] for _, _, d in sites if lines[d] in (5, 6, 8)}), 1)
         self.assertCountEqual([(s, i, variables[d]) for s, i, d in sites if d in variables],
                               [(s, i, v) for s, i, v, _ in self.rows("decl_stmt_vars")])
-        self.assertEqual({d for _, _, d in sites if lines[d] == 7}, set(dict(self.rows("typedef_decls"))))
-        self.assertTrue(any(lines[d] == 8 for d, _, _ in self.rows("func_decls")))
+        self.assertEqual({d for _, _, d in sites if lines[d] == 9}, set(dict(self.rows("typedef_decls"))))
+        self.assertTrue(any(lines[d] == 10 for d, _, _ in self.rows("func_decls")))
 
     def test_statement_tag_index(self):
         self.source.write_text("void f(void) { struct S { int x; } a, b; _Static_assert(1, \"ok\"); }")
@@ -880,13 +881,13 @@ Count size(int) __attribute__((noreturn));
         generated = dict(self.rows("macro_generated_by"))
         adds = [(lines[e], generated.get(e)) for e, k, _ in self.rows("exprs") if k == "Add"]
         self.assertCountEqual([(line, names.get(u)) for line, u in adds],
-                              [(4, "PAIR"), (5, "TWICE"), (6, None)] +
-                              [(line, "INC") for line in (4, 5, 6) for _ in range(2)])
+                              [(6, "PAIR"), (7, "TWICE"), (8, None)] +
+                              [(line, "INC") for line in (6, 7, 8) for _ in range(2)])
         self.assertEqual(len({u for _, u in adds if u}), 8)
         parents = dict(self.rows("macro_parents"))
         for line, u in adds:
-            if names.get(u) == "INC" and line != 6:
-                self.assertEqual(names[parents[u]], "PAIR" if line == 4 else "TWICE")
+            if names.get(u) == "INC" and line != 8:
+                self.assertEqual(names[parents[u]], "PAIR" if line == 6 else "TWICE")
 
     def test_macro_bindings_by_command(self):
         self.source.write_text("""\
@@ -1028,11 +1029,11 @@ result(k, name) :- macro_affected(e, u), exprs(e, k, _), macro_uses(u, name, _, 
             rows = [r for r in self.rows("directives") if r[0] == unit]
             self.assertEqual([(int(i), int(line), kind, text, skipped)
                               for _, i, file, line, _, kind, text, skipped in rows], [
-                (0, 1, "warning", "check build", "0"),
-                (1, 3, "error", "inactive", "1"),
-                (2, 4, "line", '51 "hidden.c"', "1"),
-                (3, 7, "line", 'SOURCE_LINE "generated.c"', "0"),
-                (4, 8, "warning", "after mapping", "0")])
+                (0, 3, "warning", "check build", "0"),
+                (1, 5, "error", "inactive", "1"),
+                (2, 6, "line", '51 "hidden.c"', "1"),
+                (3, 9, "line", 'SOURCE_LINE "generated.c"', "0"),
+                (4, 10, "warning", "after mapping", "0")])
             self.assertTrue(all(files[r[2]] == str(self.source) for r in rows))
             self.assertIn([unit, "3", "42", "generated.c"], self.rows("line_directives"))
         self.assertEqual(len(self.rows("line_directives")), 2)
@@ -1578,12 +1579,12 @@ int choose(const int x, int *p) {
         root, = [roots[vid] for vid, name, *_ in self.rows("variables") if name == "outer"]
         obj, = [child for parent, child, field, *_ in rows if parent == root and fields[field] == "obj"]
         spans = {expr: tuple(map(int, coords)) for expr, _, *coords in self.rows("locations")}
-        self.assertEqual(spans[root], (4, 22, 4, 64))  # { .obj.a = 1, ... }
-        self.assertEqual(spans[obj], (4, 28, 4, 33))   # .a = 1
+        self.assertEqual(spans[root], (6, 22, 6, 64))  # { .obj.a = 1, ... }
+        self.assertEqual(spans[obj], (6, 28, 6, 33))   # .a = 1
         grid, = [roots[vid] for vid, name, *_ in self.rows("variables") if name == "grid"]
         row, = [child for parent, child, *_ in self.rows("element_inits") if parent == grid]
-        self.assertEqual(spans[grid], (6, 18, 6, 36))  # { [1][0] = 10, 11 }
-        self.assertEqual(spans[row], (6, 23, 6, 30))   # [0] = 10, through the last digit
+        self.assertEqual(spans[grid], (8, 18, 8, 36))  # { [1][0] = 10, 11 }
+        self.assertEqual(spans[row], (8, 23, 8, 30))   # [0] = 10, through the last digit
         for agg, expected in [(root, [("obj", "0", "1"), ("items", "1", "1"), ("tail", "2", "0")]),
                               (obj, [("a", "0", "1"), ("b", "1", "0")])]:
             self.assertCountEqual([(fields[fid], pos, flag) for parent, _, fid, pos, flag in rows
@@ -1745,11 +1746,11 @@ struct B second = {.other=8};
         # V and ALIAS share a value. The V inside check shadows the first V.
         self.assertCountEqual(
             [(sites[expr][1:], sites[cid], owners[fn]) for expr, cid, fn in refs],
-            [((1, 27), ("unit.c", 1, 10), ""), ((2, 11), ("unit.c", 1, 10), ""),
-             ((3, 13), ("unit.c", 1, 19), ""), ((8, 10), ("unit.c", 6, 12), "check"),
-             ((8, 20), ("unit.c", 1, 19), "check"), ((9, 21), ("unit.c", 6, 12), "check"),
-             ((13, 25), ("unit.c", 1, 10), "pair"), ((13, 29), ("unit.c", 1, 19), "pair"),
-             ((18, 25), ("flags.h", 1, 18), "flag")],
+            [((3, 27), ("unit.c", 3, 10), ""), ((4, 11), ("unit.c", 3, 10), ""),
+             ((5, 13), ("unit.c", 3, 19), ""), ((10, 10), ("unit.c", 8, 12), "check"),
+             ((10, 20), ("unit.c", 3, 19), "check"), ((11, 21), ("unit.c", 8, 12), "check"),
+             ((15, 25), ("unit.c", 3, 10), "pair"), ((15, 29), ("unit.c", 3, 19), "pair"),
+             ((20, 25), ("flags.h", 3, 18), "flag")],
         )
         text = {expr: name for expr, name, _ in self.rows("expr_text")}
         values = {expr: value for expr, value, _ in self.rows("const_values")}
@@ -1922,38 +1923,38 @@ int b = S<2>::value;
         # Each pair gives a slot's text before and after expansion. A macro
         # without parameters has no slots. An empty argument still has one.
         calls = [
-            (9, "ZERO", []),
-            (10, "IGNORE", [("", "")]),
-            (11, "SECOND", [("", ""), ("42", "42")]),
-            (12, "THREE", [("1", "1"), ("", ""), ("3", "3")]),
-            (13, "THREE", [("1", "1"), ("2", "2"), ("", "")]),
-            (14, "THREE", [("", ""), ("", ""), ("", "")]),
-            (15, "IGNORE", [("", "")]),
-            (16, "EMPTY", []),
-            (16, "IGNORE", [("EMPTY", "")]),
-            (17, "OPTIONAL", [("1", "1"), ("", "")]),
-            (18, "OPTIONAL", [("1", "1"), ("", "")]),
-            (19, "ONLY", [("", "")]),
-            (20, "OPTIONAL", [("", ""), ("", "")]),
-            (32, "A", []),
-            (32, "B", [("1", "1")]),
-            (33, "OUTER", []),
-            (33, "A", []),
-            (33, "B", [("1", "1")]),
+            (11, "ZERO", []),
+            (12, "IGNORE", [("", "")]),
+            (13, "SECOND", [("", ""), ("42", "42")]),
+            (14, "THREE", [("1", "1"), ("", ""), ("3", "3")]),
+            (15, "THREE", [("1", "1"), ("2", "2"), ("", "")]),
+            (16, "THREE", [("", ""), ("", ""), ("", "")]),
+            (17, "IGNORE", [("", "")]),
+            (18, "EMPTY", []),
+            (18, "IGNORE", [("EMPTY", "")]),
+            (19, "OPTIONAL", [("1", "1"), ("", "")]),
+            (20, "OPTIONAL", [("1", "1"), ("", "")]),
+            (21, "ONLY", [("", "")]),
+            (22, "OPTIONAL", [("", ""), ("", "")]),
+            (34, "A", []),
+            (34, "B", [("1", "1")]),
+            (35, "OUTER", []),
+            (35, "A", []),
+            (35, "B", [("1", "1")]),
             # REF passes the name NUM to B. PASS expands NUM before B sees it.
-            (34, "REF", []),
-            (34, "NUM", []),
-            (34, "B", [("NUM", "7")]),
-            (35, "NUM", []),
-            (35, "PASS", [("NUM", "7")]),
-            (35, "B", [("7", "7")]),
-            (36, "ADD", [("4", "4")]),
-            (36, "B", [("4 + 2", "4 + 2")]),
-            (37, "PAIR", []),
-            (37, "B", [("1", "1")]),
-            (37, "B", [("2", "2")]),
-            (38, "DROP", []),
-            (38, "IGNORE", [("", "")]),
+            (36, "REF", []),
+            (36, "NUM", []),
+            (36, "B", [("NUM", "7")]),
+            (37, "NUM", []),
+            (37, "PASS", [("NUM", "7")]),
+            (37, "B", [("7", "7")]),
+            (38, "ADD", [("4", "4")]),
+            (38, "B", [("4 + 2", "4 + 2")]),
+            (39, "PAIR", []),
+            (39, "B", [("1", "1")]),
+            (39, "B", [("2", "2")]),
+            (40, "DROP", []),
+            (40, "IGNORE", [("", "")]),
         ]
         self.assertCountEqual(uses.values(), [(line, name) for line, name, _ in calls])
         for phase, relation in enumerate(("macro_args_pre", "macro_args_post")):
@@ -1996,18 +1997,20 @@ int mixed = PASS(1 + NUM + 2);
         self.assertCountEqual(
             [(starts[node], text, kind) for node, text, kind in self.rows("comments")],
             [
-                ((1, 1), "/* hello */", "block"),
-                ((2, 1), "/* first */", "block"),
-                ((2, 12), "/* second */", "block"),
-                ((3, 1), "/** Size in bytes. */", "doc"),
-                ((4, 14), "/* units */", "block"),
-                ((5, 1), "/* two lines */", "block"),
-                ((7, 1), "// trailing line", "line"),
+                ((1, 1), "// Test: Keep adjacent comments separate and bind the doc comment to size.", "line"),
+                ((2, 1), "// Regression: An inline comment absorbs the next token or binds to the wrong variable.", "line"),
+                ((3, 1), "/* hello */", "block"),
+                ((4, 1), "/* first */", "block"),
+                ((4, 12), "/* second */", "block"),
+                ((5, 1), "/** Size in bytes. */", "doc"),
+                ((6, 14), "/* units */", "block"),
+                ((7, 1), "/* two lines */", "block"),
+                ((9, 1), "// trailing line", "line"),
             ],
         )
         variables = {var: name for var, name, *_ in self.rows("variables")}
         self.assertEqual([(starts[comment], variables[var]) for comment, var in self.rows("comment_binding")],
-                         [((3, 1), "size")])
+                         [((5, 1), "size")])
 
     def test_comments_at_end_of_file(self):
         (self.root / "item.h").write_bytes(b"/* item */int item;\r\n/* end */")
@@ -2055,15 +2058,15 @@ int mixed = PASS(1 + NUM + 2);
         # Initializers keep their AST slots. A typedef use does not re-evaluate
         # the bound from the typedef declaration.
         expected = {
-            5: ["q", "count"], 9: ["q", "count"],
-            13: ["q", "q", "count", "cols + 1", "cols"],
-            14: ["cols"], 15: ["count", "cols"], 16: ["count", "cols"],
-            17: ["count"], 18: ["q"], 19: ["q"],
-            23: ["q", "count"], 27: ["q", "count"],
-            31: ["q", "count"], 36: ["q", "count"],
-            41: ["q", "(({ int (*p)[count] = q; p; }))"],
-            42: ["q", "count"],
-            50: ["cols", "(count)"],
+            7: ["q", "count"], 11: ["q", "count"],
+            15: ["q", "q", "count", "cols + 1", "cols"],
+            16: ["cols"], 17: ["count", "cols"], 18: ["count", "cols"],
+            19: ["count"], 20: ["q"], 21: ["q"],
+            25: ["q", "count"], 29: ["q", "count"],
+            33: ["q", "count"], 38: ["q", "count"],
+            43: ["q", "(({ int (*p)[count] = q; p; }))"],
+            44: ["q", "count"],
+            52: ["cols", "(count)"],
         }
         self.assertEqual({line: sorted(rows) for line, rows in children.items()},
                          {line: list(enumerate(items)) for line, items in expected.items()})
@@ -2071,7 +2074,7 @@ int mixed = PASS(1 + NUM + 2);
         self.assertCountEqual([variables[var] for var, _ in self.rows("vla_sizes")],
                               ["matrix", "rows"])
         self.assertEqual([(lines[stmt], text[node]) for stmt, node, role, _ in self.rows("stmt_role")
-                          if role == "unevaluated"], [(50, "(count)")])
+                          if role == "unevaluated"], [(52, "(count)")])
 
     def test_nested_conditionals(self):
         self.load_fixture("nested_conditionals")
@@ -2080,12 +2083,12 @@ int mixed = PASS(1 + NUM + 2);
         self.assertCountEqual(
             self.conditional_rows(),
             [
-                (1, "if", 0, 1),
-                (2, "if", 0, 0), (3, "elif", 2, 0), (4, "else", 2, 1), (6, "endif", 2, -1),
-                (7, "else", 1, 0), (9, "endif", 1, -1),
-                (10, "if", 0, 0), (11, "elif", 10, 0), (12, "elif", 10, 1),
-                (14, "else", 10, 0), (16, "endif", 10, -1),
-                (17, "if", 0, 1), (18, "elif", 17, -1), (19, "endif", 17, -1),
+                (3, "if", 0, 1),
+                (4, "if", 0, 0), (5, "elif", 4, 0), (6, "else", 4, 1), (8, "endif", 4, -1),
+                (9, "else", 3, 0), (11, "endif", 3, -1),
+                (12, "if", 0, 0), (13, "elif", 12, 0), (14, "elif", 12, 1),
+                (16, "else", 12, 0), (18, "endif", 12, -1),
+                (19, "if", 0, 1), (20, "elif", 19, -1), (21, "endif", 19, -1),
             ],
         )
 
@@ -2096,20 +2099,20 @@ int mixed = PASS(1 + NUM + 2);
         self.assertCountEqual(
             self.conditional_rows(),
             [
-                (1, "if", 0, 1), (3, "elif", 1, -1), (5, "else", 1, 0), (7, "endif", 1, -1),
-                (9, "if", 0, 0),
-                (10, "if", 0, -1), (11, "else", 10, -1), (12, "endif", 10, -1),
-                (13, "elif", 9, 0), (14, "elif", 9, 1), (16, "elif", 9, -1), (17, "elif", 9, -1),
-                (18, "if", 0, -1), (19, "else", 18, -1), (20, "endif", 18, -1),
-                (21, "else", 9, 0), (22, "endif", 9, -1),
-                (24, "if", 0, 1), (25, "elifdef", 24, -1), (26, "elifndef", 24, -1),
-                (27, "else", 24, 0), (28, "endif", 24, -1),
-                (30, "if", 0, 0),
-                (31, "if", 0, -1), (32, "else", 31, -1), (33, "endif", 31, -1),
-                (34, "else", 30, 1), (35, "endif", 30, -1),
-                (37, "if", 0, 1), (38, "else", 37, 0),
-                (39, "if", 0, -1), (40, "else", 39, -1), (41, "endif", 39, -1),
-                (42, "endif", 37, -1),
+                (3, "if", 0, 1), (5, "elif", 3, -1), (7, "else", 3, 0), (9, "endif", 3, -1),
+                (11, "if", 0, 0),
+                (12, "if", 0, -1), (13, "else", 12, -1), (14, "endif", 12, -1),
+                (15, "elif", 11, 0), (16, "elif", 11, 1), (18, "elif", 11, -1), (19, "elif", 11, -1),
+                (20, "if", 0, -1), (21, "else", 20, -1), (22, "endif", 20, -1),
+                (23, "else", 11, 0), (24, "endif", 11, -1),
+                (26, "if", 0, 1), (27, "elifdef", 26, -1), (28, "elifndef", 26, -1),
+                (29, "else", 26, 0), (30, "endif", 26, -1),
+                (32, "if", 0, 0),
+                (33, "if", 0, -1), (34, "else", 33, -1), (35, "endif", 33, -1),
+                (36, "else", 32, 1), (37, "endif", 32, -1),
+                (39, "if", 0, 1), (40, "else", 39, 0),
+                (41, "if", 0, -1), (42, "else", 41, -1), (43, "endif", 41, -1),
+                (44, "endif", 39, -1),
             ],
         )
         conditions = [(kind, text) for _, kind, text, *_ in self.rows("preproc_conds")]
@@ -2242,8 +2245,8 @@ int skipped;
         self.assertEqual([name for _, name, *_ in self.rows("variables")], ["selected"])
         self.assertCountEqual(
             self.conditional_rows(),
-            [(1, "if", 0, 1), (3, "else", 0, 1), (5, "endif", 0, -1),
-             (6, "else", 1, 0), (8, "endif", 1, -1)],
+            [(3, "if", 0, 1), (5, "else", 0, 1), (7, "endif", 0, -1),
+             (8, "else", 3, 0), (10, "endif", 3, -1)],
         )
 
     def test_macro_conditionals(self):
@@ -2254,10 +2257,10 @@ int skipped;
         self.assertCountEqual(
             self.conditional_rows(),
             [
-                (2, "ifdef", 0, 1), (4, "else", 2, 0), (6, "endif", 2, -1),
-                (7, "ifndef", 0, 0), (9, "else", 7, 1), (11, "endif", 7, -1),
-                (12, "if", 0, 0), (13, "elifndef", 12, 0), (15, "elifdef", 12, 1),
-                (17, "else", 12, 0), (19, "endif", 12, -1),
+                (4, "ifdef", 0, 1), (6, "else", 4, 0), (8, "endif", 4, -1),
+                (9, "ifndef", 0, 0), (11, "else", 9, 1), (13, "endif", 9, -1),
+                (14, "if", 0, 0), (15, "elifndef", 14, 0), (17, "elifdef", 14, 1),
+                (19, "else", 14, 0), (21, "endif", 14, -1),
             ],
         )
 
@@ -2319,7 +2322,7 @@ int skipped;
                     bad_unit, = [unit for unit, _, _, ok in commands if ok == "0"]
                     (owner, index, level, message, file, line, col), = self.rows("diagnostics")
                     self.assertEqual((owner, index, level, file, line, col),
-                                     (bad_unit, "0", "fatal", commands[0][1], "4", "10"))
+                                     (bad_unit, "0", "fatal", commands[0][1], "6", "10"))
                     self.assertIn("missing.h", message)
                     self.assertEqual(len({file for _, file, *_ in commands}), 1)
                     self.assertCountEqual([row[2] for row in self.rows("compilation_args")
@@ -2432,7 +2435,7 @@ int skipped;
         self.load_fixture("equal_branches")
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         lines = {node: line for node, _, line, *_ in self.rows("locations")}
-        self.assertCountEqual([lines[expr] for expr, _ in self.rows("returns")], ["3", "5"])
+        self.assertCountEqual([lines[expr] for expr, _ in self.rows("returns")], ["5", "7"])
 
     def test_compiled_and_included_source(self):
         self.load_fixture("included_source")
@@ -2452,6 +2455,8 @@ int skipped;
     def test_header_resolves_file_local_callees(self):
         self.load_fixture("local_callees")
         other = self.root / "other.c"
+        # Only the file paths should distinguish the two static callees.
+        self.assertEqual(self.source.read_bytes(), other.read_bytes())
         self.relic("create-db", self.source, other, "--lang", "cpp",
                    "--project-root", self.root, "-o", self.db)
         self.assertEqual(len({target for _, _, target, _ in self.rows("calls")}), 2)
@@ -2481,7 +2486,7 @@ int skipped;
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         names = {field: name for field, name, *_ in self.rows("fields")}
         self.assertCountEqual([line for field, _, line, *_ in self.rows("locations")
-                               if names.get(field) == "x"], ["4", "7"])
+                               if names.get(field) == "x"], ["6", "9"])
         for unit, _, arg in self.rows("compilation_args"):
             if not arg.startswith("-DFLAG="):
                 continue

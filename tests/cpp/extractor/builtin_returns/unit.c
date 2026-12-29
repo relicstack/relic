@@ -1,3 +1,5 @@
+// Test: Record the return types of builtins, including void and float.
+// Regression: A builtin with no source declaration has no return type to join.
 int absolute(int n) { return __builtin_abs(n); }
 long wide(long n) { return __builtin_labs(n); }
 float root(float n) { return __builtin_sqrtf(n); }

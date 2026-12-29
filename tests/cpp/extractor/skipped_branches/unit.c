@@ -1,3 +1,5 @@
+// Test: Keep skipped directives with their condition and enclosing block.
+// Regression: A skipped nested block makes a later #elif appear selected.
 #if 1
 int first;
 #elif 1

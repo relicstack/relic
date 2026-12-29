@@ -1,3 +1,5 @@
+// Test: Link the test and true arm of next() ?: 7 to one value.
+// Regression: The omitted arm introduces a second call or loses a promotion.
 int next(void);
 int first(void) { return next() ?: 7; }
 int nested(void) { return next() ?: next() ?: 1; }

@@ -1,3 +1,5 @@
+// Test: Track header definitions that depend on FLAG or WORD through aliases.
+// Regression: A change to an enum or typedef leaves an old value in a function body.
 #define ID(x) (x)
 #define BASE 7
 enum { K = FLAG };

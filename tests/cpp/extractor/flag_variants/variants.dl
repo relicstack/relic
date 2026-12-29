@@ -1,3 +1,5 @@
+// Test: Pair each flag with its declaration and branch outcome.
+// Regression: Joining by source path mixes results from the two compilations.
 // Compile unit.c with -DFLAG=1 and -DFLAG=0. Each result should pair
 // the flag with the global declaration selected by that command.
 #include "schema/cpp.dl"

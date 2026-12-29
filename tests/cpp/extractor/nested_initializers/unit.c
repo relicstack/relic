@@ -1,3 +1,5 @@
+// Test: Follow each value to its full field and array path.
+// Regression: A nested designator skips a level or shifts the next positional value.
 struct Pair { int a, b; };
 struct Outer { struct Pair obj, items[4]; int tail; };
 

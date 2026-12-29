@@ -1,3 +1,5 @@
+// Test: Resolve writes through parentheses and keep the full multiline SUM macro.
+// Regression: A parenthesized counter loses its assignment or update target.
 #include <stddef.h>
 
 #define SUM(a, b) \

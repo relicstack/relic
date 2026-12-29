@@ -1,3 +1,5 @@
+// Test: Keep each expansion linked to its immediate caller.
+// Regression: Nested or repeated uses of INNER attach to the wrong parent.
 #define NUM 7
 #define INNER(x) (x)
 #define OUTER(x) INNER(x)

@@ -1,3 +1,5 @@
+// Test: Link each GNU statement expression to its block, even inside sizeof.
+// Regression: A missing block edge hides the initializer that refers to count.
 int count;
 
 int value(void) {
