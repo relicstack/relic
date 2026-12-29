@@ -1799,6 +1799,73 @@ const char *literal(void) { return "name"; }
                               [("MemberExpr", "MemberExpr", "Member"),
                                ("PredefinedExpr", "StringLiteral", "Literal")])
 
+    def test_expression_owners(self):
+        self.load_fixture("expression_owners")
+        self.extract(self.command())
+        names = {v: n for v, n, *_ in self.rows("variables")}
+        owners = {d: names[v] for d, v, _ in self.rows("var_decls")}
+        owners.update({f: n for f, n, *_ in self.rows("fields") + self.rows("enum_constants")})
+        owners.update({d: "alias" for d, _ in self.rows("typedef_decls")})
+        owners.update({e: op for e, op, *_ in self.rows("type_trait_operands")})
+        owners.update({d: "assert" for d, *_ in self.rows("static_asserts")})
+        text = {e: t for e, t, _ in self.rows("expr_text")}
+        exprs = {e: k for e, k, _ in self.rows("exprs")}
+        rows = self.rows("expr_owners")
+        self.assertCountEqual([(owners[o], role, text[e]) for e, o, role in rows], [
+            ("N", "EnumValue", "3 + 1"), ("f", "Width", "N"), ("t", "Bound", "N"),
+            ("alias", "Bound", "N"), ("b", "Bound", "N"), ("a", "Bound", "n"),
+            ("p", "Bound", "n"), ("sizeof", "Bound", "n+1"),
+            ("assert", "Condition", "N == 4"), ("assert", "Message", '"test"'),
+            ("value", "Initializer", "42")])
+        self.assertEqual([exprs[e] for e, _, role in rows if role == "Initializer"],
+                         ["ImplicitCastExpr"])
+        self.assertTrue(all(e in exprs for e, _, _ in rows))
+
+    def test_shared_type_operand(self):
+        self.source.write_text("typeof(1) x, y; _Alignas(8) int z; int a[2] = {1,2};")
+        self.extract(self.command())
+        rows = self.rows("expr_owners")
+        uses = [(e, o) for e, o, role in rows if role == "TypeOf"]
+        self.assertEqual(len({o for _, o in uses}), 2)
+        self.assertEqual(len({e for e, _ in uses}), 1)
+        (attr, _, expr), = self.rows("attribute_arg_exprs")
+        self.assertIn([expr, attr, "Alignment"], rows)
+        self.assertTrue({e for e, _, _ in rows} <= {e for e, *_ in self.rows("exprs")})
+
+    def test_expression_owners_in_type_operands(self):
+        self.source.write_text("""\
+enum { N = 4 };
+int (*(*fp)(void))[N];
+typeof(N + 1) (*gp)(void);
+void f(int n, __builtin_va_list ap) {
+ (void)__builtin_va_arg(ap, int (*)[n + 1]);
+ (void)_Generic(&(int[4]){0}, int (*)[3 + 1]: 1, default: 0);
+ (void)__builtin_types_compatible_p(int[2 + 2], int[4]);
+}
+_Alignas(typeof(1 + 2)) int x;
+_Atomic(typeof(3)) y;
+""")
+        self.extract(self.command())
+        text = {e: value for e, value, _ in self.rows("expr_text")}
+        owners = {e: k for e, k, _ in self.rows("exprs")}
+        owners.update({d: "var" for d, *_ in self.rows("var_decls")})
+        owners.update({a: name for a, _, name, _ in self.rows("attributes")})
+        self.assertCountEqual([(owners[o], text[e]) for e, o, role in self.rows("expr_owners")
+                               if role in {"Bound", "TypeOf"}], [
+            ("var", "N"), ("var", "(N + 1)"), ("VAArgExpr", "n + 1"),
+            ("CompoundLiteralExpr", "4"), ("GenericSelectionExpr", "3 + 1"),
+            ("TypeTraitExpr", "2 + 2"), ("TypeTraitExpr", "4"),
+            ("_Alignas", "(1 + 2)"), ("var", "(3)")])
+
+    def test_function_and_array_declared_through_typeof(self):
+        self.source.write_text("int f(void); typeof(f) g; enum { N = 4 }; typeof(int[N]) x;")
+        self.extract(self.command())
+        names = {node: name for node, name, *_ in self.rows("functions") + self.rows("variables")}
+        owners = {d: names[node] for d, node, _ in self.rows("func_decls") + self.rows("var_decls")}
+        text = {e: t for e, t, _ in self.rows("expr_text")}
+        self.assertCountEqual([(owners[o], role, text[e]) for e, o, role in self.rows("expr_owners")
+                               if o in owners], [("g", "TypeOf", "(f)"), ("x", "Bound", "N")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
