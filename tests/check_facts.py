@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 9)
+        self.assertEqual(self.metadata["schema_version"], 10)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -3255,6 +3255,52 @@ int skipped;
             target, = [callee for call, _, callee, _ in self.rows("calls") if call in nodes]
             self.assertTrue(any(decl in nodes and fid == target
                                 for decl, fid, _ in self.rows("func_decls")))
+
+    def test_cfg_split_declarations(self):
+        self.source.write_text("""\
+int a(void), b(int);
+int f(void) {
+    int x = a(), y = b(x);
+    return y;
+}
+""")
+        self.extract()
+        calls = {f: call for call, _, f, _ in self.rows("calls")}
+        names = {name: calls[f] for f, name, *_ in self.rows("functions") if f in calls}
+        decls = {d for d, kind, _ in self.rows("stmts") if kind == "DeclStmt"}
+        stmt, = decls
+        sites = {site: int(i) for s, i, site in self.rows("decl_stmt_decls") if s == stmt}
+        steps = {sites[site]: n for n, s, site in self.rows("cfg_decls") if s == stmt}
+        self.assertEqual(len(steps), 2)
+        edges = {(a, b) for a, b, _ in self.rows("cfg_edge")}
+        self.assertIn((names["a"], steps[0]), edges)
+        self.assertIn((steps[0], names["b"]), edges)
+        self.assertIn((names["b"], steps[1]), edges)
+        self.assertNotIn((steps[1], names["b"]), edges)
+        locations = {n: (line, col) for n, _, line, col, *_ in self.rows("locations")}
+        self.assertEqual([locations[steps[i]] for i in range(2)], [("3", "9"), ("3", "18")])
+        nodes = {(n, owner) for n, _, owner in self.rows("cfg_nodes")}
+        for a, b, owner in self.rows("cfg_edge"):
+            for n in (a, b):
+                self.assertIn((n, owner), nodes)
+                self.assertIn(n, locations)
+
+    def test_cfg_declarator_positions(self):
+        self.source.write_text("""\
+void lone(void) { int x; }
+void f(void) {
+    struct Pair { int x; } first = {1}, second = {2};
+    for (int i = first.x, j = second.x; i < j; i++) {}
+}
+""")
+        self.extract()
+        sites = {(s, d): i for s, i, d in self.rows("decl_stmt_decls")}
+        tags = {d for d, *_ in self.rows("tag_decls")}
+        self.assertCountEqual([sites[s, d] for _, s, d in self.rows("cfg_decls") if d not in tags],
+                              ["1", "2", "0", "1"])
+        lone, = [f for f, name, *_ in self.rows("functions") if name == "lone"]
+        self.assertEqual([k for _, k, owner in self.rows("cfg_nodes") if owner == lone], ["DeclStmt"])
+        self.assertFalse(any(owner == lone for _, _, owner in self.rows("cfg_edge")))
 
     def test_noreturn_changes_control_flow(self):
         self.load_fixture("noreturn")

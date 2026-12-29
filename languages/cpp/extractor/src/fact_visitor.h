@@ -1678,6 +1678,13 @@ private:
     if (!cfg)
       return;
 
+    // Clang splits "int x = a(), y = b(x);" into two steps. Keep their
+    // IDs distinct. Reusing the written DeclStmt for both would make
+    // b(x) appear to loop back to its own predecessor.
+    std::unordered_map<const Stmt *, const DeclStmt *> split;
+    for (const auto &[step, source] : cfg->synthetic_stmts())
+      split.emplace(step, source);
+
     for (const auto &block : *cfg) {
       uint32_t prev_id = 0;
       for (const auto &elem : *block) {
@@ -1685,6 +1692,17 @@ private:
           const Stmt *stmt = stmt_elem->getStmt();
           if (stmt) {
             auto id = node_id(stmt);
+            // The AST visitor does not see statements created for the CFG.
+            // Anchor split declarations at the individual declarator.
+            writer.row(Rel::cfg_nodes, id, stmt->getStmtClassName(), enc_func());
+            if (auto it = split.find(stmt); it != split.end()) {
+              const auto *decl = cast<DeclStmt>(stmt)->getSingleDecl();
+              writer.row(Rel::cfg_decls, id, node_id(it->second), node_id(decl));
+              auto loc = decl->getLocation();
+              tracer.emit_location(id, loc.isValid() ? SourceRange(loc) : stmt->getSourceRange());
+            } else {
+              emit_location(id, stmt);
+            }
             if (prev_id != 0)
               writer.row(Rel::cfg_edge, prev_id, id, enc_func());
             prev_id = id;

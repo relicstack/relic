@@ -57,7 +57,7 @@
   X(expr_owners)                                                              \
   X(linker_symbols)                                                           \
   X(attribute_arg_labels)                                                     \
-  X(offset_fields)
+  X(offset_fields) X(cfg_nodes) X(cfg_decls)
 
 enum class Rel {
 #define X(name) name,
