@@ -735,6 +735,47 @@ void f(int n, int a[n][n]) {
         self.assertTrue(all(e in expressions if k != "unspecified" else e == "0"
                             for _, _, _, e, k in dims))
 
+    def test_parameter_sites(self):
+        self.load_fixture("parameter_sites")
+        self.extract()
+        rows = self.rows("param_decls")
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        sites = {site: fn for site, fn, _ in self.rows("func_decls")}
+        params = {(fn, i): p for p, _, fn, i in self.rows("func_params")}
+        self.assertEqual(len({s for s, *_ in rows}), 6)
+        self.assertCountEqual([(lines[s], int(i), name) for s, _, i, _, name in rows],
+                              [(1, 0, ""), (1, 1, "right"), (2, 0, "left"),
+                               (2, 1, ""), (3, 0, "x"), (3, 1, "y")])
+        for site, decl, index, param, _ in rows:
+            self.assertEqual(lines[site], lines[decl])
+            self.assertEqual(param, params[sites[decl], index])
+        self.assertEqual(len({param for _, _, _, param, _ in rows}), 2)
+
+    def test_written_parameter_sites(self):
+        self.source.write_text("""\
+typedef void Callback(int a);
+Callback run;
+int g(int x);
+int g();
+void f(int n, int a[*][n]);
+int old(n) int n; { return n; }
+""")
+        self.extract(self.command("-std=c17"))
+        rows = self.rows("param_decls")
+        self.assertCountEqual([name for *_, name in rows], ["x", "n", "a", "n"])
+        (site,), = [(s,) for s, _, _, _, name in rows if name == "a"]
+        self.assertCountEqual([(i, k) for s, i, _, _, k in self.rows("array_dimensions") if s == site],
+                              [("0", "star"), ("1", "variable")])
+
+    def test_parameter_name_variants(self):
+        self.source.write_text("void f(int NAME);")
+        self.extract(self.command("-DNAME=one"), self.command("-DNAME=two"))
+        members = set(self.membership())
+        self.assertCountEqual([(arg, name) for unit, _, arg in self.rows("compilation_args")
+                               for site, _, _, _, name in self.rows("param_decls")
+                               if arg.startswith("-DNAME=") and (unit, site) in members],
+                              [("-DNAME=one", "one"), ("-DNAME=two", "two")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
