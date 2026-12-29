@@ -631,6 +631,25 @@ public:
     }
   }
 
+  bool VisitGenericSelectionExpr(GenericSelectionExpr *expr) {
+    // In _Generic(a, int *: 1, default: 2), an int array a matches
+    // int * after conversion. Keep the converted expression so a
+    // query can follow it back to the original array.
+    auto *control = expr->isExprPredicate() ? expr->getControllingExpr() : nullptr;
+    auto type = control ? control->getType() : expr->getControllingType()->getType();
+    auto id = node_id(expr);
+    auto chosen = expr->isResultDependent() ? 0 : node_id(expr->getResultExpr());
+    writer.row(Rel::generic_selections, id, control ? node_id(control) : 0, emit_type(type), chosen);
+
+    // Keep every arm, including a default written before a typed arm.
+    // A default has no type, so emit_type returns 0 for it.
+    unsigned index = 0;
+    for (auto arm : expr->associations())
+      writer.row(Rel::generic_associations, id, index++, emit_type(arm.getType()), node_id(arm.getAssociationExpr()),
+                 arm.isSelected() ? 1 : 0);
+    return true;
+  }
+
   bool VisitUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *expr) {
     const char *op;
     switch (expr->getKind()) {

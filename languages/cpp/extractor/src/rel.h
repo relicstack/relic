@@ -45,7 +45,8 @@
   X(macro_token_spellings)                                                    \
   X(type_qualifiers)                                                          \
   X(decl_site_specifiers)                                                     \
-  X(type_trait_operands)
+  X(type_trait_operands)                                                      \
+  X(generic_selections) X(generic_associations)
 
 enum class Rel {
 #define X(name) name,

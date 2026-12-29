@@ -451,6 +451,31 @@ compilation_nodes(unit, node) :-
 .decl exprs(expr_id:Id, kind:symbol, enc_func_id:Id)
 .input exprs
 
+// generic_selections(expr_id, control_id, type_id, chosen_id): the controlling
+// operand of a _Generic expression and the expression it selects.
+//   e.g. `_Generic(x, int: 1, default: 2)` for int x -> (<_Generic>, <x>, <int>, <1>)
+// joins:
+//   expr_id    : join generic_associations for all alternatives
+//   control_id : join exprs for the controlling expression after conversions.
+//                0 if the operand is a type name
+//   type_id    : join types for the type used to choose an alternative
+//   chosen_id  : join exprs for the result. 0 if the choice depends on
+//                a template argument
+.decl generic_selections(expr_id:Id, control_id:Id, type_id:Id, chosen_id:Id)
+.input generic_selections
+
+// generic_associations(expr_id, index, type_id, value_id, selected): one
+// alternative of a _Generic expression, in source order (0-based).
+//   e.g. `_Generic(x, int: 1, default: 2)` for int x
+//        -> (<_Generic>, 0, <int>, <1>, 1), (<_Generic>, 1, 0, <2>, 0)
+// joins:
+//   expr_id  : join generic_selections for the controlling operand
+//   type_id  : join types for the association type. 0 for default
+//   value_id : join exprs for this alternative, even when it was not chosen
+//   selected : 1 for the chosen alternative, 0 for each other alternative
+.decl generic_associations(expr_id:Id, index:number, type_id:Id, value_id:Id, selected:number)
+.input generic_associations
+
 // type_trait_operands(expr_id, op, type_id, operand_id): the type measured
 // by sizeof, standard alignof (_Alignof in C) or GNU __alignof.
 //   e.g. `sizeof(int)` -> (<sizeof(int)>, "sizeof", <int>, 0)

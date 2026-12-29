@@ -2,7 +2,11 @@
 
 ## Unreleased
 
-- Schema 6 preserves compiler arguments before response file expansion.
+- Schema 6 keeps compiler arguments before and after response file
+  expansion. Queries can follow includes to files and parent folders,
+  locate tokens in macro expansions, and check type qualifiers and
+  declaration specifiers. New facts identify the types measured by
+  `sizeof` and `_Alignof` and the alternative selected by `_Generic`.
   Rebuild existing databases to use the new facts.
 - Schema 5 records array bounds, parameter and declaration sites, function
   typedefs and shared values in GNU conditionals. Queries can follow macro
