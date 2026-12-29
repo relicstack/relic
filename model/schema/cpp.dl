@@ -877,8 +877,8 @@ compilation_nodes(unit, node) :-
 .decl typeof_types(use_id:Id, operand_id:Id, is_unqual:number)
 .input typeof_types
 
-// decl_specifiers(decl_id, spec): one row per specifier written on a function or
-// variable declaration.
+// decl_specifiers(decl_id, spec): the combined specifiers of all declarations
+// of one function or variable. Use decl_site_specifiers for individual sites.
 //   spec: "static" | "extern" | "register" | "inline" | "noreturn" (functions) |
 //         "const" | "volatile" (top-level cv on a variable)
 //   noreturn covers C11 `_Noreturn`, `__attribute__((noreturn))`, and `[[noreturn]]`.
@@ -889,6 +889,17 @@ compilation_nodes(unit, node) :-
 //             ...) for a variable (the USR of whichever it is)
 .decl decl_specifiers(decl_id:Id, spec:symbol)
 .input decl_specifiers
+
+// decl_site_specifiers(decl_id, spec): storage class, inline or noreturn
+// on a specific declaration. For variables also include the top-level
+// const and volatile qualifiers of the declared type, including typedefs.
+//   e.g. `extern int x; int x = 1;` -> (d1, "extern"). No row for d2.
+//        `static inline int f(void);` -> (d, "static"), (d, "inline")
+// joins:
+//   decl_id : join var_decls or func_decls for the shared entity,
+//             get_location(decl_id, ...) for the declaration site
+.decl decl_site_specifiers(decl_id:Id, spec:symbol)
+.input decl_site_specifiers
 
 // attributes(attr_id, entity_id, name, text): one row per source-written attribute on a
 // declaration, type, or statement - `__attribute__((...))` or `[[...]]`. name is the

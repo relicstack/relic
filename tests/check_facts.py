@@ -1426,6 +1426,50 @@ void read_a(int a[restrict static 2]) { a[0] = 4; }
             [inner, "const"], [links[inner, "Pointer"], "const"], [element, "const"],
             [element, "volatile"], [ids["a"], "restrict"]])
 
+    def test_site_specifiers(self):
+        self.load_fixture("site_specifiers")
+        self.extract(self.command())
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(lines[d], s) for d, s in self.rows("decl_site_specifiers")],
+                              [(3, "extern"), (5, "static"), (5, "inline"), (8, "extern"),
+                               (9, "extern"), (10, "extern")])
+        self.assertEqual(len(self.rows("decl_specifiers")), 5)
+
+    def test_noreturn_sites(self):
+        self.source.write_text("""\
+_Noreturn void die(void);
+void die(void) { for (;;) {} }
+void stop(void) __attribute__((noreturn));
+void stop(void) { for (;;) {} }
+""")
+        self.extract(self.command())
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(lines[d], s) for d, s in self.rows("decl_site_specifiers")],
+                              [(1, "noreturn"), (3, "noreturn")])
+
+    def test_site_specifiers_by_command(self):
+        self.source.write_text("STORAGE int x;\n")
+        self.extract(self.command("-DSTORAGE=extern"), self.command("-DSTORAGE="))
+        decls = {d: kind for d, _, kind in self.rows("var_decls")}
+        self.assertCountEqual(decls.values(), ["declaration", "tentative"])
+        self.assertEqual([(decls[d], spec) for d, spec in self.rows("decl_site_specifiers")],
+                         [("declaration", "extern")])
+
+    def test_noreturn_type_aliases(self):
+        self.source.write_text("""\
+void die(void) __attribute__((noreturn));
+__typeof__(die) stop;
+typedef void Task(void) __attribute__((noreturn));
+Task run;
+typedef void Job(void);
+Job halt __attribute__((noreturn));
+""")
+        self.extract(self.command())
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(lines[d], s) for d, s in self.rows("decl_site_specifiers")],
+                              [(1, "noreturn"), (6, "noreturn")])
+        self.assertEqual(len(self.rows("decl_specifiers")), 4)
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

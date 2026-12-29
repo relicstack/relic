@@ -118,6 +118,29 @@ public:
       writer.row(Rel::func_ret, func_id, ret);
   }
 
+  // A definition inherits noreturn from an earlier prototype. The
+  // function summary includes it, but only the prototype spelled it.
+  static bool written_noreturn(const FunctionDecl *fn) {
+    for (auto *attr : fn->attrs())
+      if (isa<C11NoReturnAttr, CXX11NoReturnAttr, NoReturnAttr>(attr) && !attr->isInherited() && !attr->isImplicit())
+        return true;
+    // The GNU spelling can change the written function type directly.
+    // In typeof(die) stop, desugaring would copy die's noreturn to stop.
+    // Inspect only the signature spelled at this site.
+    if (auto *info = fn->getTypeSourceInfo()) {
+      if (auto signature = info->getTypeLoc().getAsAdjusted<FunctionTypeLoc>())
+        return signature.getTypePtr()->getNoReturnAttr();
+    }
+    return false;
+  }
+
+  // Keep the entity summary used by existing queries. In extern int x;
+  // int x = 1; only the first declaration site carries extern.
+  void emit_specifier(uint32_t entity, uint32_t site, const char *spec) {
+    writer.row(Rel::decl_specifiers, entity, spec);
+    writer.row(Rel::decl_site_specifiers, site, spec);
+  }
+
   bool VisitFunctionDecl(FunctionDecl *fd) {
     uint32_t func_id = usr_id(fd);
     if (!func_id) {
@@ -137,11 +160,14 @@ public:
 
     // Record function's storage class and specifiers as written (static/inline/noreturn, etc)
     if (const char *s = storage_spec(fd->getStorageClass()); *s)
-      writer.row(Rel::decl_specifiers, func_id, s);
+      emit_specifier(func_id, node_id(fd), s);
     if (fd->isInlineSpecified())
-      writer.row(Rel::decl_specifiers, func_id, "inline");
+      emit_specifier(func_id, node_id(fd), "inline");
     if (fd->isNoReturn())
       writer.row(Rel::decl_specifiers, func_id, "noreturn");
+
+    if (written_noreturn(fd))
+      writer.row(Rel::decl_site_specifiers, node_id(fd), "noreturn");
 
     // Record function parameters, locations, and types.
     unsigned pos = 0;
@@ -250,11 +276,11 @@ public:
 
     // Record storage/cv specifiers as written (static/extern/register/const/volatile)
     if (const char *s = storage_spec(vrd->getStorageClass()); *s)
-      writer.row(Rel::decl_specifiers, id, s);
+      emit_specifier(id, decl_id, s);
     if (vrd->getType().isConstQualified())
-      writer.row(Rel::decl_specifiers, id, "const");
+      emit_specifier(id, decl_id, "const");
     if (vrd->getType().isVolatileQualified())
-      writer.row(Rel::decl_specifiers, id, "volatile");
+      emit_specifier(id, decl_id, "volatile");
 
     // Is it initialized (e.g. `int x = 5;`)? If so, record the initializer
     // expression node.
@@ -1867,10 +1893,17 @@ private:
 
     void add_attributes(const Decl *decl) {
       if (const auto *fn = dyn_cast<FunctionDecl>(decl)) {
+        sites.AddInteger(static_cast<unsigned>(fn->getStorageClass()));
+        sites.AddBoolean(fn->isInlineSpecified());
+        sites.AddBoolean(written_noreturn(fn));
         sites.AddBoolean(fn->isNoReturn());
         sites.AddBoolean(fn->hasWrittenPrototype());
         sites.AddBoolean(fn->hasInheritedPrototype());
       }
+      // A macro can choose extern or no storage class at the same
+      // source position without changing the type or variable ID.
+      if (auto *var = dyn_cast<VarDecl>(decl))
+        sites.AddInteger(static_cast<unsigned>(var->getStorageClass()));
       for (auto *attr : decl->attrs()) {
         sites.AddInteger(static_cast<unsigned>(attr->getKind()));
         std::string text;

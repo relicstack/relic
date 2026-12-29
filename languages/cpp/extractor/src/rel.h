@@ -43,7 +43,8 @@
   X(compilation_original_args)                                                \
   X(file_folders) X(folder_parents)                                           \
   X(macro_token_spellings)                                                    \
-  X(type_qualifiers)
+  X(type_qualifiers)                                                          \
+  X(decl_site_specifiers)
 
 enum class Rel {
 #define X(name) name,
