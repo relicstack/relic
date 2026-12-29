@@ -693,7 +693,7 @@ public:
     // both aliases resolve to int. A local alias can also shadow a global.
     auto *base = base_alias(decl);
     uint32_t parent = base ? alias_id(base) : 0;
-    std::string site = source_site(decl->getLocation());
+    std::string site = source_site(decl->getLocation()) + macro_position(decl->getLocation());
     // Two typedefs in one expansion share the invocation location.
     auto &sm = ctx.getSourceManager();
     // A name made with ## is spelled in a temporary buffer. Its offset
@@ -1204,8 +1204,7 @@ public:
     while (auto *cast = dyn_cast<ExplicitCastExpr>(array)) {
       auto source = cast->getSubExpr()->getType();
       auto target = cast->getType();
-      if ((!source->isPointerType() && !source->isArrayType()) ||
-          (!target->isPointerType() && !target->isArrayType()))
+      if ((!source->isPointerType() && !source->isArrayType()) || (!target->isPointerType() && !target->isArrayType()))
         return true;
       array = cast->getSubExpr()->IgnoreParenImpCasts();
     }
@@ -1840,6 +1839,30 @@ private:
 
   // Map a declaration to an ID that is stable across translation units.
   uint32_t usr_id(const Decl *d) {
+    auto *field = dyn_cast<FieldDecl>(d);
+    if (!field)
+      return declaration_id(d);
+    if (auto it = field_ids.find(field); it != field_ids.end())
+      return it->second;
+
+    // A header can declare Callback *run with a different signature in
+    // each build. A use of p->run must join only to the field that the
+    // compiler saw. Packing and bit widths can also change its layout.
+    uint32_t base = declaration_id(field);
+    auto *parent = field->getParent();
+    if (!base || !parent->isCompleteDefinition() || parent->isInvalidDecl() || parent->isDependentType())
+      return base;
+    std::string key = "field:" + std::to_string(base) + ":" + std::to_string(type_id(ctx.getCanonicalTagType(parent))) +
+                      ":" + std::to_string(type_id(field->getType(), TypeUse::Field)) + ":" +
+                      std::to_string(field->getFieldIndex()) + ":" + std::to_string(ctx.getFieldOffset(field));
+    if (field->isBitField())
+      key += ":" + std::to_string(field->getBitWidthValue());
+    uint32_t id = label(key);
+    field_ids[field] = id;
+    return id;
+  }
+
+  uint32_t declaration_id(const Decl *d) {
     // One file can see int f(int x); first, another int f(int y) { ... }.
     // The first visible declaration and its parameter USR are local to
     // each translation unit. The function and slot identify x and y even
@@ -1892,8 +1915,11 @@ private:
         auto real = file->getFileEntry().tryGetRealPathName();
         llvm::SmallString<256> path(real.empty() ? file->getName() : real);
         sm.getFileManager().makeAbsolutePath(path);
-        return label("usr:" + usr.str().str() + "@" +
-                     std::filesystem::path(std::string(path)).lexically_normal().string());
+        std::string key =
+            "usr:" + usr.str().str() + "@" + std::filesystem::path(std::string(path)).lexically_normal().string();
+        if (const auto *var = dyn_cast<VarDecl>(site); var && var->isLocalVarDecl())
+          key += macro_position(site->getLocation());
+        return label(key);
       }
     }
     return label("usr:" + usr.str().str());
@@ -1905,7 +1931,7 @@ private:
   uint32_t enum_definition_id(const EnumDecl *ed) {
     auto [it, inserted] = enum_ids.try_emplace(ed, 0);
     if (inserted) {
-      std::string key = "enum:" + source_site(ed->getLocation());
+      std::string key = "enum:" + source_site(ed->getLocation()) + macro_position(ed->getLocation());
       for (const auto *constant : ed->enumerators()) {
         llvm::SmallString<32> value;
         constant->getInitVal().toString(value, 10);
@@ -1917,48 +1943,141 @@ private:
     return it->second;
   }
 
-  // `enum E *` must point to the same E as the one in this file.
-  // Follow the same component types as emit_type, including the parameters
-  // of a function pointer. Cache the result for repeated uses of the type.
-  const std::string &enum_suffix(QualType type) {
-    auto [it, inserted] = enum_suffixes.try_emplace(type.getTypePtr());
+  // In #define BOTH SCOPE(a) SCOPE(b), both copies of a local n in
+  // SCOPE have the location of BOTH. Follow the token back through
+  // each expansion to distinguish the two uses of SCOPE.
+  std::string macro_position(SourceLocation loc) const {
+    auto &sm = ctx.getSourceManager();
+    std::string position;
+    while (loc.isMacroID()) {
+      // ID(SCOPE(a) SCOPE(b)) substitutes one argument. Both tokens
+      // can start a new chunk of that argument, so the offset alone
+      // can be zero for both. Keep the two original invocation sites.
+      if (sm.isMacroArgExpansion(loc)) {
+        auto spelling = sm.getImmediateSpellingLoc(loc);
+        position += ":arg(" + source_site(sm.getExpansionLoc(spelling)) + macro_position(spelling) + ")";
+      } else {
+        position += "@" + std::to_string(sm.getDecomposedLoc(loc).second);
+      }
+      loc = sm.getImmediateExpansionRange(loc).getBegin();
+    }
+    return position;
+  }
+
+  // An enum pointer can appear in a header before the enum is defined.
+  // Its field still connects writes in one file to reads in another.
+  // Keep the definition on the emitted type, but leave it out of the
+  // field identity once we follow a pointer, even inside a callback.
+  enum class TypeUse { Fact, Field, FieldPointee };
+
+  // Clang's type USR can omit part of a C type. Carry those differences
+  // through pointers, arrays and function signatures. For example, an
+  // array of callbacks must still distinguish int (*)() from void (*)().
+  // Cache each qualified type so that repeated uses of a nested callback
+  // do not have to walk its entire signature again.
+  const std::string &type_suffix(QualType type, TypeUse use = TypeUse::Fact) {
+    auto [it, inserted] = type_suffixes[static_cast<unsigned>(use)].try_emplace(type.getAsOpaquePtr());
     auto &suffix = it->second;
     if (!inserted)
       return suffix;
+
     if (const auto *ed = type->getAsEnumDecl()) {
       // A file can use `enum E : int;` without seeing the definition.
       // Keep the USR for fixed underlying types so both files agree.
-      if (!ed->isFixed() && ed->isCompleteDefinition())
+      if (use != TypeUse::FieldPointee && !ed->isFixed() && ed->isCompleteDefinition())
         suffix = "@" + std::to_string(enum_definition_id(ed));
     } else if (auto pointee = type->getPointeeType(); !pointee.isNull()) {
-      suffix = enum_suffix(pointee);
+      auto child = use == TypeUse::Fact ? use : TypeUse::FieldPointee;
+      if (const auto &part = type_suffix(pointee, child); !part.empty())
+        suffix = ":ptr(" + part + ")";
     } else if (const auto *array = ctx.getAsArrayType(type)) {
-      suffix = enum_suffix(array->getElementType());
-    } else if (const auto *fn = type->getAs<FunctionType>()) {
-      suffix = enum_suffix(fn->getReturnType());
-      if (const auto *proto = dyn_cast<FunctionProtoType>(fn)) {
-        unsigned index = 0;
-        for (QualType param : proto->getParamTypes()) {
-          const auto &part = enum_suffix(param);
-          if (!part.empty())
-            suffix += ":" + std::to_string(index) + "(" + part + ")";
-          ++index;
+      if (const auto &part = type_suffix(array->getElementType(), use); !part.empty())
+        suffix = ":array(" + part + ")";
+      // A VLA bound belongs to its declaration. Two bounds at the
+      // same macro invocation can still refer to different expressions.
+      if (auto *vla = dyn_cast<VariableArrayType>(array)) {
+        if (auto *size = vla->getSizeExpr()) {
+          std::string bound;
+          llvm::raw_string_ostream out(bound);
+          auto policy = ctx.getPrintingPolicy();
+          policy.AnonymousTagLocations = false;
+          size->printPretty(out, nullptr, policy);
+          auto loc = size->getExprLoc();
+          suffix += ":vla(" + source_site(loc) + macro_position(loc) + ":" + bound + ")";
         }
       }
+    } else if (const auto *vector = type->getAs<VectorType>()) {
+      if (const auto &part = type_suffix(vector->getElementType(), use); !part.empty())
+        suffix = ":vector(" + part + ")";
+    } else if (const auto *complex = type->getAs<ComplexType>()) {
+      if (const auto &part = type_suffix(complex->getElementType(), use); !part.empty())
+        suffix = ":complex(" + part + ")";
+    } else if (const auto *atomic = type->getAs<AtomicType>()) {
+      suffix = ":atomic:" + std::to_string(type_id(atomic->getValueType(), use));
+    } else if (const auto *bits = type->getAs<BitIntType>()) {
+      suffix = bits->isUnsigned() ? ":unsigned:" : ":signed:";
+      suffix += std::to_string(bits->getNumBits());
+    } else if (const auto *fn = type->getAs<FunctionType>()) {
+      // In pre-C23 C, f() has no prototype. Its USR omits even the
+      // return type. Use the same ID that func_ret_types will emit.
+      if (const auto *proto = dyn_cast<FunctionProtoType>(fn)) {
+        const auto &ret = type_suffix(fn->getReturnType(), use);
+        if (!ret.empty())
+          suffix = ":return(" + ret + ")";
+        // AArch64 callbacks can require streaming mode on entry.
+        if (unsigned attrs = proto->getAArch64SMEAttributes())
+          suffix += ":sme" + std::to_string(attrs);
+        for (unsigned i = 0; i < proto->getNumParams(); ++i) {
+          const auto &part = type_suffix(proto->getParamType(i), use);
+          auto info = proto->getExtParameterInfo(i).getOpaqueValue();
+          if (!part.empty() || info)
+            suffix += ":param" + std::to_string(i) + "(" + std::to_string(info) + part + ")";
+        }
+      } else {
+        suffix = ":unprototyped:" + std::to_string(type_id(fn->getReturnType(), use));
+      }
+
+      // A pointer to a noreturn function must not give an ordinary
+      // callback the same attribute. Calling conventions also affect
+      // which functions can be called through a pointer.
+      auto info = fn->getExtInfo();
+      if (info != FunctionType::ExtInfo()) {
+        suffix += ":cc" + std::to_string(info.getCC());
+        if (info.getHasRegParm())
+          suffix += ":reg" + std::to_string(info.getRegParm());
+        if (info.getNoReturn())
+          suffix += ":noreturn";
+        if (info.getProducesResult())
+          suffix += ":produces_result";
+        if (info.getNoCallerSavedRegs())
+          suffix += ":no_caller_saved_regs";
+        if (info.getNoCfCheck())
+          suffix += ":nocf_check";
+        if (info.getCmseNSCall())
+          suffix += ":cmse_nonsecure_call";
+      }
     }
+    // Two blocks in a macro can both define struct Tmp. A forward
+    // declaration and its definition share the first declaration site.
+    if (auto *tag = type->getAsTagDecl(); tag && tag->getDeclContext()->isFunctionOrMethod()) {
+      auto loc = tag->getCanonicalDecl()->getLocation();
+      suffix += ":local(" + source_site(loc) + macro_position(loc) + ")";
+    }
+    if (type.hasAddressSpace())
+      suffix += ":as" + std::to_string(static_cast<unsigned>(type.getAddressSpace()));
     return suffix;
   }
 
   // Map a type to an id that is stable across translation units.
   // Returns 0 (the null id) when the type has no USR.
-  uint32_t type_id(QualType qt) {
+  uint32_t type_id(QualType qt, TypeUse use = TypeUse::Fact) {
     if (qt.isNull())
       return 0;
     auto canonical = qt.getCanonicalType();
     llvm::SmallString<128> usr;
     if (index::generateUSRForType(canonical, ctx, usr))
       return 0;
-    return label("type:" + usr.str().str() + enum_suffix(canonical));
+    return label("type:" + usr.str().str() + type_suffix(canonical, use));
   }
 
   // Record a node's source span under an already-known id (e.g. a usr).
@@ -2484,9 +2603,16 @@ private:
       return true;
     }
 
+    // A packing option changes offsets even when the record and
+    // all its member expressions have exactly the same source text.
+    bool VisitFieldDecl(const FieldDecl *field) override {
+      sites.AddInteger(visitor.usr_id(field));
+      return true;
+    }
+
     bool VisitMemberExpr(const MemberExpr *ref) override {
-      if (auto *constant = dyn_cast<EnumConstantDecl>(ref->getMemberDecl()))
-        sites.AddInteger(visitor.usr_id(constant));
+      if (isa<FieldDecl, EnumConstantDecl>(ref->getMemberDecl()))
+        sites.AddInteger(visitor.usr_id(ref->getMemberDecl()));
       return true;
     }
 
@@ -2533,7 +2659,7 @@ private:
       if (type.isNull())
         return true;
       hash.AddQualType(type.getCanonicalType());
-      sites.AddString(visitor.enum_suffix(type.getCanonicalType()));
+      sites.AddString(visitor.type_suffix(type.getCanonicalType()));
       // Check values supplied by the surrounding declaration or target.
       // Folding every enclosing operator would repeatedly evaluate long
       // macro expansions already covered by the structural hash.
@@ -2568,7 +2694,7 @@ private:
         if (auto t = loc.getAs<TypeOfTypeLoc>())
           sites.AddBoolean(t.getTypePtr()->getKind() == TypeOfKind::Unqualified);
         hash.AddQualType(loc.getType().getCanonicalType());
-        sites.AddString(visitor.enum_suffix(loc.getType().getCanonicalType()));
+        sites.AddString(visitor.type_suffix(loc.getType().getCanonicalType()));
       }
       return true;
     }
@@ -2675,7 +2801,8 @@ private:
   std::unordered_set<uint32_t> emitted_aliases;
   llvm::SmallPtrSet<const FunctionDecl *, 32> emitted_functions;
   llvm::SmallPtrSet<const EnumDecl *, 8> referenced_enums;
+  llvm::DenseMap<const FieldDecl *, uint32_t> field_ids;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
-  std::unordered_map<const Type *, std::string> enum_suffixes;
+  std::unordered_map<const void *, std::string> type_suffixes[3];
   std::vector<const Stmt *> loops_switches;
 };

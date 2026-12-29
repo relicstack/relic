@@ -413,6 +413,199 @@ int *c(int *p) { return __builtin_addressof(*p); }
         ])
         self.assertEqual(len({sites[d] for d in sites if lines[d] in (7, 8, 9)}), 1)
 
+    def test_field_variants(self):
+        self.source.write_text("""\
+#ifdef WIDE
+typedef void Callback(int);
+#define WIDTH 4
+#else
+typedef void Callback(void);
+#define WIDTH 2
+#endif
+struct S { Callback *run; unsigned bits : WIDTH; };
+void use(struct S *p) { (void)p->run; (void)p->bits; }
+""")
+        plain = self.command("-std=c17")
+        self.extract(plain, self.command("-std=c17", "-DWIDE"), plain)
+        types = dict(self.rows("types"))
+        widths = {f: n for f, n, _ in self.rows("bit_fields")}
+        # Each access must join to the type and width in its own build.
+        uses = [(e, name, widths.get(f, types[t]))
+                for e, target, _ in self.rows("member_refs")
+                for f, name, t, *_ in self.rows("fields") if f == target]
+        self.assertCountEqual([(name, value) for _, name, value in uses], [
+            ("run", "void (*)(int)"), ("run", "void (*)(void)"), ("bits", "2"), ("bits", "4"),
+        ])
+        self.assertEqual(len({e for e, _, _ in uses}), 4)
+
+    def test_field_layout_variants(self):
+        self.source.write_text("""\
+struct Node { char tag; struct Node *next; };
+struct Node head = { .next = &head };
+struct Node *read_next(void) { return head.next; }
+struct Node make(struct Node *p) { return (struct Node){ .next = p }; }
+""")
+        plain = self.command("-std=c17", "--target=x86_64-linux-gnu")
+        packed = self.command("-std=c17", "--target=x86_64-linux-gnu", "-fpack-struct=1")
+        self.extract(plain, packed, plain)
+        offsets = {f: offset for f, name, _, _, _, offset, _ in self.rows("fields") if name == "next"}
+        self.assertCountEqual(offsets.values(), ["1", "8"])
+        self.assertCountEqual([f for _, f, _ in self.rows("member_refs")], offsets.keys())
+        self.assertCountEqual([f for _, _, f, *_ in self.rows("field_inits") if f in offsets], list(offsets) * 2)
+
+    def test_callback_array_parameters(self):
+        self.source.write_text("""\
+void f(int n, int a[n][n]);
+void f(int n, int a[n][n]) {}
+void (*cb)(int n, int (*a)[n]) = f;
+void (*other)(int m, int (*a)[m]) = f;
+""")
+        self.extract(self.command("-std=c17"))
+        pointers = [t for _, name, _, t, _ in self.rows("variables") if name in {"cb", "other"}]
+        self.assertEqual(len(pointers), 2)
+        self.assertEqual(pointers[0], pointers[1])
+        self.assertEqual(len({t for t, _, _ in self.rows("func_param_types")}), 1)
+        self.assertEqual(len({t for _, n, _, t, _ in self.rows("variables") if n == "a"}), 1)
+
+    def test_function_type_identity(self):
+        self.load_fixture("function_type_identity")
+        first = self.command("-std=c17", "--target=x86_64-linux-gnu")
+        self.source = self.root / "other.c"
+        second = self.command("-std=c17", "--target=x86_64-linux-gnu")
+        self.extract(first, second)
+        types = self.rows("types")
+        variables = {name: t for _, name, _, t, _ in self.rows("variables")}
+        self.assertEqual(variables.pop("another"), variables["plain"])
+        for name in ("outer", "table", "fatal", "alternate", "one_reg"):
+            self.assertEqual(variables.pop(name + "_copy"), variables[name])
+        self.assertEqual(len(set(variables.values())), len(variables))
+        self.assertEqual(len(dict(types)), len(types))
+
+        # A join through the expression type must give just the declared
+        # return type, even if the other file used an empty parameter list.
+        names = {node: name for node, name, _ in self.rows("expr_text")}
+        self.assertCountEqual(
+            [(names[e], spelling) for e, sig, *_ in self.rows("expr_types")
+             for f, ret in self.rows("func_ret_types") if f == sig
+             for t, spelling in types if t == ret],
+            [("first", "void"), ("second", "unsigned int")],
+        )
+
+    def test_extended_c_type_identity(self):
+        self.source.write_text("""\
+_Atomic int a;
+_Atomic long b;
+_BitInt(7) x;
+_BitInt(9) y;
+unsigned _BitInt(9) z;
+void (*f)(_Atomic int *);
+void (*g)(_Atomic long *);
+void (*h)(_BitInt(7));
+void (*i)(_BitInt(9));
+void sizes(int n, int m) { int left[n], right[m], next[m + 1]; }
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-linux-gnu"))
+        for group in ({"a", "b", "x", "y", "z"}, {"f", "g", "h", "i"}, {"left", "right", "next"}):
+            self.assertEqual(len({t for _, name, _, t, _ in self.rows("variables") if name in group}), len(group))
+        types = self.rows("types")
+        self.assertEqual(len(dict(types)), len(types))
+
+    def test_arm_streaming_callbacks(self):
+        self.source.write_text("""\
+void (*plain)(void);
+void (*streaming)(void) __arm_streaming;
+void (*compatible)(void) __arm_streaming_compatible;
+""")
+        self.extract(self.command("-std=c17", "--target=aarch64-linux-gnu"))
+        self.assertEqual(len({t for _, _, _, t, _ in self.rows("variables")}), 3)
+
+    def test_address_spaces_and_vector_elements(self):
+        self.source.write_text("""\
+typedef _BitInt(8) Bytes __attribute__((ext_vector_type(4)));
+typedef _BitInt(16) Words __attribute__((ext_vector_type(4)));
+Bytes bytes;
+Words words;
+int *plain;
+int __attribute__((address_space(1))) *one;
+int __attribute__((address_space(2))) *two;
+void (*f)(int __attribute__((address_space(1))) *);
+void (*g)(int __attribute__((address_space(2))) *);
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-linux-gnu"))
+        variables = {name: t for _, name, _, t, _ in self.rows("variables")}
+        self.assertEqual(len(set(variables.values())), 7)
+        self.assertFalse(any(t == base for t, _, base in self.rows("derived_types")))
+
+    def test_nested_macro_arguments(self):
+        self.source.write_text("""\
+#define ID(x) x
+#define TWICE(x) x x
+#define SCOPE(v) { int n = (v); int buf[n]; }
+void use(int a, int b) {
+    ID(SCOPE(a + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0 + 0) SCOPE(b))
+    TWICE(SCOPE(a))
+}
+""")
+        self.extract(self.command("-std=c17"))
+        for name in ("buf", "n"):
+            self.assertEqual(len({v for v, n, *_ in self.rows("variables") if n == name}), 4)
+        self.assertEqual(len({t for _, n, _, t, _ in self.rows("variables") if n == "buf"}), 4)
+
+    def test_macro_local_tags(self):
+        self.source.write_text("""\
+#define SCOPE { struct Tmp { int x; } t; enum E { V }; enum E e = V; typedef int Alias; Alias a; t.x=1; }
+#define BOTH SCOPE SCOPE
+void f(void) { BOTH }
+""")
+        self.extract(self.command("-std=c17"))
+        for name in ("t", "e"):
+            self.assertEqual(len({t for _, n, _, t, _ in self.rows("variables") if n == name}), 2)
+        self.assertEqual(len({f for _, f, _ in self.rows("member_refs")}), 2)
+        self.assertEqual(len(self.rows("enum_constants")), 2)
+        self.assertEqual(len(self.rows("typedefs")), 2)
+
+    def test_field_forward_enum(self):
+        self.source.write_text("""\
+#ifdef FIRST
+enum State { DONE };
+enum Fixed : int { OFF };
+#endif
+enum State;
+enum Fixed : int;
+struct Job {
+    enum State *state;
+    enum State **indirect;
+    enum State *list[2];
+    void (*cb)(enum State *);
+    enum Fixed *fixed;
+};
+#ifdef LAST
+enum State { DONE };
+enum Fixed : int { OFF };
+#endif
+void *read_state(struct Job *p) { return p->state; }
+""")
+        self.extract(self.command("-std=gnu17"), self.command("-std=gnu17", "-DFIRST"),
+                     self.command("-std=gnu17", "-DLAST"))
+        for name in ("state", "indirect", "list", "cb", "fixed"):
+            with self.subTest(field=name):
+                self.assertEqual(len({f for f, n, *_ in self.rows("fields") if n == name}), 1)
+        self.assertEqual(len({f for _, f, _ in self.rows("member_refs")}), 1)
+
+    def test_macro_local_identity(self):
+        self.source.write_text("""\
+#define SCOPE(v, buf) { int n = (v); int buf[n]; }
+#define BOTH(a,b) SCOPE(a, left) SCOPE(b, right)
+void use(int a, int b) { BOTH(a,b) }
+""")
+        self.extract(self.command("-std=c17"))
+        lengths = [v for v, name, *_ in self.rows("variables") if name == "n"]
+        self.assertEqual(len(set(lengths)), 2)
+        arrays = {v: t for v, name, _, t, _ in self.rows("variables") if name in {"left", "right"}}
+        self.assertEqual(len(set(arrays.values())), 2)
+        refs = {e: v for e, v, _ in self.rows("decl_refs_var")}
+        self.assertCountEqual([refs[e] for v, e in self.rows("vla_sizes") if v in arrays], lengths)
+
     def test_empty_parameters_by_language(self):
         self.source.write_text("int f();")
         self.extract(self.command("-std=c17"), self.command("-std=c23"))
