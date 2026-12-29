@@ -350,7 +350,7 @@ public:
     uint32_t id = loc_key_id(writer, sm, "comment", begin);
     if (!id)
       return false;
-    std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
+    std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getCharRange(r), sm, lang_opts));
     emit_location(writer, sm, id, r.getBegin(), r.getEnd());
     writer.row(Rel::comments, id, text, comment_kind(text));
     return false;
