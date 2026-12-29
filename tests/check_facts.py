@@ -203,6 +203,46 @@ class CompilationTests(unittest.TestCase):
             line, col = starts[expr]
             self.assertEqual(starts[block], (line, col + 1))
 
+    def test_pointer_array_bounds(self):
+        self.load_fixture("pointer_bounds")
+        self.extract(self.command("-std=gnu11"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        decls = {node: fn for node, kind, fn in self.rows("stmts") if kind == "DeclStmt"}
+        text = {node: source for node, source, _ in self.rows("expr_text")}
+        exprs = {node: fn for node, _, fn in self.rows("exprs")}
+        loads = {cast: ref for cast, kind, ref, _ in self.rows("casts") if kind == "LValueToRValue"}
+        refs = {ref for ref, _, _ in self.rows("decl_refs_var")}
+        children = {}
+        for stmt, child, index, fn in self.rows("stmt_child"):
+            if stmt in decls:
+                self.assertEqual(decls[stmt], fn)
+                self.assertIn(child, exprs)
+                self.assertEqual(exprs[child], fn)
+                if text[child] in {"count", "cols"}:
+                    self.assertIn(loads[child], refs)
+                children.setdefault(lines[stmt], []).append((int(index), " ".join(text[child].split())))
+
+        # Initializers keep their AST slots. A typedef use does not re-evaluate
+        # the bound from the typedef declaration.
+        expected = {
+            5: ["q", "count"], 9: ["q", "count"],
+            13: ["q", "q", "count", "cols + 1", "cols"],
+            14: ["cols"], 15: ["count", "cols"], 16: ["count", "cols"],
+            17: ["count"], 18: ["q"], 19: ["q"],
+            23: ["q", "count"], 27: ["q", "count"],
+            31: ["q", "count"], 36: ["q", "count"],
+            41: ["q", "(({ int (*p)[count] = q; p; }))"],
+            42: ["q", "count"],
+            50: ["cols", "(count)"],
+        }
+        self.assertEqual({line: sorted(rows) for line, rows in children.items()},
+                         {line: list(enumerate(items)) for line, items in expected.items()})
+        variables = {var: name for var, name, *_ in self.rows("variables")}
+        self.assertCountEqual([variables[var] for var, _ in self.rows("vla_sizes")],
+                              ["matrix", "rows"])
+        self.assertEqual([(lines[stmt], text[node]) for stmt, node, role, _ in self.rows("stmt_role")
+                          if role == "unevaluated"], [(50, "(count)")])
+
     def test_nested_conditionals(self):
         self.load_fixture("nested_conditionals")
         self.extract(self.command())

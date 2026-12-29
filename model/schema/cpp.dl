@@ -339,6 +339,10 @@ compilation_nodes(unit, node) :-
 // stable across omitted slots like the empty clauses of `for (;;)`). The child
 // may be a statement or an expression (e.g. an `if`'s condition).
 //   e.g. `{ a(); b(); }` -> (block, <a()>, 0), (block, <b()>, 1)
+// A DeclStmt appends runtime array bounds missing from its AST children
+// in declaration order. In `int (*p)[n] = q;`, q is child 0 and n is child 1.
+// For `typeof(expr)`, the declaration also links to expr. Check stmt_role
+// to see if the operand is unevaluated.
 // joins:
 //   parent_id   : join stmts(parent_id, ...) for the parent statement
 //   child_id    : join get_location(child_id, ...) for its span; join stmts
@@ -349,14 +353,16 @@ compilation_nodes(unit, node) :-
 .input stmt_child
 
 // stmt_role(parent_id, child_id, role, enc_func_id): the semantic role of a
-// control statement's child, so a query names the part instead of guessing a
+// statement's child, so a query names the part instead of guessing a
 // child index. Only named children get a row. role is one of: "init", "cond",
-// "then", "else", "body", "inc".
+// "then", "else", "body", "inc", "unevaluated".
+// A DeclStmt marks a typeof operand "unevaluated" when its type is known
+// to have no runtime bound. The initializer can still read values.
 //   e.g. `if (c) t; else e;` -> (if, c, "cond"), (if, t, "then"), (if, e, "else")
 //        `for (i=0; i<n; i++) b;` -> (for, i=0, "init"), (for, i<n, "cond"),
 //                                    (for, i++, "inc"), (for, b, "body")
 // joins:
-//   parent_id   : join stmts(parent_id, ...) for the control statement
+//   parent_id   : join stmts(parent_id, ...) for the parent statement
 //   child_id    : join get_location(child_id, ...) for its span; join stmts or
 //                 exprs for its kind, expr_text for an expression child
 //                 (cond/inc)
