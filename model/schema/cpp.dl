@@ -632,6 +632,22 @@ compilation_nodes(unit, node) :-
 .decl array_sizes(type_id:Id, num_elements:number, byte_size:number, alignment:number)
 .input array_sizes
 
+// array_dimensions(decl_id, index, pointers, expr_id, kind): one pair of
+// brackets written on a variable or typedef, counting from the name.
+//   e.g. `int (*rows[n])[3];` -> (d, 0, 0, <n>, "variable"),
+//                                (d, 1, 1, <3>, "constant")
+//   index: starts at 0. Pointers add to the pointer count, not the index.
+//   kind: "constant", "variable" or "dependent" for a written expression.
+//         [] and [*] use "unspecified" and "star" with expr_id 0.
+//   Follow typeof(type) but stop at a typedef or function signature.
+//   Parameter brackets describe the written type before pointer conversion.
+//   A use of a typedef does not repeat the bounds of its declaration.
+// joins:
+//   decl_id : join var_decls or typedef_decls for the owner
+//   expr_id : join exprs for the written bound, including repeated uses of n
+.decl array_dimensions(decl_id:Id, index:number, pointers:number, expr_id:Id, kind:symbol)
+.input array_dimensions
+
 // vla_sizes(var_id, size_expr_id): a C99 variable-length array variable `T v[n]` and its
 // runtime size expression. Keyed on the variable, not the type, because distinct VLAs
 // (`int[n]`, `int[m]`) share one canonical type id. Only VLA-typed variables get a row.

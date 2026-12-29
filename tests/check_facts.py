@@ -681,6 +681,60 @@ __typeof__(g) h;
                       self.rows("expr_text"))
         self.assertEqual({line for node, _, line, *_ in self.rows("locations") if node == site}, {"3"})
 
+    def test_array_dimensions(self):
+        self.load_fixture("array_dimensions")
+        self.extract()
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        sites = {d: names[v] for d, v, _ in self.rows("var_decls")}
+        text = {e: value for e, value, _ in self.rows("expr_text")}
+        rows = self.rows("array_dimensions")
+        self.assertCountEqual([(sites[d], int(i), p, text[e], k) for d, i, p, e, k in rows],
+                              [(name, i, "0", val, "constant" if val.isdigit() else "variable")
+                               for name, dims in [("a", "nm"), ("b", "3m"), ("c", "n2m"), ("d", "nn")]
+                               for i, val in enumerate(dims)])
+        self.assertEqual(len({e for _, _, _, e, _ in rows}), 9)
+
+    def test_array_dimension_owners(self):
+        self.source.write_text("""\
+int size(void);
+void resize(int n, int m) {
+    typedef int Row[m];
+    Row values[n];
+    int (*rows[n])[m];
+    int (*p)[n];
+    int calls[size()][size()];
+}
+""")
+        self.extract()
+        sites = {d: line for d, _, line, *_ in self.rows("locations")}
+        text = {e: value for e, value, _ in self.rows("expr_text")}
+        self.assertCountEqual([(int(sites[d]), int(i), int(p), text[e])
+                               for d, i, p, e, _ in self.rows("array_dimensions")],
+                              [(3, 0, 0, "m"), (4, 0, 0, "n"), (5, 0, 0, "n"),
+                               (5, 1, 1, "m"), (6, 0, 1, "n"),
+                               (7, 0, 0, "size()"), (7, 1, 0, "size()")])
+        self.assertEqual(len(self.rows("calls")), 2)
+
+    def test_written_array_dimensions(self):
+        self.source.write_text("""\
+const int count = 3;
+int folded[count];
+void f(int n, int a[n][n]) {
+    __typeof__(int[n]) b;
+    int arr[] = {1, 2};
+    int (*cb)(int p[5]);
+}
+""")
+        self.extract()
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        expressions = {e for e, *_ in self.rows("exprs")}
+        dims = self.rows("array_dimensions")
+        self.assertCountEqual([(lines[d], int(i), k) for d, i, _, _, k in dims],
+                              [(2, 0, "constant"), (3, 0, "variable"), (3, 1, "variable"),
+                               (4, 0, "variable"), (5, 0, "unspecified")])
+        self.assertTrue(all(e in expressions if k != "unspecified" else e == "0"
+                            for _, _, _, e, k in dims))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
