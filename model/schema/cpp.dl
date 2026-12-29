@@ -136,6 +136,22 @@ compilation_nodes(unit, node) :-
 .decl functions(func_id:Id, name:symbol, kind:symbol, is_variadic:number)
 .input functions
 
+// linker_symbols(compilation_id, entity_id, name, has_label): the target
+// symbol for a C function or variable declared in the project. Includes
+// file-scope static declarations and block-scope externs. Local statics
+// can acquire a suffix during code generation and have no row here.
+// A multiversioned function has its base name only. Code generation
+// adds variant suffixes, resolvers and dispatch symbols later.
+//   e.g. int f(void) __asm__("entry"); -> (<command>, <f>, "entry", 1)
+//
+//   compilation_id : join compilation_args for the target flags
+//   entity_id      : join functions or variables for the source name
+//   name           : the symbol the compiler would use. A declaration
+//                    alone does not guarantee a definition in an object.
+//   has_label      : 1 for an assembler label, 0 for ordinary target naming
+.decl linker_symbols(compilation_id:Id, entity_id:Id, name:symbol, has_label:number)
+.input linker_symbols
+
 // builtin_functions(func_id): the function is a compiler builtin recognized by Clang
 // (`__builtin_*`, and libc functions Clang knows such as `memcpy`/`malloc`). This
 // lets a query treat a known builtin apart from a user function of the same name.

@@ -54,7 +54,8 @@
   X(typedef_forms)                                                            \
   X(line_counts)                                                              \
   X(generated_nodes)                                                          \
-  X(expr_owners)
+  X(expr_owners)                                                              \
+  X(linker_symbols)
 
 enum class Rel {
 #define X(name) name,
