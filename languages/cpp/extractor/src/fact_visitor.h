@@ -205,9 +205,7 @@ public:
     if (vrd->hasInit()) {
       Expr *init = vrd->getInit()->IgnoreImpCasts();
       // Use the written list ID shared by field_inits and element_inits.
-      if (auto *list = dyn_cast<InitListExpr>(init))
-        if (auto *written = list->getSyntacticForm())
-          init = written;
+      init = written_initializer(init, vrd->getType());
       uint32_t expr_id = emit_location_by_node_id(init);
       emit_expr_text(expr_id, init);
       writer.row(Rel::var_inits, id, expr_id, enc_func());
@@ -417,6 +415,10 @@ public:
     for (Stmt *ch : expr->children()) {
       Expr *child = dyn_cast_or_null<Expr>(ch);
       if (child) {
+        // For (struct S){.x = 1}, traversal visits the written list.
+        // Use its ID here too so expr_child leads to the field_inits row.
+        if (isa<CompoundLiteralExpr>(expr))
+          child = written_initializer(child, expr->getType());
         uint32_t child_id = node_id(child);
         writer.row(Rel::expr_child, expr_id, child_id, index, enc_func());
         emit_location(child_id, child);
@@ -644,75 +646,231 @@ public:
   // VisitInitListExpr walks an initializer list expression (e.g. `int arr[3] = {5, 6, 7}`
   // or `struct S s = {.x = 1, .y = 2}`).
   bool VisitInitListExpr(InitListExpr *ile) {
-    // If possible, walk the initializer list as was written (syntactic form).
-    if (InitListExpr *syn = ile->getSyntacticForm())
-      ile = syn;
-
-    QualType t = ile->getType();
-    bool is_record = t->isRecordType(); // struct/class/union
-    bool is_array = t->isArrayType();
-    if (!is_record && !is_array)
+    // Use the syntactic form so {.a = 1, .a = 2} retains both occurrences of .a.
+    if (auto *written = ile->getSyntacticForm())
+      ile = written;
+    QualType type = ile->getType();
+    if (type.isNull() || type->isDependentType() ||
+        (!type->isRecordType() && !type->isArrayType() && !type->isVectorType()))
       return true;
 
-    // Get id of the whole aggregate ({ … }) being initialized.
-    uint32_t agg_id = node_id(ile);
-    std::vector<FieldDecl *> fields;
-    if (is_record)
-      if (RecordDecl *rd = t->getAs<RecordType>()->getDecl())
-        fields.assign(rd->field_begin(), rd->field_end());
+    // In `char s[] = {"abc"};` the string initializes the entire array.
+    // An array of pointers such as `char *s[] = {"abc"};` has one element.
+    if (type->isArrayType() && ile->isStringLiteralInit())
+      return true;
 
-    unsigned next_field = 0; // positional cursor into `fields`
-    int64_t next_index = 0;  // positional cursor for array elements
-    auto eval_index = [&](const Expr *ix) -> int64_t {
-      Expr::EvalResult res;
-      return ix && ix->EvaluateAsInt(res, ctx) ? res.Val.getInt().getExtValue() : 0;
-    };
-
-    for (unsigned i = 0; i < ile->getNumInits(); i++) {
-      Expr *init = ile->getInit(i);
-      if (!init || isa<ImplicitValueInitExpr>(init))
+    // struct Pair { int a, b; };
+    // struct Outer { struct Pair obj; int tail; } s = { .obj.a = 1, 2, 3 };
+    // The comma after 1 advances to obj.b. The comma after 2 advances to
+    // tail. Keep the enclosing lists so we can return to the right field.
+    std::vector<InitCursor> lists;
+    lists.emplace_back(node_id(ile), type, ctx);
+    for (Expr *entry : ile->inits()) {
+      if (!entry || isa<ImplicitValueInitExpr>(entry))
         continue;
+      if (auto *de = dyn_cast<DesignatedInitExpr>(entry)) {
+        // A new designator such as .tail always starts at the written '{'.
+        lists.erase(lists.begin() + 1, lists.end());
+        uint32_t shared_value = 0;
+        emit_designators(lists, de, 0, shared_value, true);
+        continue;
+      }
 
-      // designated initializers e.g. `struct S s = {.x = 1}` or `int arr[3] = {[2] = 5}`
-      if (auto *de = dyn_cast<DesignatedInitExpr>(init)) {
-        const DesignatedInitExpr::Designator *d = de->getDesignator(0);
-        uint32_t init_id = node_id(de->getInit());
-        if (is_record && d->isFieldDesignator()) {
-          // Filed initializer e.g. `struct S s = {.x = 1}`
-          FieldDecl *fd = d->getFieldDecl();
-          writer.row(Rel::field_inits, agg_id, init_id, usr_id(fd), i, 1);
-          next_field = fd->getFieldIndex() + 1;
-        } else if (is_array && d->isArrayDesignator()) {
-          // Array element initializer e.g. `int arr[3] = {[2] = 5}`
-          int64_t idx = eval_index(de->getArrayIndex(*d));
-          writer.row(Rel::element_inits, agg_id, init_id, idx, i, 1);
-          next_index = idx + 1;
-        } else if (is_array && d->isArrayRangeDesignator()) {
-          // A `[lo ... hi] = v` initializer, e.g. `int arr[5] = {[1 ... 3] = 7}`.
-          int64_t lo = eval_index(de->getArrayRangeStart(*d));
-          int64_t hi = eval_index(de->getArrayRangeEnd(*d));
-          // Set the whole range to the same value `v`.
-          for (int64_t idx = lo; idx <= hi; idx++)
-            writer.row(Rel::element_inits, agg_id, init_id, idx, i, 1);
-          next_index = hi + 1;
-        }
-      } else {
-        // positional initializers e.g. `struct S s = {1, 2}` or `int arr[3] = {5, 6}`
-        uint32_t init_id = node_id(init);
-        if (is_record && next_field < fields.size()) {
-          writer.row(Rel::field_inits, agg_id, init_id, usr_id(fields[next_field]), i, 0);
-          next_field++;
-        } else if (is_array) {
-          writer.row(Rel::element_inits, agg_id, init_id, next_index, i, 0);
-          next_index++;
-        }
+      // Positional initializers, e.g. `struct S s = {1, 2}` or `int arr[3] = {5, 6}`.
+      // One #embed expression can supply several consecutive values.
+      auto *embed = dyn_cast<EmbedExpr>(entry->IgnoreImpCasts());
+      size_t count = embed ? embed->getDataElementCount() : 1;
+      for (size_t i = 0; i < count; ++i) {
+        while (lists.size() > 1 && lists.back().done())
+          lists.pop_back();
+        emit_init_value(lists, entry, false);
       }
     }
-
     return true;
   }
 
 private:
+  // Each open list has a source position and a destination. In {[2] = 9, 8}
+  // the second entry has position 1 and destination index 3.
+  struct InitCursor {
+    uint32_t id;
+    unsigned position = 0;
+    const RecordDecl *record;
+    RecordDecl::field_iterator field;
+    QualType element;
+    uint64_t index = 0;
+    uint64_t limit = UINT64_MAX;
+
+    InitCursor(uint32_t id, QualType type, ASTContext &ctx) : id(id), record(type->getAsRecordDecl()) {
+      if (record) {
+        field = record->field_begin();
+        skip_padding();
+      } else if (auto *array = ctx.getAsArrayType(type)) {
+        element = array->getElementType();
+        if (auto *fixed = dyn_cast<ConstantArrayType>(array))
+          limit = fixed->getSize().getLimitedValue();
+      } else if (auto *vector = type->getAs<VectorType>()) {
+        element = vector->getElementType();
+        limit = vector->getNumElements();
+      }
+    }
+
+    void skip_padding() {
+      while (field != record->field_end() && field->isUnnamedBitField())
+        ++field;
+    }
+
+    bool done() const { return record ? field == record->field_end() : element.isNull() || index >= limit; }
+    QualType target_type() const { return record ? field->getType() : element; }
+  };
+
+  // In `int x = {5};` and `char buf[] = {"abc"};` the braces wrap a
+  // single value. The string initializes the entire array, not buf[0].
+  Expr *written_initializer(Expr *entry, QualType target) {
+    while (auto *list = dyn_cast<InitListExpr>(entry)) {
+      if (auto *written = list->getSyntacticForm())
+        list = written;
+      if (target.isNull() || list->getNumInits() != 1 || !list->getInit(0))
+        return list;
+      Expr *value = list->getInit(0);
+      if (!target->isScalarType() && !initializes_string(target, value))
+        return list;
+      entry = value;
+    }
+    return entry;
+  }
+
+  bool initializes_string(QualType target, Expr *entry) {
+    auto *array = ctx.getAsArrayType(target);
+    return array && array->getElementType()->isIntegerType() && isa<StringLiteral>(entry->IgnoreParenImpCasts());
+  }
+
+  // Given `struct Pair { int a, b; } other;`, both numbers in
+  // `struct Pair p[] = {1, 2};` go into p[0]. In `struct Pair p[] = {other};`
+  // a single struct copy fills p[0].
+  bool needs_inner_list(QualType target, Expr *entry) {
+    if (isa<InitListExpr>(entry) || entry->getType().isNull() || ctx.getLangOpts().CPlusPlus)
+      return false;
+    if (target->isRecordType())
+      return !ctx.typesAreCompatible(target.getUnqualifiedType(), entry->getType().getUnqualifiedType());
+    if (target->isVectorType())
+      return !entry->getType()->isVectorType();
+    return target->isArrayType() && !initializes_string(target, entry);
+  }
+
+  // Treat .obj.a = 1 like .obj = { .a = 1 }. The ID of the inner list
+  // is the value of obj in the first row and the parent of a in the second.
+  uint32_t inner_list(QualType type, SourceLocation begin, SourceLocation end) {
+    uint32_t id = writer.fresh_id();
+    writer.row(Rel::exprs, id, "InitListExpr", enc_func());
+    writer.row(Rel::expr_types, id, emit_type(type), "prvalue", enc_func());
+    ::emit_location(writer, ctx.getSourceManager(), id, begin, end);
+    return id;
+  }
+
+  void emit_init_value(std::vector<InitCursor> &lists, Expr *entry, bool designated) {
+    while (!lists.back().done()) {
+      auto &list = lists.back();
+      QualType target = list.target_type();
+      if (!needs_inner_list(target, entry)) {
+        emit_init(list, node_id(written_initializer(entry, target)), designated);
+        return;
+      }
+      uint32_t child = inner_list(target, entry->getBeginLoc(), entry->getEndLoc());
+      emit_init(list, child, designated);
+      lists.emplace_back(child, target, ctx);
+      // In `struct Pair p[2] = { [1] = 4, 5 };` only the array index is
+      // explicit. The first field of p[1] receives 4 by position.
+      designated = false;
+    }
+  }
+
+  void emit_init(InitCursor &list, uint32_t value, bool designated) {
+    if (list.record) {
+      writer.row(Rel::field_inits, list.id, value, usr_id(*list.field), list.position, designated);
+      if (list.record->isUnion())
+        list.field = list.record->field_end();
+      else {
+        ++list.field;
+        list.skip_padding();
+      }
+    } else {
+      writer.row(Rel::element_inits, list.id, value, list.index++, list.position, designated);
+    }
+    ++list.position;
+  }
+
+  // A range can appear anywhere in a path, e.g. [1 ... 2][0].a.
+  // Only the last destination determines where the next entry goes.
+  void emit_designators(std::vector<InitCursor> &lists, DesignatedInitExpr *de, unsigned depth,
+                        uint32_t &shared_value, bool last_path) {
+    if (depth >= de->size() || !de->getInit())
+      return;
+    auto *d = de->getDesignator(depth);
+    const size_t parent = lists.size() - 1;
+    auto &list = lists[parent];
+    uint64_t first = 0, last = 0;
+    if (d->isFieldDesignator()) {
+      // Field initializer, e.g. `struct S s = {.x = 1}`.
+      auto *field = d->getFieldDecl();
+      if (!list.record || !field || field->getParent()->getCanonicalDecl() != list.record->getCanonicalDecl())
+        return;
+      list.field = RecordDecl::field_iterator(DeclContext::decl_iterator(field));
+    } else {
+      auto index = [&](Expr *expr, uint64_t &result) {
+        Expr::EvalResult value;
+        if (!expr || expr->isValueDependent() || !expr->EvaluateAsInt(value, ctx))
+          return false;
+        result = value.Val.getInt().getLimitedValue();
+        return result < list.limit;
+      };
+      if (list.element.isNull())
+        return;
+      if (d->isArrayRangeDesignator()) {
+        // A GNU range such as `int arr[5] = {[1 ... 3] = 7}` uses one
+        // source position for all three array elements.
+        if (!index(de->getArrayRangeStart(*d), first) || !index(de->getArrayRangeEnd(*d), last))
+          return;
+      } else {
+        // Array element initializer, e.g. `int arr[3] = {[2] = 5}`.
+        if (!index(de->getArrayIndex(*d), first))
+          return;
+        last = first;
+      }
+    }
+
+    unsigned position = list.position;
+    QualType target = list.target_type();
+    // For `struct Pair { int a, b; } table[3];` the last designator matters.
+    //   [1 ... 2]   = 7, 8  Both structs receive the same {7, 8} list.
+    //   [1 ... 2].a = 7, 8  Both receive a = 7. Only table[2] receives b = 8.
+    Expr *value = de->getInit();
+    for (uint64_t i = first; i <= last; ++i) {
+      lists[parent].position = position;
+      lists[parent].index = i;
+      bool final = last_path && i == last;
+      if (depth + 1 < de->size()) {
+        auto *next = de->getDesignator(depth + 1);
+        uint32_t child = inner_list(target, next->getBeginLoc(), de->getEndLoc());
+        emit_init(lists[parent], child, true);
+        lists.emplace_back(child, target, ctx);
+        emit_designators(lists, de, depth + 1, shared_value, final);
+      } else if (needs_inner_list(target, value)) {
+        if (!shared_value)
+          shared_value = inner_list(target, value->getBeginLoc(), value->getEndLoc());
+        emit_init(lists[parent], shared_value, true);
+        if (final) {
+          lists.emplace_back(shared_value, target, ctx);
+          emit_init_value(lists, value, false);
+        }
+      } else {
+        emit_init_value(lists, value, true);
+      }
+      if (i != last)
+        lists.erase(lists.begin() + parent + 1, lists.end());
+    }
+  }
+
   // The enclosing function's id (0 outside any function).
   uint32_t enc_func() const { return current_function_id; }
 
@@ -974,6 +1132,11 @@ private:
       d = canonical_param(p);
     llvm::SmallString<128> usr;
     if (index::generateUSRForDecl(d, usr)) {
+      // In `struct S { union { int a, b; }; };` a path to .b passes
+      // through an unnamed field. Its declaration site identifies it.
+      if (const auto *field = dyn_cast<FieldDecl>(d); field && field->isAnonymousStructOrUnion())
+        return label("anonymous-field:" + std::to_string(usr_id(field->getParent())) + ":" +
+                     source_site(field->getLocation()) + ":" + std::to_string(field->getFieldIndex()));
       // An unnamed parameter in the first prototype has no USR. Its position
       // still identifies the same parameter in a later definition and its uses.
       if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
@@ -1354,13 +1517,30 @@ private:
       return true;
     }
 
+    // In `struct Outer { struct Pair obj; } x = {1, 2};` a flag can
+    // reorder Pair's fields without changing Outer or the initializer.
+    // Follow fields and array elements since their braces can be omitted.
+    llvm::SmallPtrSet<const RecordDecl *, 8> init_records;
+
+    void add_init_fields(QualType type) {
+      if (type.isNull())
+        return;
+      while (auto *array = visitor.ctx.getAsArrayType(type)) {
+        hash.AddQualType(type.getCanonicalType());
+        type = array->getElementType();
+      }
+      const auto *record = type->getAsRecordDecl();
+      if (!record || !init_records.insert(record).second)
+        return;
+      for (const auto *field : record->fields()) {
+        sites.AddInteger(visitor.usr_id(field));
+        hash.AddQualType(field->getType().getCanonicalType());
+        add_init_fields(field->getType());
+      }
+    }
+
     bool VisitInitListExpr(const InitListExpr *list) override {
-      // A positional initializer depends on the active field order.
-      if (list->getType().isNull())
-        return true;
-      if (auto *record = list->getType()->getAs<RecordType>())
-        for (auto *field : record->getDecl()->fields())
-          sites.AddInteger(visitor.usr_id(field));
+      add_init_fields(list->getType());
       return true;
     }
 

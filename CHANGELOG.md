@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Follow [nested C initializers](docs/writing-a-query.md#follow-a-nested-initializer)
+  through `field_inits` and `element_inits`. In `.obj.a = 1`, the row for
+  `obj` now points to an inner list whose row for `a` points to `1`.
 - Link enum constant uses to their declarations. Rebuild existing databases
   to use [`decl_refs_enum_const`](docs/writing-a-query.md#find-an-enum-constant)
   in schema 3.

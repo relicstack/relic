@@ -186,6 +186,205 @@ class CompilationTests(unittest.TestCase):
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
+    def initializer_paths(self):
+        names = {vid: name for vid, name, *_ in self.rows("variables")}
+        fields = {fid: name for fid, name, *_ in self.rows("fields")}
+        text = {expr: value for expr, value, _ in self.rows("expr_text")}
+        kinds = {expr: kind for expr, kind, _ in self.rows("exprs")}
+        locations = {node for node, *_ in self.rows("locations")}
+        children = {}
+        for parent, child, field, *_ in self.rows("field_inits"):
+            part = "." + fields[field] if fields[field] else ""
+            children.setdefault(parent, []).append((part, child))
+        for parent, child, index, *_ in self.rows("element_inits"):
+            children.setdefault(parent, []).append((f"[{index}]", child))
+
+        def walk(expr, path):
+            self.assertIn(expr, locations)
+            if expr in children:
+                self.assertEqual(kinds[expr], "InitListExpr")
+                for part, child in children[expr]:
+                    yield from walk(child, path + part)
+            else:
+                yield path, text[expr]
+
+        return [leaf for var, root, _ in self.rows("var_inits") for leaf in walk(root, names[var])]
+
+    def test_nested_initializers(self):
+        self.load_fixture("nested_initializers")
+        self.extract(self.command())
+        self.assertCountEqual(self.initializer_paths(), [
+            ("outer.obj.a", "1"), ("outer.obj.b", "2"), ("outer.items[2].b", "3"),
+            ("outer.items[3].a", "4"), ("outer.items[3].b", "5"), ("outer.tail", "6"),
+            ("table[1].a", "7"), ("table[1].b", "8"), ("table[3].b", "9"),
+            ("grid[1][0]", "10"), ("grid[1][1]", "11"),
+            ("nested.obj.b", "12"), ("nested.tail", "13"),
+            ("repeated.obj.a", "14"), ("repeated.obj.b", "15"), ("repeated.obj.a", "16"),
+            ("mixed.items[1].a", "17"), ("mixed.items[1].b", "18"), ("choice.pair.b", "19"),
+            ("flat[0].a", "20"), ("flat[0].b", "21"), ("flat[1].a", "22"), ("flat[1].b", "23"),
+        ])
+        # In .obj.a = 1, 2 the second value is positional inside obj.
+        fields = {fid: name for fid, name, *_ in self.rows("fields")}
+        rows = self.rows("field_inits")
+        roots = {vid: expr for vid, expr, _ in self.rows("var_inits")}
+        root, = [roots[vid] for vid, name, *_ in self.rows("variables") if name == "outer"]
+        obj, = [child for parent, child, field, *_ in rows if parent == root and fields[field] == "obj"]
+        spans = {expr: tuple(map(int, coords)) for expr, _, *coords in self.rows("locations")}
+        self.assertEqual(spans[root], (4, 22, 4, 64))  # { .obj.a = 1, ... }
+        self.assertEqual(spans[obj], (4, 28, 4, 33))   # .a = 1
+        grid, = [roots[vid] for vid, name, *_ in self.rows("variables") if name == "grid"]
+        row, = [child for parent, child, *_ in self.rows("element_inits") if parent == grid]
+        self.assertEqual(spans[grid], (6, 18, 6, 36))  # { [1][0] = 10, 11 }
+        self.assertEqual(spans[row], (6, 23, 6, 29))   # [0] = 10, ending at the start of 10
+        for agg, expected in [(root, [("obj", "0", "1"), ("items", "1", "1"), ("tail", "2", "0")]),
+                              (obj, [("a", "0", "1"), ("b", "1", "0")])]:
+            self.assertCountEqual([(fields[fid], pos, flag) for parent, _, fid, pos, flag in rows
+                                   if parent == agg], expected)
+
+    def test_nested_range_initializers(self):
+        self.source.write_text("""\
+struct Pair { int a, b; };
+struct Pair table[3] = { [1 ... 2].a = 7, 8 };
+struct Pair grid[2][2] = { [0 ... 1][0 ... 1].a = 9, 10 };
+int simple[5] = { [1 ... 3] = 11, 12 };
+struct Pair whole[3] = { [1 ... 2] = 13, 14 };
+struct Pair rows[2][2] = { [0 ... 1][0] = 15, 16, 17 };
+""")
+        self.extract(self.command("-std=gnu11"))
+        self.assertCountEqual(self.initializer_paths(), [
+            ("table[1].a", "7"), ("table[2].a", "7"), ("table[2].b", "8"),
+            ("grid[0][0].a", "9"), ("grid[0][1].a", "9"), ("grid[1][0].a", "9"),
+            ("grid[1][1].a", "9"), ("grid[1][1].b", "10"),
+            ("simple[1]", "11"), ("simple[2]", "11"), ("simple[3]", "11"), ("simple[4]", "12"),
+            ("whole[1].a", "13"), ("whole[1].b", "14"), ("whole[2].a", "13"), ("whole[2].b", "14"),
+            ("rows[0][0].a", "15"), ("rows[0][0].b", "16"), ("rows[1][0].a", "15"),
+            ("rows[1][0].b", "16"), ("rows[1][1].a", "17"),
+        ])
+        text = {expr: value for expr, value, _ in self.rows("expr_text")}
+        self.assertCountEqual([(index, pos, flag) for _, expr, index, pos, flag in self.rows("element_inits")
+                               if text.get(expr) in {"11", "12"}],
+                              [("1", "0", "1"), ("2", "0", "1"), ("3", "0", "1"), ("4", "1", "0")])
+
+    def test_omitted_braces(self):
+        self.source.write_text("""\
+struct Pair { int a, b; };
+struct Outer { struct Pair obj; int tail; } s = { .obj.a = 1, 2, 3 };
+struct Pair p[2] = { [1] = 4, 5 };
+struct Anon { int : 2; struct { struct Pair xy; }; int next; };
+struct Anon anon = { .xy.b = 6, 7 };
+struct Anon flat = {8, 9, 10};
+struct Text { char buf[5]; int tag; } t = {"abc", 11};
+void copy(struct Pair other) { struct Outer local = { other, 12 }; }
+""")
+        self.extract(self.command())
+        self.assertCountEqual(self.initializer_paths(), [
+            ("s.obj.a", "1"), ("s.obj.b", "2"), ("s.tail", "3"), ("p[1].a", "4"), ("p[1].b", "5"),
+            ("anon.xy.b", "6"), ("anon.next", "7"), ("flat.xy.a", "8"), ("flat.xy.b", "9"),
+            ("flat.next", "10"), ("t.buf", '"abc"'), ("t.tag", "11"),
+            ("local.obj", "other"), ("local.tail", "12"),
+        ])
+
+    def test_nested_field_order_per_compilation(self):
+        self.source.write_text("""\
+struct Pair {
+#ifdef FLIP
+    int b, a;
+#else
+    int a, b;
+#endif
+};
+struct Outer { struct Pair obj; } x = {1, 2};
+""")
+        self.extract(self.command(), self.command("-DFLIP"), self.command())
+        self.assertEqual(len(self.rows("compilations")), 2)
+        self.assertEqual(len(self.rows("field_inits")), 6)
+        fields = {fid: name for fid, name, *_ in self.rows("fields")}
+        text = {expr: value for expr, value, _ in self.rows("expr_text")}
+        for unit, *_ in self.rows("compilations"):
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            flags = [arg for owner, _, arg in self.rows("compilation_args") if owner == unit]
+            actual = [(fields[field], text[child]) for agg, child, field, *_ in self.rows("field_inits")
+                      if agg in nodes and fields[field] != "obj"]
+            self.assertCountEqual(actual, [("b", "1"), ("a", "2")] if "-DFLIP" in flags
+                                  else [("a", "1"), ("b", "2")])
+
+    def test_braced_values_and_vectors(self):
+        self.source.write_text("""\
+struct Text { char buf[5]; int tag; } t = { {"abc"}, {1} };
+typedef int V __attribute__((vector_size(16)));
+struct S { V v; int n; } s = {2, 3, 4, 5, 6};
+int excess[2] = {7, 8, 9};
+""")
+        self.extract(self.command())
+        self.assertCountEqual(self.initializer_paths(), [
+            ("t.buf", '"abc"'), ("t.tag", "1"), ("s.v[0]", "2"), ("s.v[1]", "3"),
+            ("s.v[2]", "4"), ("s.v[3]", "5"), ("s.n", "6"), ("excess[0]", "7"), ("excess[1]", "8"),
+        ])
+        # 9 is written in the source but has no destination in the array.
+        self.assertIn("9", [text for _, text, _ in self.rows("expr_text")])
+
+    def test_embed_in_initializer(self):
+        (self.root / "three.bin").write_bytes(b"abc")
+        self.source.write_text("""\
+struct Pair { int a, b; } p[] = {
+#embed "three.bin"
+,9};
+int bytes[] = {
+#embed "three.bin"
+,10};
+""")
+        self.extract(self.command("-std=c23"))
+        paths = self.initializer_paths()
+        self.assertCountEqual([path for path, _ in paths],
+                              ["p[0].a", "p[0].b", "p[1].a", "p[1].b",
+                               "bytes[0]", "bytes[1]", "bytes[2]", "bytes[3]"])
+        self.assertCountEqual([(path, text) for path, text in paths if text in {"9", "10"}],
+                              [("p[1].b", "9"), ("bytes[3]", "10")])
+
+    def test_whole_object_initializers(self):
+        self.source.write_text("""\
+typedef int VI __attribute__((vector_size(16)));
+typedef unsigned VU __attribute__((vector_size(16)));
+struct S { VI v; int n; };
+void f(VU u) { struct S s = {u, 7}; }
+struct P { int a, b; };
+void g(struct P p) {
+    struct P { int a, b; };
+    struct O { struct P x; int t; } o = {p, 3};
+}
+char str[] = {"abc"};
+int scalar = {5};
+""")
+        self.extract(self.command("-std=c23"))
+        self.assertCountEqual(self.initializer_paths(), [
+            ("s.v", "u"), ("s.n", "7"), ("o.x", "p"), ("o.t", "3"), ("str", '"abc"'), ("scalar", "5"),
+        ])
+
+    def test_compound_literal_initializers(self):
+        self.source.write_text("""\
+struct S { int x; };
+struct S s = (struct S){.x = 1};
+char *p = (char[]){"abc"};
+""")
+        self.extract(self.command())
+        literals = {expr for expr, kind, _ in self.rows("exprs") if kind == "CompoundLiteralExpr"}
+        children = {child for parent, child, *_ in self.rows("expr_child") if parent in literals}
+        text = {expr: value for expr, value, _ in self.rows("expr_text")}
+        self.assertCountEqual([text[child] for child in children], ['{.x = 1}', '"abc"'])
+        self.assertEqual([text[value] for agg, value, *_ in self.rows("field_inits") if agg in children], ["1"])
+
+    def test_anonymous_fields_in_one_macro(self):
+        self.source.write_text("""\
+#define DECL struct A {union { int field; }; }; struct B {union { int other; }; };
+DECL
+struct A first = {.field=7};
+struct B second = {.other=8};
+""")
+        self.extract(self.command())
+        ids = {fid for fid, name, *_ in self.rows("fields") if not name}
+        self.assertEqual(len(ids), 2)
+        self.assertCountEqual(self.initializer_paths(), [("first.field", "7"), ("second.other", "8")])
+
     def test_enum_references(self):
         self.load_fixture("enum_references")
         self.extract(self.command())

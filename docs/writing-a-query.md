@@ -130,6 +130,46 @@ This returns `val → V` and `other → ALIAS`. The query matches a direct
 reference. For an initializer such as `V + 1`, look for references among
 the expression's children.
 
+## Follow a nested initializer
+
+Which array element receives `3` in the [nested initializer fixture](../tests/cpp/extractor/nested_initializers/unit.c)?
+
+```c
+struct Pair { int a, b; };
+struct Outer { struct Pair obj, items[4]; int tail; };
+struct Outer outer = { .obj.a = 1, 2, .items[2].b = 3, 4, 5, 6 };
+```
+
+Start at the initializer of `outer`. Each step's `init_id` becomes the next
+step's `agg_id`. Follow the field `items`, the array index and the field `b`.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(idx:number, value:symbol)
+.output result
+
+result(idx, value) :-
+    variables(var, "outer", "Global", _, _),
+    var_inits(var, root, _),
+    field_inits(root, array, items, _, _),
+    fields(items, "items", _, _, _, _, _),
+    element_inits(array, pair, idx, _, _),
+    field_inits(pair, expr, member, _, _),
+    fields(member, "b", _, _, _, _, _),
+    expr_text(expr, value, _).
+```
+
+The results are `(2, "3")` and `(3, "5")`. After `items[2].b`, the next
+two values fill `items[3].a` and `items[3].b`. The final `6` goes into
+`outer.tail`.
+
+Relic gives each inner list an ID even when the source omits braces.
+The location of that list starts at its first entry. Use the leaf
+expression for the location and text of a specific value. For repeated
+designators, the facts retain each written value, including earlier
+ones that a later entry replaces.
+
 ## Compare compilations
 
 Suppose a build compiles this file twice, with `-DFLAG=1` and `-DFLAG=0`.
