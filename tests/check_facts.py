@@ -2601,6 +2601,129 @@ int mixed = PASS(1 + NUM + 2);
         self.assertEqual([(starts[comment], variables[var]) for comment, var in self.rows("comment_binding")],
                          [((5, 1), "size")])
 
+    def test_comments_in_inactive_code(self):
+        (self.root / "comments.h").write_text("#if 0\n/* hidden */\n#endif\n")
+        self.source.write_text("""\
+#include "comments.h"
+#include "comments.h"
+#if 0
+const char *s = "// not a comment";
+int n; // disabled
+#else
+int n; // enabled
+#endif
+""")
+        self.extract()
+        self.assertCountEqual([text for _, text, _ in self.rows("comments")],
+                              ["/* hidden */", "// disabled", "// enabled"])
+        self.assertFalse(self.rows("comment_binding"))
+
+    def test_member_documentation(self):
+        self.source.write_text("""\
+enum E {
+    A, B, ///< second
+    C     // ordinary
+};
+struct S {
+    /// first line
+    /// second line
+    int x;
+    int y; ///< last
+};
+""")
+        self.extract()
+        names = {node: name for table in ("fields", "enum_constants")
+                 for node, name, *_ in self.rows(table)}
+        texts = {node: text for node, text, _ in self.rows("comments")}
+        self.assertCountEqual([(texts[c], names[d]) for c, d in self.rows("comment_binding")],
+                              [("///< second", "B"), ("/// first line", "x"),
+                               ("/// second line", "x"), ("///< last", "y")])
+
+    def test_member_comment_ownership(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+struct S {
+    /// first
+    int x, y; ///< second
+    int z; ///< last
+};
+S instance;
+enum E { A, B }; ///< outer enum
+struct Outer {
+    struct { int a; } s; ///< outer field
+};
+enum W {
+    /// C only
+    C,
+    D,
+    /// E1 only
+    E1, E2 ///< E2 only
+};
+""")
+        self.extract()
+        names = {node: name for table in ("fields", "enum_constants")
+                 for node, name, *_ in self.rows(table)}
+        texts = {node: text for node, text, _ in self.rows("comments")}
+        self.assertCountEqual([(texts[c], names[d]) for c, d in self.rows("comment_binding") if d in names],
+                              [("/// first", "x"), ("///< second", "y"), ("///< last", "z"),
+                               ("///< outer field", "s"), ("/// C only", "C"),
+                               ("/// E1 only", "E1"), ("///< E2 only", "E2")])
+
+    def test_member_comment_separators(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+struct S {
+    /// lead
+    int x /**< X */, y;
+    int m, ///< M
+        n; ///< N
+    /// here
+    [[deprecated]] int z;
+    int j __attribute__((aligned(8))); ///< J
+    int v __attribute__((vector_size(16))); ///< lanes
+    int w /* pixels */; ///< width
+    /// height
+    // NOLINTNEXTLINE
+    int h;
+};
+enum E { A __attribute__((deprecated)), ///< A
+         B };
+""")
+        self.extract()
+        names = {node: name for table in ("fields", "enum_constants")
+                 for node, name, *_ in self.rows(table)}
+        texts = {node: text for node, text, _ in self.rows("comments")}
+        self.assertCountEqual([(texts[c], names[d]) for c, d in self.rows("comment_binding")],
+                              [("/**< X */", "x"), ("///< M", "m"), ("///< N", "n"),
+                               ("/// here", "z"), ("///< J", "j"), ("///< A", "A"),
+                               ("///< lanes", "v"), ("///< width", "w"), ("/// height", "h")])
+
+    def test_member_comment_macros(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+#define DEP [[deprecated]]
+#define VEC(N) __attribute__((vector_size(N)))
+struct S {
+    /// aligned
+    alignas(16) int x;
+    /// old
+    DEP int y;
+    int v VEC(16); ///< lanes
+    int w /* pixels */; ///< width
+    /// height
+    // NOLINTNEXTLINE
+    int h;
+};
+""")
+        for flags in ([], ["-fparse-all-comments"]):
+            with self.subTest(flags=flags):
+                self.extract(self.command(*flags))
+                names = {node: name for node, name, *_ in self.rows("fields")}
+                texts = {node: text for node, text, _ in self.rows("comments")}
+                self.assertCountEqual([(texts[c], names[d]) for c, d in self.rows("comment_binding") if d in names],
+                                      [("/// aligned", "x"), ("/// old", "y"), ("///< lanes", "v"),
+                                       ("///< width", "w"), ("/// height", "h")])
+
     def test_comments_at_end_of_file(self):
         (self.root / "item.h").write_bytes(b"/* item */int item;\r\n/* end */")
         self.source.write_bytes(b'#include "item.h"\r\n// no final newline')

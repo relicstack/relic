@@ -95,19 +95,8 @@ public:
     return consumer;
   }
 
-  // Runs before parsing
-  bool BeginSourceFileAction(CompilerInstance &ci) override {
-    // addCommentHandler is non-owning, so hold the tracer here. No SetCommentRetentionState:
-    // that would turn comments into parser-visible tokens and break parsing; the handler fires
-    // on its own.
-    comment_tracer = std::make_unique<CommentTracer>(writer, ci.getSourceManager(), ci.getLangOpts());
-    ci.getPreprocessor().addCommentHandler(comment_tracer.get());
-    return true;
-  }
-
 private:
   FactWriter &writer;
-  std::unique_ptr<CommentTracer> comment_tracer;
 };
 
 // A command can fail before the frontend starts. Listen to the driver

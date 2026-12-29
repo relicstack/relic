@@ -15,6 +15,7 @@
 #include "clang/Basic/SourceManager.h"
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
@@ -572,6 +573,7 @@ public:
       if (auto *info = field->getTypeSourceInfo())
         type_operands(fid, info->getTypeLoc());
       emit_attributes(fid, field);
+      emit_comment_binding(fid, field);
       emit_location(fid, field);
       writer.row(Rel::fields, fid, field->getNameAsString(), ftid, record_tid, field->getFieldIndex(), bit_offset / 8,
                  bit_offset % 8);
@@ -1501,6 +1503,7 @@ private:
         tracer.declaration_lines(eid, ecd);
         emit_location(eid, ecd);
         emit_attributes(eid, ecd);
+        emit_comment_binding(eid, ecd);
       }
       writer.row(Rel::enum_constants, eid, ecd->getNameAsString(), buf.c_str(), enum_tid, index);
       index++;
@@ -2242,14 +2245,108 @@ private:
     }
   }
 
+  // The range of a field can stop before its type attributes. In
+  // int v __attribute__((vector_size(16))); ///< lanes
+  // there is no declaration Attr to tell us where the list ends.
+  // Scan tokens so comments and commas inside arguments are harmless.
+  bool member_gap(FileID file, StringRef buf, unsigned start, unsigned stop, bool trailing, bool field) {
+    auto &sm = ctx.getSourceManager();
+    Lexer lexer(sm.getLocForStartOfFile(file), ctx.getLangOpts(), buf.begin(), buf.begin() + start, buf.end());
+    Token tok;
+    auto next = [&]() {
+      lexer.LexFromRawLexer(tok);
+      return !tok.is(tok::eof) && sm.getFileOffset(tok.getLocation()) < stop;
+    };
+    while (next()) {
+      if (trailing && (tok.is(tok::comma) || (field && tok.is(tok::semi))))
+        return !next();
+      auto close = tok::r_square;
+      if (tok.is(tok::raw_identifier)) {
+        // VEC(16) can expand to vector_size(16) without leaving an Attr.
+        auto end = tracer.attribute_macro_end(tok.getLocation());
+        if (end.isValid()) {
+          while (tok.getLocation() != end)
+            if (!next())
+              return false;
+          continue;
+        }
+        auto word = tok.getRawIdentifier();
+        if (word != "__attribute__" && word != "__attribute" && word != "__declspec")
+          return false;
+        if (!next() || !tok.is(tok::l_paren))
+          return false;
+        close = tok::r_paren;
+      } else if (!tok.is(tok::l_square))
+        return false;
+      auto open = tok.getKind();
+      unsigned depth = 1;
+      while (depth) {
+        if (!next())
+          return false;
+        if (tok.is(open))
+          ++depth;
+        else if (tok.is(close))
+          --depth;
+      }
+    }
+    return true;
+  }
+
+  // A trailing comment can share a line with several members. In
+  // enum E { A, B }; ///< docs for E
+  // the closing brace separates the comment from both A and B.
+  const RawComment *member_comment(const Decl *d) {
+    auto &sm = ctx.getSourceManager();
+    auto begin = sm.getExpansionLoc(d->getBeginLoc());
+    auto end = last_character(sm, ctx.getLangOpts(), CharSourceRange::getTokenRange(d->getSourceRange()));
+    if (begin.isInvalid() || end.isInvalid() || !sm.isWrittenInSameFile(begin, end))
+      return nullptr;
+    auto [file, first] = sm.getDecomposedLoc(begin);
+    auto *comments = ctx.Comments.getCommentsInFile(file);
+    auto buf = sm.getBufferDataOrNone(file);
+    if (!comments || !buf)
+      return nullptr;
+
+    bool first_member = documented_starts.insert({d->getDeclContext(), begin}).second;
+    unsigned after = sm.getFileOffset(end) + 1;
+    auto next = comments->lower_bound(after);
+    while (next != comments->end() && !next->second->isDocumentation())
+      ++next;
+    if (next != comments->end() && next->second->isTrailingComment() &&
+        sm.getSpellingLineNumber(end) == sm.getSpellingLineNumber(next->second->getBeginLoc())) {
+      // For a macro such as int x ATTR; use the invocation's end.
+      for (auto *attr : d->attrs()) {
+        if (!attr->getLocation().isMacroID())
+          continue;
+        auto last = last_character(sm, ctx.getLangOpts(), CharSourceRange::getTokenRange(attr->getRange()));
+        if (last.isValid() && sm.isWrittenInSameFile(begin, last))
+          after = std::max(after, sm.getFileOffset(last) + 1);
+      }
+      if (after <= next->first && member_gap(file, *buf, after, next->first, true, isa<FieldDecl>(d)))
+        return next->second;
+    }
+
+    // In int x, y; both fields start at int. A leading comment
+    // describes the first declarator. A trailing one can document y.
+    auto prev = comments->lower_bound(first);
+    while (prev != comments->begin() && !std::prev(prev)->second->isDocumentation())
+      --prev;
+    if (prev == comments->begin() || !first_member)
+      return nullptr;
+    auto *doc = std::prev(prev)->second;
+    if (!doc->isDocumentation() || doc->isTrailingComment() ||
+        !member_gap(file, *buf, sm.getFileOffset(doc->getEndLoc()), first, false, false))
+      return nullptr;
+    return doc;
+  }
+
+  llvm::DenseSet<std::pair<const DeclContext *, SourceLocation>> documented_starts;
+
   // Link a declaration's documentation comment (if any) to the entity it documents.
   void emit_comment_binding(uint32_t entity_id, const Decl *d) {
-    const RawComment *rc = ctx.getRawCommentForAnyRedecl(d);
-    if (!rc)
-      return;
-    uint32_t cid = loc_key_id(writer, ctx.getSourceManager(), "comment", rc->getBeginLoc());
-    if (cid)
-      writer.row(Rel::comment_binding, cid, entity_id);
+    const RawComment *rc = isa<EnumConstantDecl, FieldDecl>(d) ? member_comment(d) : ctx.getRawCommentForAnyRedecl(d);
+    if (rc)
+      tracer.bind_comment(rc->getSourceRange(), entity_id);
   }
 
   // ODRHash alone can treat "return K" as unchanged when a command
