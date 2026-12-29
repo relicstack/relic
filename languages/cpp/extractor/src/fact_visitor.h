@@ -47,12 +47,30 @@ public:
 
     std::vector<const NamedDecl *> symbols;
 
+    // In void a(void) ATTR, b(void) ATTR, the declarations start at
+    // the same void. A leading attribute applies to both, but a trailing
+    // one belongs only to the declarator it follows.
+    struct Declarators {
+      SourceLocation first, last;
+    };
+    llvm::DenseMap<SourceLocation, Declarators> groups;
+    llvm::DenseMap<const FunctionDecl *, SourceLocation> preceding;
+
     bool TraverseDecl(Decl *decl) override {
       if (!decl || !in_project(decl->getLocation(), sm))
         return true;
       if (auto *tag = dyn_cast<TagDecl>(decl))
         declarations.insert(tag);
       if (decl->getLocation().isValid() && !decl->isImplicit() && !decl->isInvalidDecl()) {
+        if (auto *item = dyn_cast<DeclaratorDecl>(decl); item && !isa<ParmVarDecl>(item))
+          if (item->getBeginLoc().isValid()) {
+            auto &group = groups[item->getBeginLoc()];
+            if (group.first.isInvalid())
+              group.first = item->getLocation();
+            if (auto *fn = dyn_cast<FunctionDecl>(item); fn && group.last.isValid())
+              preceding[fn] = group.last;
+            group.last = item->getLocation();
+          }
         if (auto *fn = dyn_cast<FunctionDecl>(decl))
           symbols.push_back(fn->getMostRecentDecl());
         else if (auto *var = dyn_cast<VarDecl>(decl); var && !isa<ParmVarDecl>(var) &&
@@ -209,6 +227,66 @@ public:
     return false;
   }
 
+  // The GNU spelling sets a bit on the written function type. Match
+  // it to the expanded attribute token, excluding callback parameters
+  // and attributes on declarations inside the function body.
+  void emit_noreturn(uint32_t function, FunctionDecl *fn) {
+    auto *info = fn->getTypeSourceInfo();
+    if (!info)
+      return;
+    auto signature = info->getTypeLoc().getAsAdjusted<FunctionTypeLoc>();
+    if (!signature || !signature.getTypePtr()->getNoReturnAttr())
+      return;
+
+    auto &sm = ctx.getSourceManager();
+    auto begin = fn->getBeginLoc(), end = fn->getEndLoc();
+    if (fn->doesThisDeclarationHaveABody())
+      if (auto *body = fn->getBody())
+        end = body->getBeginLoc();
+    if (begin.isInvalid() || end.isInvalid())
+      return;
+    // A returned function pointer can have parameters of its own.
+    // In void (*f(int))(Callback cb), neither list describes f's attributes.
+    auto in_parameters = [&](SourceLocation loc) {
+      for (TypeLoc t = signature; t; t = t.getNextTypeLoc()) {
+        if (auto function = t.getAs<FunctionTypeLoc>()) {
+          auto left = function.getLParenLoc(), right = function.getRParenLoc();
+          if (left.isValid() && right.isValid() && sm.isBeforeInTranslationUnit(left, loc) &&
+              sm.isBeforeInTranslationUnit(loc, right))
+            return true;
+        }
+      }
+      return false;
+    };
+    auto first = decl_index.groups.lookup(begin).first;
+    auto previous = decl_index.preceding.lookup(fn);
+    // In a K&R definition, the parameters follow the closing parenthesis.
+    if (!fn->hasWrittenPrototype() && fn->getNumParams() && fn->doesThisDeclarationHaveABody())
+      for (auto *param : fn->parameters())
+        if (param->getBeginLoc().isValid() && sm.isBeforeInTranslationUnit(param->getBeginLoc(), end))
+          end = param->getBeginLoc();
+    if (end.isInvalid())
+      return;
+    for (auto [loc, following, comma, brace] : tracer.noreturn_sites()) {
+      // A function returning an inline struct can contain a field
+      // with its own noreturn callback inside the struct's braces.
+      if (brace.isValid() && sm.isBeforeInTranslationUnit(begin, brace))
+        continue;
+      if (previous.isValid() && first.isValid() && sm.isBeforeInTranslationUnit(first, loc) &&
+          (comma.isInvalid() || !sm.isBeforeInTranslationUnit(previous, comma)))
+        continue;
+      if ((following != begin && sm.isBeforeInTranslationUnit(loc, begin)) || sm.isBeforeInTranslationUnit(end, loc))
+        continue;
+      if (in_parameters(loc))
+        continue;
+      auto attr = writer.fresh_id();
+      auto range = CharSourceRange::getTokenRange(loc, loc);
+      auto text = Lexer::getSourceText(range, sm, ctx.getLangOpts());
+      writer.row(Rel::attributes, attr, function, "noreturn", flatten_ws(text));
+      ::emit_location(writer, sm, ctx.getLangOpts(), attr, range);
+    }
+  }
+
   // Keep the entity summary used by existing queries. In extern int x;
   // int x = 1; only the first declaration site carries extern.
   void emit_specifier(uint32_t entity, uint32_t site, const char *spec) {
@@ -241,8 +319,10 @@ public:
     if (fd->isNoReturn())
       writer.row(Rel::decl_specifiers, func_id, "noreturn");
 
-    if (written_noreturn(fd))
+    if (written_noreturn(fd)) {
       writer.row(Rel::decl_site_specifiers, node_id(fd), "noreturn");
+      emit_noreturn(func_id, fd);
+    }
 
     if (auto *info = fd->getTypeSourceInfo())
       type_operands(node_id(fd), info->getTypeLoc());
@@ -2094,6 +2174,8 @@ private:
         Lexer::getSourceText(CharSourceRange::getTokenRange(a->getRange()), ctx.getSourceManager(), ctx.getLangOpts());
     uint32_t attr_id = node_id(a);
     writer.row(Rel::attributes, attr_id, id, name->getName().str(), flatten_ws(text));
+    if (a->getRange().isValid())
+      tracer.emit_location(attr_id, a->getRange());
 
     emit_attribute_values(attr_id, a);
 

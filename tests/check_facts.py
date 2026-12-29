@@ -1599,6 +1599,56 @@ void stop(void) { for (;;) {} }
         self.assertCountEqual([(lines[d], s) for d, s in self.rows("decl_site_specifiers")],
                               [(1, "noreturn"), (3, "noreturn")])
 
+    def test_noreturn_attributes(self):
+        self.source.write_text("""\
+#define STOP __attribute__((noreturn))
+STOP void die(void);
+void die(void) { for (;;) {} }
+_Noreturn void done(void);
+void stop(void) __attribute__((cold, __noreturn__));
+typedef void Handler(void);
+Handler halt __attribute__((noreturn));
+void install(void (*cb)(void) __attribute__((noreturn)));
+__typeof__(stop) other;
+STOP void first(void), second(void);
+void before(void) STOP, after(void) STOP;
+STOP void execute(void (*cb)(void) STOP) { for (;;) {} }
+""")
+        self.extract()
+        names = {node: name for node, name, *_ in self.rows("functions")}
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(names[fn], lines[attr]) for attr, fn, name, _ in self.rows("attributes")
+                               if name == "noreturn"],
+                              [("die", 2), ("stop", 5), ("halt", 7), ("first", 10), ("second", 10),
+                               ("before", 11), ("after", 11), ("execute", 12)])
+
+    def test_noreturn_declarators(self):
+        self.source.write_text("""\
+#define STOP __attribute__((noreturn))
+void a(void), STOP b(void);
+STOP void f(a, cb) void (*cb)(void) STOP; int a; { for (;;) {} }
+void (*cb)(void) STOP, g(void) STOP;
+struct S { void (*cb)(void) STOP; } *h(void) STOP;
+STOP void (*factory(int a))(void (*cb)(void) STOP);
+""")
+        self.extract(self.command("-std=gnu17"))
+        names = {node: name for node, name, *_ in self.rows("functions")}
+        self.assertCountEqual([names[fn] for _, fn, name, _ in self.rows("attributes")
+                               if name == "noreturn"], ["b", "f", "g", "h", "factory"])
+
+    def test_noreturn_cpp_spellings(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+[[gnu::noreturn]] [[deprecated]] void stop();
+__declspec(nothrow noreturn) void die();
+[[__gnu__::__noreturn__]] void halt();
+[[using gnu: noreturn]] void quit();
+""")
+        self.extract(self.command("-fdeclspec"))
+        names = {node: name for node, name, *_ in self.rows("functions")}
+        self.assertCountEqual([names[fn] for _, fn, name, _ in self.rows("attributes")
+                               if name == "noreturn"], ["stop", "die", "halt", "quit"])
+
     def test_site_specifiers_by_command(self):
         self.source.write_text("STORAGE int x;\n")
         self.extract(self.command("-DSTORAGE=extern"), self.command("-DSTORAGE="))

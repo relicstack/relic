@@ -63,6 +63,27 @@ class PPTracer : public PPCallbacks {
     }
   };
 
+  // GCC's noreturn changes the function type. It leaves no Attr
+  // node, so remember where its name occurs in the expanded tokens.
+  struct NoreturnSite {
+    SourceLocation name, following, comma, brace;
+  };
+  std::vector<NoreturnSite> noreturn_tokens;
+  llvm::DenseMap<SourceLocation, SourceLocation> attribute_macros;
+  unsigned bracket_depth = 0;
+  size_t pending_sites = 0;
+  bool left_bracket = false, using_gnu = false;
+  // A comma between declarators need not be part of either AST range.
+  // Ignore parameter lists, attribute arguments and nested tag bodies.
+  struct Scope {
+    SourceLocation comma, brace;
+    unsigned parens = 0;
+  };
+  std::vector<Scope> scopes{Scope{}};
+  unsigned attribute_depth = 0;
+  unsigned name_depth = 0;
+  bool gnu_namespace = false, gnu_scope = false;
+  bool attribute_name = false;
   std::vector<FileID> project_files;
   llvm::DenseMap<FileID, std::vector<SourceRange>> skipped_ranges;
 
@@ -73,6 +94,7 @@ public:
     // on the type without its source location. Keep just macro tokens
     // from the expanded stream, including those inside type operands.
     pp.setTokenWatcher([this](const Token &token) {
+      attribute_token(token);
       auto loc = token.getLocation();
       if (loc.isMacroID() && !token.isAnnotation() && !skip_location(loc)) {
         macro_tokens.push_back(loc);
@@ -80,6 +102,71 @@ public:
       }
     });
   }
+
+  // At depth two in __attribute__((cold, noreturn)), a name after
+  // the opening parenthesis or a comma starts a new attribute. Ignore
+  // arguments such as the identifier in aligned(noreturn).
+  void attribute_token(const Token &token) {
+    auto name = token.is(tok::identifier) ? token.getIdentifierInfo()->getName() : StringRef();
+    if (token.is(tok::l_brace))
+      scopes.push_back({{}, token.getLocation()});
+    else if (token.is(tok::r_brace) && scopes.size() > 1)
+      scopes.pop_back();
+    auto &scope = scopes.back();
+    if (token.is(tok::l_paren))
+      ++scope.parens;
+    else if (token.is(tok::r_paren) && scope.parens)
+      --scope.parens;
+    else if (token.is(tok::comma) && !scope.parens && !bracket_depth)
+      scope.comma = token.getLocation();
+
+    // In [[gnu::noreturn]] void stop(), the declaration range starts
+    // at void. Keep the token after the last adjacent attribute list.
+    if (token.is(tok::l_square)) {
+      if (bracket_depth)
+        ++bracket_depth;
+      else if (left_bracket)
+        bracket_depth = 2;
+    } else if (bracket_depth) {
+      if (token.is(tok::r_square) && !--bracket_depth)
+        using_gnu = false;
+      if (gnu_namespace && token.is(tok::colon))
+        using_gnu = true;
+    } else if (pending_sites) {
+      while (pending_sites)
+        noreturn_tokens[noreturn_tokens.size() - pending_sites--].following = token.getLocation();
+    }
+    left_bracket = token.is(tok::l_square);
+    if ((attribute_name || (name_depth == 1 && attribute_depth == 1) ||
+         (bracket_depth == 2 && (gnu_scope || using_gnu) && !scope.parens)) &&
+        (name == "noreturn" || name == "__noreturn__")) {
+      noreturn_tokens.push_back({token.getLocation(), {}, scope.comma, scope.brace});
+      if (bracket_depth)
+        ++pending_sites;
+    }
+    gnu_scope = gnu_namespace && token.is(tok::coloncolon);
+    gnu_namespace = name == "gnu" || name == "__gnu__";
+    attribute_name = false;
+    if (token.isOneOf(tok::kw___attribute, tok::kw___declspec)) {
+      if (token.getLocation().isMacroID()) {
+        auto range = sm.getExpansionRange(token.getLocation());
+        attribute_macros[range.getBegin()] = range.getEnd();
+      }
+      name_depth = token.is(tok::kw___attribute) ? 2 : 1;
+      attribute_depth = 0;
+    } else if (name_depth) {
+      if (token.is(tok::l_paren))
+        attribute_name = ++attribute_depth == name_depth;
+      else if (token.is(tok::comma))
+        attribute_name = attribute_depth == name_depth;
+      else if (token.is(tok::r_paren) && attribute_depth && !--attribute_depth)
+        name_depth = 0;
+    }
+  }
+
+  SourceLocation attribute_macro_end(SourceLocation begin) const { return attribute_macros.lookup(begin); }
+
+  llvm::ArrayRef<NoreturnSite> noreturn_sites() const { return noreturn_tokens; }
 
   bool skip_location(SourceLocation loc) {
     return loc.isInvalid() || sm.isWrittenInBuiltinFile(loc) || sm.isWrittenInCommandLineFile(loc) ||

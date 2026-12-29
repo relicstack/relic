@@ -1043,6 +1043,7 @@ compilation_nodes(unit, node) :-
 // declaration, type, or statement - `__attribute__((...))` or `[[...]]`. name is the
 // attribute name. text is the available source range. It can be empty for
 // macro expansions or just the keyword for an alignment specifier.
+// GNU noreturn and __noreturn__ both have the name "noreturn".
 //   e.g. `__attribute__((packed)) struct S {...}` -> (a1, <struct S type>, "packed", "packed")
 //        `int x __attribute__((aligned(16)))`      -> (a2, <x>, "aligned", "aligned(16)")
 //        `[[fallthrough]];`                         -> (a3, <stmt>, "fallthrough", "fallthrough")
@@ -1050,7 +1051,8 @@ compilation_nodes(unit, node) :-
 //   attr_id   : join attribute_args(attr_id, ...) for its split arguments
 //               and attribute_arg_labels for written labels. Join
 //               attribute_arg_names, attribute_arg_constants,
-//               attribute_arg_types or attribute_arg_exprs for resolved values
+//               attribute_arg_types or attribute_arg_exprs for resolved values.
+//               Join get_location(attr_id, ...) for the written span.
 //   entity_id : join functions / variables / func_params / fields / enum_constants,
 //               user_types (a type id), or stmts (a statement node) for the
 //               attributed entity
