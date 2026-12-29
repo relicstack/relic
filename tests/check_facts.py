@@ -2595,7 +2595,7 @@ int b = S<2>::value;
             (15, "THREE", [("1", "1"), ("2", "2"), ("", "")]),
             (16, "THREE", [("", ""), ("", ""), ("", "")]),
             (17, "IGNORE", [("", "")]),
-            (18, "EMPTY", []),
+            # IGNORE never substitutes its argument, so EMPTY does not expand.
             (18, "IGNORE", [("EMPTY", "")]),
             (19, "OPTIONAL", [("1", "1"), ("", "")]),
             (20, "OPTIONAL", [("1", "1"), ("", "")]),
@@ -2628,6 +2628,73 @@ int b = S<2>::value;
                 [((line, name), pos, pair[phase]) for line, name, args in calls
                  for pos, pair in enumerate(args)],
             )
+
+    def test_macro_argument_side_effects(self):
+        self.source.write_text("""\
+#define STR(x) #x
+#define CAT(x) v ## x
+#define DROP(x) 1
+#define BAD(x,y) (x + y)
+#define NUM __COUNTER__
+#define BOTH(x) int n ## x = (x) + (x)
+const char *name = STR(NUM);
+int CAT(NUM);
+int ignored = DROP(BAD(1));
+int count = __COUNTER__;
+BOTH(NUM);
+int last = __COUNTER__;
+""")
+        self.extract()
+        uses = {node: name for node, name, _, kind in self.rows("macro_uses") if kind == "expansion"}
+        self.assertCountEqual(uses.values(), ["STR", "CAT", "DROP", "BOTH", "NUM"])
+        self.assertCountEqual([(uses[u], text) for u, _, text in self.rows("macro_args_post")],
+                              [("STR", ""), ("CAT", ""), ("DROP", ""), ("BOTH", "1")])
+        names = {v: n for v, n, *_ in self.rows("variables")}
+        values = {e: text for e, text, _ in self.rows("const_values")}
+        init = {names[v]: values[e] for v, e, _ in self.rows("var_inits") if e in values}
+        self.assertEqual((init["count"], init["nNUM"], init["last"]), ("0", "2", "2"))
+
+    def test_macro_argument_order(self):
+        self.source.write_text("""\
+#define REVERSE(x,y) (10*(y)+(x))
+#define EMPTY
+#define OPTIONAL(x, ...) (__VA_OPT__((x) +) 0)
+#define FORWARD(x,...) ((x) + __VA_OPT__(__VA_ARGS__ +) 0)
+int rev = REVERSE(__COUNTER__, __COUNTER__);
+int none = OPTIONAL(__COUNTER__);
+int empty = OPTIONAL(__COUNTER__, EMPTY);
+int present = OPTIONAL(__COUNTER__, __COUNTER__);
+int more = FORWARD(__COUNTER__, __COUNTER__);
+int last = __COUNTER__;
+""")
+        self.extract(self.command("-std=gnu23"))
+        names = {v: n for v, n, *_ in self.rows("variables")}
+        values = {e: text for e, text, _ in self.rows("const_values")}
+        self.assertEqual({names[v]: values[e] for v, e, _ in self.rows("var_inits")},
+                         {"rev": "1", "none": "0", "empty": "0", "present": "3", "more": "9", "last": "6"})
+
+    def test_macro_argument_rescan(self):
+        self.source.write_text("""\
+#define FORWARD(x,...) sink(x, ## __VA_ARGS__)
+#define VALUE __COUNTER__
+#define ONLY(...) (0 __VA_OPT__(+1))
+#define EMPTY(...) __VA_OPT__()
+void sink(int, int);
+EMPTY(VALUE)
+void run(void) { FORWARD(VALUE, VALUE); }
+int present = ONLY(VALUE);
+int last = __COUNTER__;
+""")
+        self.extract(self.command("-std=gnu23"))
+        names = {node: name for node, name, _, kind in self.rows("macro_uses") if kind == "expansion"}
+        self.assertCountEqual([(names[u], names[p]) for u, p in self.rows("macro_parents")],
+                              [("VALUE", "FORWARD"), ("VALUE", "FORWARD"), ("VALUE", "ONLY")])
+        self.assertCountEqual([(names[u], pos, text) for u, pos, text in self.rows("macro_args_post")],
+                              [("EMPTY", "0", ""), ("FORWARD", "0", "0"),
+                               ("FORWARD", "1", ""), ("ONLY", "0", "2")])
+        values = {e: text for e, text, _ in self.rows("const_values")}
+        self.assertCountEqual([(i, values[e]) for _, i, e, _ in self.rows("call_args")],
+                              [("0", "0"), ("1", "1")])
 
     def test_nested_macro_tokens(self):
         self.source.write_text("""\

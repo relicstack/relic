@@ -1257,8 +1257,9 @@ compilation_nodes(unit, node) :-
 //        (<INNER>, <OUTER>), (<NUM>, <OUTER>)
 //   The first comes from the replacement list. The second comes from
 //   expanding the argument. Two calls in one list can share a location.
-//   Relic expands arguments for macro_args_post even when the replacement
-//   list ignores or stringifies them. These uses also have parent rows.
+//   In STR(NUM) with STR(x) defined as #x, NUM is only text. It has
+//   no expansion or parent row. A macro expanded when Clang rescans
+//   the replacement list still has a parent.
 // joins:
 //   use_id    : join macro_uses(use_id, name, _, "expansion") for the child
 //   parent_id : join macro_uses(parent_id, ...) for the parent, or
@@ -1283,6 +1284,10 @@ compilation_nodes(unit, node) :-
 // macro_args_post(use_id, position, text): the same argument after its own macros are
 // expanded. Tokens are joined with spaces. An empty expansion has text "",
 // whether the argument was empty or a macro expanded to nothing.
+// Text is also "" if Clang did not pre-expand the argument, as in #x.
+// Testing __VA_OPT__ can expand the variadic argument without substituting
+// it. GNU comma pasting can instead expand it later during the rescan.
+// Join macro_args_pre for the original spelling.
 //   e.g. `#define TWO 2` then `SQ(TWO)` -> (<use>, 0, "2")   [`macro_args_pre` has "TWO"]
 // joins:
 //   use_id : join macro_uses(use_id, ...) for the expansion
