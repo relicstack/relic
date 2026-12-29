@@ -22,6 +22,7 @@
 !tests/cpp/extractor/**/*.cpp
 !tests/cpp/extractor/**/*.h
 !tests/cpp/extractor/**/*.dl
+!tests/cpp/extractor/**/*.rsp
 !tests/cpp/schema/*.c
 !tests/cpp/schema/*.cpp
 !queries/LICENSE

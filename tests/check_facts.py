@@ -1246,16 +1246,26 @@ int x __attribute__((section("a  b")));
     def test_response_database_search(self):
         self.load_fixture("response_files")
         db = self.root / "compile_commands.json"
-        db.write_text(json.dumps([self.command("@flags.rsp")]))
+        original = self.command("@flags.rsp")
+        expanded = self.command("-DFLAG=1", "-DOTHER=2")
+        db.write_text(json.dumps([original]))
         sub = self.root / "sub"
         sub.mkdir()
         extractor = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
-        for options in ([], ["-p", sub], ["-p", db], ["--p=" + str(self.root)]):
+        searches = ([], ["-p", sub], ["-p", db], ["--p=" + str(self.root)])
+        for index, options in enumerate(searches):
             with self.subTest(options=options):
+                # Each search must produce its own facts, even if a previous one succeeded.
+                work = sub / str(index)
+                work.mkdir()
+                self.db = work / "facts"
                 subprocess.run([extractor, *options, self.source, "--project-root", self.root],
-                               cwd=sub, timeout=30, check=True, capture_output=True)
-                lines = (sub / "facts/compilation_original_args.facts").read_text().splitlines()
-                self.assertEqual(lines[1].split("\t")[2], "@flags.rsp")
+                               cwd=work, timeout=30, check=True, capture_output=True)
+                self.assertEqual([arg for _, _, arg in self.rows("compilation_original_args")],
+                                 original["arguments"])
+                self.assertEqual([arg for _, _, arg in self.rows("compilation_args")],
+                                 expanded["arguments"])
+                self.assertEqual([name for _, name, *_ in self.rows("variables")], ["enabled"])
 
     def test_empty_header_identity(self):
         self.load_fixture("include_files")
