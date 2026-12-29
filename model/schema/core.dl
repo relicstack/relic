@@ -12,6 +12,15 @@
 .decl extractor_builds(name:symbol, sha256:symbol, frontend:symbol)
 .input extractor_builds
 
+// project_roots(folder_id): the directory passed to --project-root.
+//   For /src/lib/unit.c the root can be /src even when the compiler
+//   ran in /build. A direct extractor run without a root has no row.
+// joins:
+//   folder_id : join folders for the absolute path. Follow folder_parents
+//               from a file's directory to check whether it reaches this root.
+.decl project_roots(folder_id:Id)
+.input project_roots
+
 // A source file.
 .decl files(file_id:Id, name:symbol)
 .input files

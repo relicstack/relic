@@ -47,7 +47,8 @@
   X(decl_site_specifiers)                                                     \
   X(type_trait_operands)                                                      \
   X(generic_selections) X(generic_associations)                               \
-  X(extractor_builds)
+  X(extractor_builds)                                                         \
+  X(project_roots)
 
 enum class Rel {
 #define X(name) name,

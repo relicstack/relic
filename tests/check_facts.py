@@ -1342,6 +1342,11 @@ int x __attribute__((section("a  b")));
         self.assertCountEqual(dict(self.rows("folders")).values(),
                               [str(self.root), str(self.root / "src"), str(self.root / "src/net")])
         self.assertEqual(len(self.rows("folder_parents")), 2)
+        (root,), = self.rows("project_roots")
+        (header,) = [f for f, path in self.rows("files") if path.endswith("/core.h")]
+        parents = dict(self.rows("folder_parents"))
+        folder = dict(self.rows("file_folders"))[header]
+        self.assertEqual(parents[parents[folder]], root)
 
     def test_macro_token_spellings(self):
         self.load_fixture("macro_spellings")
@@ -1579,6 +1584,25 @@ int choose(const int x, int *p) {
         self.assertEqual((name, actual), (binary.name, digest))
         self.assertIn("clang version", frontend.lower())
         self.assertFalse(self.rows("variables"))
+
+    def test_project_root(self):
+        self.source.write_bytes(b"")
+        self.extract(self.command(directory=self.root / "missing"))
+        (root,), = self.rows("project_roots")
+        self.assertEqual(dict(self.rows("folders"))[root], str(self.root))
+        self.assertFalse(self.rows("locations"))
+
+    def test_relative_project_root(self):
+        self.source.write_text("int flag;\n")
+        extractor = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
+        self.db = self.root / "facts"
+        for options in (["--project-root", "./"], ["--project-root", "."], ["--project-root", "sub/.."], []):
+            subprocess.run([extractor, self.source, *options, "--"], cwd=self.root,
+                           timeout=30, check=True, capture_output=True)
+            roots = self.rows("project_roots")
+            self.assertEqual([dict(self.rows("folders"))[d] for d, in roots],
+                             [str(self.root)] if options else [])
+            self.assertEqual([name for _, name, *_ in self.rows("variables")], ["flag"])
 
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
@@ -2379,7 +2403,7 @@ int skipped;
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
                          {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
-                          "file_folders", "diagnostics", "extractor_builds"})
+                          "file_folders", "diagnostics", "extractor_builds", "project_roots"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")

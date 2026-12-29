@@ -251,6 +251,11 @@ int main(int argc, const char **argv) {
     }
   }
 
+  // Resolve the root before Clang changes to a command's directory.
+  // The visitor and the folder facts must use the same path.
+  if (!ProjectRoot.empty())
+    ProjectRoot = std::filesystem::absolute(ProjectRoot.getValue()).lexically_normal().string();
+
   // Absolute so facts land next to our startup dir even though ClangTool
   // chdir's into each compile entry's own directory while extracting.
   FactWriter writer(std::filesystem::absolute("facts").string(), ProjectRoot.getValue());
