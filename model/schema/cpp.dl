@@ -437,8 +437,22 @@ compilation_nodes(unit, node) :-
 .decl member_refs(expr_id:Id, member_id:Id, enc_func_id:Id)
 .input member_refs
 
+// offset_fields(expr_id, position, field_id, site_id): a named field in
+// an offsetof designator. Positions count written fields from zero.
+// Array indexes are expression children. A field in an index such as
+// rows[p->index] is a member_refs access, not an offset_fields step.
+//   e.g. offsetof(struct S, rows[2].id) -> (e, 0, <rows>, s1), (e, 1, <id>, s2)
+// joins:
+//   expr_id  : join exprs for the OffsetOfExpr and its enclosing function
+//   field_id : join fields for the field declaration
+//   site_id  : join get_location for the field name or its macro expansion
+.decl offset_fields(expr_id:Id, position:number, field_id:Id, site_id:Id)
+.input offset_fields
+
 // subscript_refs(ase_id, array_id, index_id, enc_func_id): expression `ase_id` is an
 // array subscript `array[index]`, occurring inside function `enc_func_id`.
+// Parentheses and pointer casts keep the base variable. An expression
+// such as (arr + 1)[i] computes a new base and has no row here.
 //   e.g. the `arr[i]` -> (<arr[i] expr_id>, <arr var_id>, <i expr_id>, <enclosing fn>)
 // joins:
 //   ase_id      : join get_location / expr_text / exprs for the `a[i]`

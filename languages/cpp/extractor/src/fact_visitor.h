@@ -1176,10 +1176,41 @@ public:
     return true;
   }
 
+  // In offsetof(struct S, rows[i].id), rows and id name fields
+  // without reading them. The index i is a normal expression child.
+  bool VisitOffsetOfExpr(OffsetOfExpr *expr) {
+    unsigned position = 0;
+    for (unsigned i = 0; i < expr->getNumComponents(); ++i) {
+      const auto &part = expr->getComponent(i);
+      if (part.getKind() != OffsetOfNode::Field || !part.getField()->getDeclName())
+        continue;
+      auto field = usr_id(part.getField());
+      if (field && part.getEndLoc().isValid()) {
+        auto site = node_id(&part);
+        tracer.emit_location(site, SourceRange(part.getEndLoc()));
+        writer.row(Rel::offset_fields, node_id(expr), position, field, site);
+      }
+      ++position;
+    }
+    return true;
+  }
+
   bool VisitArraySubscriptExpr(ArraySubscriptExpr *ase) {
-    // The base is the array variable being indexed (arr in arr[i]).
-    DeclRefExpr *base = dyn_cast<DeclRefExpr>(ase->getBase()->IgnoreImpCasts());
-    if (!base)
+    // In ((char *)p)[i] the cast changes the stride, but p still
+    // supplies the base. Keep the written casts in expr_child. Only
+    // follow conversions between pointers or arrays, so an address
+    // computed from an integer does not name an array variable.
+    Expr *array = ase->getBase()->IgnoreParenImpCasts();
+    while (auto *cast = dyn_cast<ExplicitCastExpr>(array)) {
+      auto source = cast->getSubExpr()->getType();
+      auto target = cast->getType();
+      if ((!source->isPointerType() && !source->isArrayType()) ||
+          (!target->isPointerType() && !target->isArrayType()))
+        return true;
+      array = cast->getSubExpr()->IgnoreParenImpCasts();
+    }
+    auto *base = dyn_cast<DeclRefExpr>(array);
+    if (!base || isa<FunctionDecl, EnumConstantDecl>(base->getDecl()))
       return true;
     uint32_t array_id = usr_id(base->getDecl());
     if (!array_id) {
@@ -2465,6 +2496,17 @@ private:
 
     bool VisitInitListExpr(const InitListExpr *list) override {
       add_init_fields(list->getType());
+      return true;
+    }
+
+    // Two union members can have the same offset. A different -D
+    // selection must still keep the two field references separate.
+    bool VisitOffsetOfExpr(const OffsetOfExpr *expr) override {
+      for (unsigned i = 0; i < expr->getNumComponents(); ++i) {
+        const auto &part = expr->getComponent(i);
+        if (part.getKind() == OffsetOfNode::Field)
+          sites.AddInteger(visitor.usr_id(part.getField()));
+      }
       return true;
     }
 
