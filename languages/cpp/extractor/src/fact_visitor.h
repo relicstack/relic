@@ -9,6 +9,7 @@
 #include "clang/AST/ODRHash.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Analysis/CFG.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
@@ -94,6 +95,26 @@ public:
     return r;
   }
 
+  // A builtin such as __builtin_abs has no written declaration. A header
+  // outside the project can also supply the only declaration of a function.
+  // Record its name and return type at a use, even if the use only takes
+  // its address. Only a visited declaration contributes a func_decls row.
+  void emit_function(uint32_t func_id, const FunctionDecl *fd) {
+    if (!emitted_functions.insert(fd).second)
+      return;
+    writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
+    if (unsigned builtin = fd->getBuiltinID()) {
+      writer.row(Rel::builtin_functions, func_id);
+      // __builtin_elementwise_abs has a placeholder void result. Its
+      // calls can return int or long in the same file. Use expr_types
+      // for those calls instead of assigning void to the function.
+      if (fd->isImplicit() && ctx.BuiltinInfo.hasCustomTypechecking(builtin))
+        return;
+    }
+    if (auto ret = emit_type(fd->getReturnType()))
+      writer.row(Rel::func_ret, func_id, ret);
+  }
+
   bool VisitFunctionDecl(FunctionDecl *fd) {
     uint32_t func_id = usr_id(fd);
     if (!func_id) {
@@ -105,16 +126,9 @@ public:
     if (fd->isThisDeclarationADefinition())
       emit_location(func_id, fd);
 
-    // Emit the function's return type
-    auto ret_tid = type_id(fd->getReturnType());
-    emit_type(fd->getReturnType());
-    emit_written_type(func_id, fd->getReturnType());
-    writer.row(Rel::func_ret, func_id, ret_tid);
-
     // Record the function itself, attributes (e.g. noreturn), and any comment binding.
-    writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
-    if (fd->getBuiltinID())
-      writer.row(Rel::builtin_functions, func_id);
+    emit_function(func_id, fd);
+    emit_written_type(func_id, fd->getReturnType());
     emit_attributes(func_id, fd);
     emit_comment_binding(func_id, fd);
 
@@ -481,7 +495,7 @@ public:
     emit_expr_text(call_id, ce);
     if (callee) {
       writer.row(Rel::calls, call_id, caller_id, callee_id, call_kind(ce));
-      writer.row(Rel::functions, callee_id, callee->getNameAsString(), func_kind(callee), callee->isVariadic() ? 1 : 0);
+      emit_function(callee_id, callee);
     } else {
       // Indirect call (function pointer / vtable), no statically-known callee.
       // We record it with a null callee (0) with the pointer expression it goes
@@ -522,11 +536,7 @@ public:
       emit_expr_text(ref_id, dre);
       uint32_t enclosing_func = enc_func();
       writer.row(Rel::decl_refs_func, ref_id, func_id, enclosing_func);
-      // the function may be declared only in a header, so record its name
-      // here so a reference to it still has a name/type.
-      writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
-      if (fd->getBuiltinID())
-        writer.row(Rel::builtin_functions, func_id);
+      emit_function(func_id, fd);
       return true;
     }
 
@@ -1713,6 +1723,7 @@ private:
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
   std::unordered_map<const void *, uint32_t> node_ids;
+  llvm::SmallPtrSet<const FunctionDecl *, 32> emitted_functions;
   llvm::SmallPtrSet<const EnumDecl *, 8> referenced_enums;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
   std::unordered_map<const Type *, std::string> enum_suffixes;
