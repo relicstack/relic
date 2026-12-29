@@ -2,6 +2,7 @@
 #pragma once
 
 #include "fact_writer.h"
+#include "pp_tracer.h"
 #include "util.h"
 
 #include "clang/AST/ASTContext.h"
@@ -30,7 +31,7 @@ using namespace clang;
 
 class FactVisitor : public RecursiveASTVisitor<FactVisitor> {
 public:
-  FactVisitor(ASTContext &ctx, FactWriter &writer) : ctx(ctx), writer(writer) {}
+  FactVisitor(ASTContext &ctx, FactWriter &writer, PPTracer &tracer) : ctx(ctx), tracer(tracer), writer(writer) {}
 
   bool TraverseDecl(Decl *d) {
     if (!d)
@@ -536,7 +537,32 @@ public:
     return true;
   }
 
+  // In INC(1) + INC(2) the first token comes from INC, but the
+  // addition belongs to the code that supplied the plus sign.
+  uint32_t generating_macro(const Stmt *stmt) const {
+    // A conversion has no written operator of its own. For example,
+    // converting ADD(ONE, 2) to long belongs with the sum, not ONE.
+    if (auto *cast = dyn_cast<ImplicitCastExpr>(stmt))
+      return generating_macro(cast->getSubExpr());
+    if (auto *constant = dyn_cast<ConstantExpr>(stmt))
+      return generating_macro(constant->getSubExpr());
+    if (auto *member = dyn_cast<MemberExpr>(stmt); member && member->getOperatorLoc().isValid())
+      return tracer.expansion_id(member->getOperatorLoc());
+    // For CALL(f) defined as f(), the callee can be a macro argument.
+    // The closing delimiter identifies the invocation supplying the call.
+    if (auto *call = dyn_cast<CallExpr>(stmt))
+      return tracer.expansion_id(call->getRParenLoc());
+    if (auto *subscript = dyn_cast<ArraySubscriptExpr>(stmt))
+      return tracer.expansion_id(subscript->getRBracketLoc());
+    if (auto *conditional = dyn_cast<AbstractConditionalOperator>(stmt))
+      return tracer.expansion_id(conditional->getQuestionLoc());
+    auto *expr = dyn_cast<Expr>(stmt);
+    return tracer.expansion_id(expr ? expr->getExprLoc() : stmt->getBeginLoc());
+  }
+
   bool VisitStmt(Stmt *s) {
+    if (auto use = generating_macro(s))
+      writer.row(Rel::macro_generated_by, node_id(s), use);
     // A node whose location is a macro expansion was produced by a macro; link it to
     // the innermost macro by name.
     if (s->getBeginLoc().isMacroID()) {
@@ -1758,6 +1784,9 @@ private:
     }
 
     bool VisitStmt(const Stmt *stmt) override {
+      // Two commands can expand different macros to the same value.
+      if (auto use = visitor.generating_macro(stmt))
+        sites.AddInteger(use);
       add_span(stmt->getSourceRange());
       return true;
     }
@@ -1940,6 +1969,7 @@ private:
   }
 
   ASTContext &ctx;
+  PPTracer &tracer;
   FactWriter &writer;
   const FunctionDecl *current_function = nullptr;
   const Stmt *current_block = nullptr;

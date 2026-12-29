@@ -994,13 +994,27 @@ compilation_nodes(unit, node) :-
 .decl macro_undefs(undef_id:Id, name:symbol, macro_id:Id)
 .input macro_undefs
 
+// macro_generated_by(node_id, use_id): the expansion that supplied
+// the expression's main token or the first token of a statement.
+//   e.g. `#define PAIR INC(1) + INC(2)` -> the outer + belongs to PAIR.
+//   The two inner additions belong to different INC invocations, even
+//   when their locations coincide. An argument in ID(NUM) comes from NUM.
+//   Calls and subscripts use the closing delimiter. A conditional uses ?.
+// joins:
+//   node_id : join exprs or stmts for the generated node
+//   use_id  : join macro_uses(use_id, name, _, "expansion") for the exact
+//             invocation or macro_parents for its enclosing expansion
+.decl macro_generated_by(node_id:Id, use_id:Id)
+.input macro_generated_by
+
 // macro_generated(node_id, name): an expression or statement whose tokens were produced
-// by a macro expansion. name is the innermost macro that produced the node.
+// by a macro expansion. name identifies the macro at the first token.
+// Use macro_generated_by to distinguish invocations and operator tokens.
 //   e.g. in `int y = SQ(3);`, the `(3)*(3)` subexpressions -> (<node>, "SQ")
 // joins:
 //   node_id : join exprs or stmts for the generated node, get_location for its
 //             span
-//   name    : join macros(name, ...) for the producing macro's definition
+//   name    : join macros(_, name, _, _) for definitions with this name
 .decl macro_generated(node_id:Id, name:symbol)
 .input macro_generated
 

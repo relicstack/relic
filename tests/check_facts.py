@@ -872,6 +872,86 @@ Count size(int) __attribute__((noreturn));
             arm = edges[op, "2"]
             self.assertEqual(arm if arm == use else edges[arm, "0"], use)
 
+    def test_macro_bindings(self):
+        self.load_fixture("macro_bindings")
+        self.extract()
+        names = {u: n for u, n, _, k in self.rows("macro_uses") if k == "expansion"}
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        generated = dict(self.rows("macro_generated_by"))
+        adds = [(lines[e], generated.get(e)) for e, k, _ in self.rows("exprs") if k == "Add"]
+        self.assertCountEqual([(line, names.get(u)) for line, u in adds],
+                              [(4, "PAIR"), (5, "TWICE"), (6, None)] +
+                              [(line, "INC") for line in (4, 5, 6) for _ in range(2)])
+        self.assertEqual(len({u for _, u in adds if u}), 8)
+        parents = dict(self.rows("macro_parents"))
+        for line, u in adds:
+            if names.get(u) == "INC" and line != 6:
+                self.assertEqual(names[parents[u]], "PAIR" if line == 4 else "TWICE")
+
+    def test_macro_bindings_by_command(self):
+        self.source.write_text("""\
+#define ONE 1
+#define OTHER 1
+#define ID(x) x
+int v = ID(SELECT);
+""")
+        self.extract(self.command("-DSELECT=ONE"), self.command("-DSELECT=OTHER"))
+        members = set(self.membership())
+        names = {u: name for u, name, _, _ in self.rows("macro_uses")}
+        generated = dict(self.rows("macro_generated_by"))
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag.startswith("-DSELECT="):
+                (e,) = [node for node, k, _ in self.rows("exprs")
+                        if k == "IntegerLiteral" and (unit, node) in members]
+                self.assertEqual(names[generated[e]], flag.split("=")[1])
+                self.assertIn((unit, generated[e]), members)
+
+    def test_macro_operator_bindings(self):
+        self.source.write_text("""\
+#define FLAG 1
+#define PICK(c) c ? 2 : 3
+#define BUF storage
+#define AT(b,i) b[i]
+#define FN test
+#define CALL(f) f()
+int test(void);
+int storage[1];
+int f(void) { return PICK(FLAG) + AT(BUF, 0) + CALL(FN); }
+#define ID(x) x
+#define WRAP(x) x
+int v = WRAP(ID(1 + 2));
+#define CAT(a,b) a##b
+int w = ID(CAT(1,2));
+#define FORWARD(x) ID(x)
+int z = FORWARD(2 + 3);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        exprs = {e: k for e, k, _ in self.rows("exprs")}
+        pairs = [(exprs[e], names[u]) for e, u in self.rows("macro_generated_by") if e in exprs]
+        self.assertIn(("ConditionalOperator", "PICK"), pairs)
+        self.assertIn(("CallExpr", "CALL"), pairs)
+        self.assertIn(("ArraySubscriptExpr", "AT"), pairs)
+        self.assertIn(("IntegerLiteral", "CAT"), pairs)
+        self.assertEqual([name for k, name in pairs if k == "Add"], ["ID", "ID"])
+
+    def test_generated_conversion_and_member(self):
+        self.source.write_text("""\
+#define ONE 1
+#define ADD(a,b) a + b
+long v = ADD(ONE, 2);
+#define NAME field
+#define GET(p,f) p->f
+struct S { int field; };
+int read(struct S *p) {return GET(p, NAME);}
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        generated = dict(self.rows("macro_generated_by"))
+        self.assertCountEqual([(kind, names[generated[e]]) for e, kind, f in self.rows("exprs")
+                               if kind == "MemberExpr" or (kind == "ImplicitCastExpr" and f == "0")],
+                              [("MemberExpr", "GET"), ("ImplicitCastExpr", "ADD")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
