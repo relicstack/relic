@@ -33,6 +33,52 @@ class FactVisitor : public RecursiveASTVisitor<FactVisitor> {
 public:
   FactVisitor(ASTContext &ctx, FactWriter &writer, PPTracer &tracer) : ctx(ctx), tracer(tracer), writer(writer) {}
 
+  // A tag inside a typedef or callback parameter can be a sibling
+  // of the declarator in the AST. Index the written type before emitting
+  // sites, since the tag can be visited before its owning declarator.
+  class TagScopes : public DynamicRecursiveASTVisitor {
+    SourceManager &sm;
+
+  public:
+    explicit TagScopes(SourceManager &sm) : sm(sm) {}
+    std::unordered_map<const TagDecl *, const char *> scopes;
+    std::unordered_set<const TagDecl *> declarations;
+
+    bool TraverseDecl(Decl *decl) override {
+      if (!decl || !in_project(decl->getLocation(), sm))
+        return true;
+      if (auto *tag = dyn_cast<TagDecl>(decl))
+        declarations.insert(tag);
+      auto *previous = owner;
+      if (isa<TypedefNameDecl>(decl))
+        owner = "Typedef";
+      else if (isa<ParmVarDecl>(decl))
+        owner = "Prototype";
+      else if (isa<TagDecl>(decl))
+        owner = nullptr;
+      bool ok = DynamicRecursiveASTVisitor::TraverseDecl(decl);
+      owner = previous;
+      return ok;
+    }
+
+    bool VisitTypeLoc(TypeLoc loc) override {
+      // The tag can be inside an expression in the type, as in
+      // typedef int A[sizeof(struct T { int n; })].
+      if (owner)
+        if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned())
+          scopes[tag.getDecl()] = owner;
+      return true;
+    }
+
+  private:
+    const char *owner = nullptr;
+  };
+
+  void extract(TranslationUnitDecl *unit) {
+    tags.TraverseDecl(unit);
+    TraverseDecl(unit);
+  }
+
   bool TraverseDecl(Decl *d) {
     if (!d)
       return RecursiveASTVisitor::TraverseDecl(d);
@@ -323,6 +369,37 @@ public:
     return true;
   }
 
+  // In C a tag declared inside a record can be visible outside it.
+  // Use the lexical context to answer where the declaration was written.
+  static const char *type_scope(const Decl *decl) {
+    auto *scope = decl->getLexicalDeclContext();
+    if (scope->isRecord())
+      return "Record";
+    if (scope->isFunctionOrMethod())
+      return "Function";
+    if (scope->isFileContext())
+      return "File";
+    return "Other";
+  }
+
+  bool VisitTagDecl(TagDecl *decl) {
+    if (decl->isImplicit() || decl->isInvalidDecl() || decl->getLocation().isInvalid())
+      return true;
+    auto found = tags.scopes.find(decl);
+    emit_tag_site(decl, found == tags.scopes.end() ? type_scope(decl) : found->second);
+    return true;
+  }
+
+  void emit_tag_site(TagDecl *decl, const char *scope) {
+    auto type = emit_type(ctx.getCanonicalTagType(decl));
+    if (!type)
+      return;
+    auto site = node_id(decl);
+    writer.row(Rel::tag_decls, site, type, decl->getNameAsString(), decl->isThisDeclarationADefinition());
+    writer.row(Rel::type_decl_scopes, site, scope);
+    emit_location(site, decl);
+  }
+
   bool VisitRecordDecl(RecordDecl *rd) {
     if (!rd->isCompleteDefinition() || rd->isInvalidDecl())
       return true;
@@ -514,6 +591,7 @@ public:
     if (!decl->isImplicit() && !decl->isInvalidDecl()) {
       uint32_t site = node_id(decl);
       emit_dimensions(site, decl->getTypeSourceInfo());
+      writer.row(Rel::type_decl_scopes, site, type_scope(decl));
       writer.row(Rel::typedef_decls, site, emit_alias(decl));
       emit_location(site, decl);
     }
@@ -535,6 +613,13 @@ public:
     uint32_t mention_id = writer.fresh_id();
     emit_location(mention_id, &tl);
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
+
+    // A type introduced only inside a prototype or sizeof may be
+    // absent from the declaration list. Visit its fields and nested
+    // tags too. An ordinary reference does not own its declaration.
+    if (auto tag = tl.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned())
+      if (tags.declarations.insert(tag.getDecl()).second)
+        TraverseDecl(tag.getDecl());
 
     if (auto type = tl.getAs<TypedefTypeLoc>())
       writer.row(Rel::typedef_uses, mention_id, emit_alias(type.getTypePtr()->getDecl()));
@@ -1957,6 +2042,10 @@ private:
     }
 
     bool VisitDecl(const Decl *decl) override {
+      if (auto *tag = dyn_cast<TagDecl>(decl)) {
+        auto it = visitor.tags.scopes.find(tag);
+        sites.AddString(it == visitor.tags.scopes.end() ? type_scope(tag) : it->second);
+      }
       add_span(decl->getSourceRange());
       if (auto *fd = dyn_cast<FunctionDecl>(decl))
         if (auto *alias = visitor.function_alias(fd))
@@ -2160,6 +2249,7 @@ private:
   ASTContext &ctx;
   PPTracer &tracer;
   FactWriter &writer;
+  TagScopes tags{ctx.getSourceManager()};
   const FunctionDecl *current_function = nullptr;
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;

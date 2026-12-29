@@ -73,7 +73,7 @@ public:
     // The AST can use a macro whose callback was delayed inside an argument.
     tracer.finish_expansions();
     tracer.index_macro_tokens();
-    visitor.TraverseDecl(ctx.getTranslationUnitDecl());
+    visitor.extract(ctx.getTranslationUnitDecl());
     CommandClock end;
     writer.ast_cpu += end.cpu - start.cpu;
     writer.ast_elapsed += end.elapsed - start.elapsed;
