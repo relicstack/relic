@@ -1,3 +1,5 @@
+// Test: Count distinct macro uses that contribute to each initializer.
+// Regression: Counting names merges both LIMIT expansions in the same expression.
 #include "schema/cpp.dl"
 
 // Count invocations per initializer, including repeated uses on one line.

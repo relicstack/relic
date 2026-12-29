@@ -1,3 +1,5 @@
+// Test: Keep runtime bounds inside pointer declarations and statement expressions.
+// Regression: Walking only the initializer misses count in the declared type.
 int count = 3;
 int cols = 4;
 

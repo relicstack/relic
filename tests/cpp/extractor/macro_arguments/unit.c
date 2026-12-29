@@ -1,3 +1,5 @@
+// Test: Keep empty macro arguments in their original positions.
+// Regression: An omitted argument shifts the following values to earlier slots.
 #define ZERO() 0
 #define IGNORE(a) 0
 #define SECOND(a, b) (b)

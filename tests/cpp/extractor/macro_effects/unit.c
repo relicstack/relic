@@ -1,3 +1,5 @@
+// Test: Track macros in operands, operators and type names to the initializer.
+// Regression: A macro inside a cast or sizeof disappears from its enclosing sum.
 #define LIMIT 8
 #define COUNT LIMIT
 #define PLUS +

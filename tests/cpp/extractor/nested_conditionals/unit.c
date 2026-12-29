@@ -1,3 +1,5 @@
+// Test: Record the selected arm separately at each nesting level.
+// Regression: An inner #else changes which outer branch appears active.
 #if 1
 #if 0
 #elif 0

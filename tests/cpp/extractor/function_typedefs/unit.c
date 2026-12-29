@@ -1,3 +1,5 @@
+// Test: Link functions declared through Handler and Callback to their typedefs.
+// Regression: A pointer or a return-type alias looks like a function typedef declaration.
 typedef int Count;
 typedef int Handler(int);
 typedef Handler Callback;

@@ -1,3 +1,5 @@
+// Test: Follow each typedef to its immediate alias in the correct scope.
+// Regression: Flattening aliases skips Size or binds Local to the outer Count.
 typedef int Count;
 typedef Count Size;
 typedef Size Length;

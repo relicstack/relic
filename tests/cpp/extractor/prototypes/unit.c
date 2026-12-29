@@ -1,3 +1,5 @@
+// Test: Distinguish f() from f(void) at each declaration in pre-C23 C.
+// Regression: A later prototype makes an earlier empty parameter list look explicit.
 int unspecified();
 int empty(void);
 int fixed(int);

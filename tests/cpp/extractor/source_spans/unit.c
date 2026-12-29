@@ -1,3 +1,5 @@
+// Test: Include the last character of literals, comments and continued tokens.
+// Regression: A span ends at the start of its final token or runs into the next one.
 #define NUMBER 456
 #define ID(x) (x)
 #define EMPTY

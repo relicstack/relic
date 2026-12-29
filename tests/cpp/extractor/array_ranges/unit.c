@@ -1,3 +1,5 @@
+// Test: Each index in [1 ... 3] shares one initializer and the next is 4.
+// Regression: Expanding the range creates three calls to next().
 static int calls;
 static int next(void) { return ++calls; }
 
