@@ -5,6 +5,7 @@
 
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Lex/Lexer.h"
 #include "llvm/ADT/SmallString.h"
 #include <array>
 #include <cstdint>
@@ -228,19 +229,42 @@ private:
 };
 
 // intern the file and write a `locations` row for `id` spanning begin..end.
-inline void emit_location(FactWriter &writer, SourceManager &sm, uint32_t id, SourceLocation begin,
-                          SourceLocation end) {
-  PresumedLoc b = sm.getPresumedLoc(begin);
+inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
+                          CharSourceRange range) {
+  PresumedLoc b = sm.getPresumedLoc(range.getBegin());
   if (b.isInvalid())
     return;
+
+  // Token ranges end at the first byte of the final token (the 1 in 123).
+  // Character ranges, such as comments, end just past the last byte.
+  // For a macro, measure the invocation in the file that contains the use.
+  SourceLocation end = range.getBegin();
+  if (range.getEnd().isValid()) {
+    auto expansion = sm.getExpansionRange(range);
+    end = expansion.getEnd();
+    if (expansion.isTokenRange()) {
+      if (unsigned length = Lexer::MeasureTokenLength(end, sm, lang))
+        end = end.getLocWithOffset(length - 1);
+    } else if (end != expansion.getBegin() && sm.getFileOffset(end) > 0) {
+      end = end.getLocWithOffset(-1);
+    }
+  }
   PresumedLoc e = sm.getPresumedLoc(end);
   // Absolute + normalized so a file has one identity regardless of how it was spelled.
-  llvm::SmallString<256> path(b.getFilename());
-  sm.getFileManager().makeAbsolutePath(path);
-  auto normalized = std::filesystem::path(std::string(path)).lexically_normal();
+  auto absolute = [&](const char *name) {
+    llvm::SmallString<256> path(name);
+    sm.getFileManager().makeAbsolutePath(path);
+    return std::filesystem::path(std::string(path)).lexically_normal();
+  };
+  auto normalized = absolute(b.getFilename());
+  // A locations row has only one file. Do not mix coordinates from two
+  // files when a declaration crosses an #include or a #line directive.
+  if (!e.isValid() ||
+      (llvm::StringRef(b.getFilename()) != e.getFilename() && normalized != absolute(e.getFilename())) ||
+      e.getLine() < b.getLine() || (e.getLine() == b.getLine() && e.getColumn() < b.getColumn()))
+    e = b;
   uint32_t file_id = writer.file_id(normalized);
-  writer.row(Rel::locations, id, file_id, b.getLine(), b.getColumn(), e.isValid() ? e.getLine() : b.getLine(),
-             e.isValid() ? e.getColumn() : b.getColumn());
+  writer.row(Rel::locations, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn());
 }
 
 // Key an event on its location and configuration-dependent fields.

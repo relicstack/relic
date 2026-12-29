@@ -764,7 +764,7 @@ private:
     uint32_t id = writer.fresh_id();
     writer.row(Rel::exprs, id, "InitListExpr", enc_func());
     writer.row(Rel::expr_types, id, emit_type(type), "prvalue", enc_func());
-    ::emit_location(writer, ctx.getSourceManager(), id, begin, end);
+    ::emit_location(writer, ctx.getSourceManager(), ctx.getLangOpts(), id, CharSourceRange::getTokenRange(begin, end));
     return id;
   }
 
@@ -1218,7 +1218,8 @@ private:
 
   // Record a node's source span under an already-known id (e.g. a usr).
   template <class Node> void emit_location(uint32_t id, const Node *n) {
-    ::emit_location(writer, ctx.getSourceManager(), id, n->getBeginLoc(), n->getEndLoc());
+    ::emit_location(writer, ctx.getSourceManager(), ctx.getLangOpts(), id,
+                    CharSourceRange::getTokenRange(n->getBeginLoc(), n->getEndLoc()));
   }
 
   // Used with expression node to mint an id, record its source span, and

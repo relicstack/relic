@@ -52,7 +52,9 @@ public:
            !in_project(loc, sm);
   }
 
-  void emit_location(uint32_t id, SourceRange r) { ::emit_location(writer, sm, id, r.getBegin(), r.getEnd()); }
+  void emit_location(uint32_t id, SourceRange r) {
+    ::emit_location(writer, sm, lang_opts, id, CharSourceRange::getTokenRange(r));
+  }
 
   static std::string macro_name(const Token &tok) {
     return tok.getIdentifierInfo() ? tok.getIdentifierInfo()->getName().str() : "";
@@ -110,11 +112,8 @@ public:
     }
     SourceLocation end = mi->getDefinitionEndLoc();
     // The last token can itself span a line continuation.
-    if (!mi->tokens().empty()) {
-      const Token &last = mi->tokens().back();
-      if (last.getLength())
-        end = last.getLocation().getLocWithOffset(last.getLength() - 1);
-    }
+    if (!mi->tokens().empty())
+      end = mi->tokens().back().getLocation();
     emit_location(mid, SourceRange(begin, end));
     writer.row(Rel::macros, mid, name, kind, flatten_ws(body));
   }
@@ -466,7 +465,7 @@ public:
     if (!id)
       return false;
     std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getCharRange(r), sm, lang_opts));
-    emit_location(writer, sm, id, r.getBegin(), r.getEnd());
+    emit_location(writer, sm, lang_opts, id, CharSourceRange::getCharRange(r));
     writer.row(Rel::comments, id, text, comment_kind(text));
     return false;
   }
