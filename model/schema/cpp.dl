@@ -28,6 +28,19 @@
 .decl compilation_args(compilation_id:Id, index:number, argument:symbol)
 .input compilation_args
 
+// compilation_original_args(compilation_id, index, argument): compiler
+// arguments before response file expansion. Clang tokenizes command
+// strings and can remove a compiler wrapper. Direct extraction supplies
+// the tool name and source path. Inferred commands have no original rows.
+//   e.g. `clang @flags.rsp -c unit.c` -> (c1, 1, "@flags.rsp")
+//   A second command spelling the same flags directly gets a separate ID.
+// joins:
+//   compilation_id : join compilation_args for the expanded arguments.
+//                    One @file can supply several flags, so their indexes
+//                    can differ. Both lists start at 0.
+.decl compilation_original_args(compilation_id:Id, index:number, argument:symbol)
+.input compilation_original_args
+
 // diagnostics(compilation_id, index, severity, message, file_id, line, column):
 // a compiler message in emission order, starting at index 0. Relic keeps
 // these rows even when it discards nodes from a failed compilation.

@@ -39,7 +39,8 @@
   X(expr_macro_tokens)                                                        \
   X(directives) X(line_directives)                                            \
   X(attribute_arg_names) X(attribute_arg_constants) X(attribute_arg_types) X(attribute_arg_exprs)\
-  X(nonnull_params)
+  X(nonnull_params)                                                           \
+  X(compilation_original_args)
 
 enum class Rel {
 #define X(name) name,

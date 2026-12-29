@@ -56,7 +56,8 @@ public:
     return id;
   }
 
-  void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args) {
+  void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args,
+                         const std::vector<std::string> &written) {
     compilation = next_id++;
     main_file = file_id(path);
     working_dir = directory;
@@ -64,6 +65,9 @@ public:
     nodes.clear();
     for (size_t i = 0; i < args.size(); ++i)
       row(Rel::compilation_args, compilation, i, fact_text(args[i]));
+
+    for (size_t i = 0; i < written.size(); ++i)
+      row(Rel::compilation_original_args, compilation, i, fact_text(written[i]));
 
     // Keep the command, main file and arguments even on failure. Stage all
     // subsequent rows until Clang returns, including preprocessor events.

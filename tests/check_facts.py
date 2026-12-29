@@ -38,7 +38,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 5)
+        self.assertEqual(self.metadata["schema_version"], 6)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1213,6 +1213,49 @@ int x __attribute__((section("a  b")));
         self.assertIn(ref, params)
         self.assertEqual([text for _, _, _, text in self.rows("attribute_arg_constants")], ["a  b"])
 
+    def test_response_files(self):
+        self.load_fixture("response_files")
+        nested = self.root / "build"
+        nested.mkdir()
+        (nested / "outer.rsp").write_text('@inner.rsp "-DMSG=two words"\n')
+        (nested / "inner.rsp").write_text("-DFLAG=1 -DOTHER=2\n")
+        flags = ["-DFLAG=1", "-DOTHER=2", "-DMSG=two words"]
+        rsp = self.command("-Wall", "@outer.rsp", "-O2", directory=nested)
+        plain = self.command("-Wall", *flags, "-O2", directory=nested)
+        self.extract(rsp, plain, rsp)
+        self.assertEqual(len(self.rows("compilations")), 2)
+        for (unit, _, _, ok), cmd in zip(self.rows("compilations"), [rsp, plain]):
+            self.assertEqual(ok, "1")
+            for relation, args in [("compilation_args", plain["arguments"]),
+                                   ("compilation_original_args", cmd["arguments"])]:
+                self.assertEqual([(i, arg) for c, i, arg in self.rows(relation) if c == unit],
+                                 [(str(i), arg) for i, arg in enumerate(args)])
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["enabled"])
+
+    def test_direct_response_file(self):
+        self.load_fixture("response_files")
+        flag = "@tests/cpp/extractor/response_files/flags.rsp"
+        self.relic("create-db", self.source, "--clang", flag, "--lang", "cpp",
+                   "--project-root", self.root, "-o", self.db)
+        self.assertEqual(self.rows("compilation_original_args")[1][2], flag)
+        self.assertEqual([a for _, _, a in self.rows("compilation_args")][1:-1],
+                         ["-DFLAG=1", "-DOTHER=2"])
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["enabled"])
+
+    def test_response_database_search(self):
+        self.load_fixture("response_files")
+        db = self.root / "compile_commands.json"
+        db.write_text(json.dumps([self.command("@flags.rsp")]))
+        sub = self.root / "sub"
+        sub.mkdir()
+        extractor = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
+        for options in ([], ["-p", sub], ["-p", db], ["--p=" + str(self.root)]):
+            with self.subTest(options=options):
+                subprocess.run([extractor, *options, self.source, "--project-root", self.root],
+                               cwd=sub, timeout=30, check=True, capture_output=True)
+                lines = (sub / "facts/compilation_original_args.facts").read_text().splitlines()
+                self.assertEqual(lines[1].split("\t")[2], "@flags.rsp")
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -1958,7 +2001,7 @@ int skipped;
         good, bad = self.command("-DBROKEN=0"), self.command("-DBROKEN=1")
         self.extract(good)
         # When success comes first, its rows and ids must survive unchanged.
-        metadata = {"compilations", "compilation_args", "diagnostics"}
+        metadata = {"compilations", "compilation_args", "compilation_original_args", "diagnostics"}
         baseline = {p.stem: p.read_bytes() for p in self.db.glob("*.facts")
                     if p.stem not in metadata}
         for order in [(good, bad), (bad, good)]:
@@ -2006,7 +2049,7 @@ int skipped;
         self.extract(self.command())
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
-                         {"compilations", "compilation_args", "files", "folders", "diagnostics"})
+                         {"compilations", "compilation_args", "compilation_original_args", "files", "folders", "diagnostics"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")
