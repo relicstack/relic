@@ -210,6 +210,19 @@ class CompilationTests(unittest.TestCase):
 
         return [leaf for var, root, _ in self.rows("var_inits") for leaf in walk(root, names[var])]
 
+    def test_range_evaluates_once(self):
+        self.load_fixture("array_ranges")
+        self.extract(self.command("-std=gnu11"))
+        call, = [expr for expr, *_ in self.rows("calls")]
+        text = {expr: value for expr, value, _ in self.rows("expr_text")}
+        self.assertEqual(text[call], "next()")
+        # All three destinations use the same call. The next written
+        # initializer has position 1 and starts after the range.
+        self.assertCountEqual([(index, pos, flag) for _, value, index, pos, flag in self.rows("element_inits")
+                               if value == call], [(i, "0", "1") for i in "123"])
+        self.assertCountEqual([(index, pos, flag, text[value]) for _, value, index, pos, flag in self.rows("element_inits")
+                               if pos == "1"], [("4", "1", "0", "8"), ("4", "1", "0", "9")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

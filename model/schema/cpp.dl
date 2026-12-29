@@ -172,6 +172,8 @@ compilation_nodes(unit, node) :-
 // array element position. `position` is source order (0-based). `is_designated` is 1 for
 // an `[i] = v` designator, 0 for a positional value.
 // In `int a[5] = {[1 ... 3] = 7};` all three elements share position 0.
+// In `{[1 ... 3] = next(), 9}` they also share one call ID. The call runs
+// once. The 9 at position 1 initializes element 4.
 // An excess value in `int b[2] = {1, 2, 3};` has no array element. It
 // remains a child of the written list in expr_child.
 //   e.g. `int a[] = { [2] = 9, 8 };` -> (<ile>, <9>, 2, 0, 1), (<ile>, <8>, 3, 1, 0)
