@@ -875,6 +875,30 @@ compilation_nodes(unit, node) :-
 .decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
 .input type_uses
 
+// tag_decls(decl_id, type_id, name, is_definition): one written declaration
+// of a struct, union or enum. Anonymous tags have an empty name.
+//   e.g. `struct S; struct S { int x; };`
+//        -> (d1, <S>, "S", 0), (d2, <S>, "S", 1)
+// joins:
+//   decl_id : join get_location for this declaration and type_decl_scopes
+//             for its position in the source
+//   type_id : join user_types for the tag kind or types for the canonical type
+.decl tag_decls(decl_id:Id, type_id:Id, name:symbol, is_definition:number)
+.input tag_decls
+
+// type_decl_scopes(decl_id, scope): where a tag or typedef was written.
+//   e.g. `struct A { struct B { int n; } b; };`
+//        -> (<A declaration>, "File"), (<B declaration>, "Record")
+//   scope: "File", "Record", "Function", "Prototype", "Typedef" or
+//          "Other". In typedef struct S { ... } T, the tag S is inside
+//          the typedef and T is the alias. A nested tag can
+//          be visible outside its enclosing record in C. "Prototype"
+//          describes a parameter list, including one on a definition.
+// joins:
+//   decl_id : join tag_decls or typedef_decls for the declared type or alias
+.decl type_decl_scopes(decl_id:Id, scope:symbol)
+.input type_decl_scopes
+
 // typedefs(alias_id, name, type_id, base_id): a type alias and its
 // canonical type. Different aliases can name the same type. Each written
 // typedef has its own ID, including repeated declarations of one name.

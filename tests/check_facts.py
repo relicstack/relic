@@ -1617,6 +1617,67 @@ int choose(const int x, int *p) {
         self.assertIn([failed[0], "ast", "0", "0"], rows)
         self.assertTrue(any(float(wall) > 0 for unit, _, _, wall in rows if unit == first[0]))
 
+    def test_type_scopes(self):
+        self.load_fixture("type_scopes")
+        self.extract(self.command())
+        scopes = dict(self.rows("type_decl_scopes"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        tags = self.rows("tag_decls")
+        self.assertCountEqual([(lines[d], name, defn, scopes[d]) for d, _, name, defn in tags], [
+            (3, "Packet", "0", "File"), (4, "Packet", "1", "File"),
+            (4, "Member", "1", "Record"), (5, "Box", "1", "Typedef"),
+            (7, "Color", "1", "File"), (9, "Packet", "1", "Function"),
+            (11, "U", "1", "Function"),
+        ])
+        self.assertEqual(len({t for _, t, name, _ in tags if name == "Packet"}), 2)
+        self.assertCountEqual([(lines[d], scopes[d]) for d, _ in self.rows("typedef_decls")],
+                              [(5, "File"), (6, "File"), (10, "Function")])
+
+    def test_tag_declarators(self):
+        self.source.write_text("""\
+struct F;
+typedef struct { int a; } A;
+typedef struct Foo* FooPtr;
+struct B { int a; } b;
+typedef int Count;
+void g(struct H *p);
+void f(struct F *p);
+""")
+        self.extract(self.command())
+        scopes = dict(self.rows("type_decl_scopes"))
+        self.assertCountEqual([(name, scopes[d]) for d, _, name, _ in self.rows("tag_decls")],
+                              [("F", "File"), ("", "Typedef"), ("Foo", "Typedef"),
+                               ("B", "File"), ("H", "Prototype")])
+
+    def test_embedded_tag_scopes(self):
+        self.source.write_text("""\
+int x = sizeof(struct S { int a; }); typedef int T;
+typedef struct A *(*F)(struct B *);
+void (*fp)(struct Hidden *);
+void g(struct H { struct I { int n; } i; } *p);
+void f(void) { void g2(struct H2 *p); }
+int size(void) { return sizeof(struct Y { int n; }); }
+""")
+        self.extract(self.command())
+        scopes = dict(self.rows("type_decl_scopes"))
+        self.assertCountEqual([(name, scopes[d]) for d, _, name, _ in self.rows("tag_decls")],
+                              [("S", "File"), ("A", "Typedef"), ("B", "Prototype"),
+                               ("Hidden", "Prototype"), ("H", "Prototype"), ("I", "Record"),
+                               ("H2", "Prototype"), ("Y", "Function")])
+
+    def test_tags_inside_type_operands(self):
+        self.source.write_text("""\
+void f(int a[sizeof(struct S { int n; })]);
+void g(typeof(struct P { int n; }) *p);
+typedef int A[sizeof(struct T { int n; })];
+typedef typeof(struct U { int n; }) V;
+""")
+        self.extract(self.command("-std=gnu11"))
+        scopes = dict(self.rows("type_decl_scopes"))
+        self.assertCountEqual([(name, scopes[d]) for d, _, name, _ in self.rows("tag_decls")],
+                              [("S", "Prototype"), ("P", "Prototype"),
+                               ("T", "Typedef"), ("U", "Typedef")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
