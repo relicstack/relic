@@ -913,9 +913,31 @@ int old(n) int n; { return n; }
         variables = {d for d, *_ in self.rows("var_decls")}
         sites = self.rows("decl_stmt_decls")
         self.assertCountEqual([i for _, i, d in sites if d in variables], ["1", "2"])
-        self.assertEqual([i for _, i, d in sites if d not in variables], ["0"])
-        self.assertEqual({d for _, _, d in sites if d not in variables},
-                         {d for d, *_ in self.rows("static_asserts")})
+        tags = {d for d, *_ in self.rows("tag_decls")}
+        assertions = {d for d, *_ in self.rows("static_asserts")}
+        self.assertCountEqual([i for _, i, d in sites if d not in variables], ["0", "0"])
+        self.assertEqual({d for _, _, d in sites if d not in variables}, tags | assertions)
+        tag_stmt, = [s for s, _, d in sites if d in tags]
+        self.assertEqual({s for s, _, d in sites if d in variables}, {tag_stmt})
+
+    def test_statement_tag_sites(self):
+        self.source.write_text("""\
+void f(void) {
+    struct S;
+    struct S { int n; };
+    typedef enum { READY } State;
+    union { int n; } u;
+    struct S s;
+}
+""")
+        self.extract()
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        sites = self.rows("decl_stmt_decls")
+        self.assertCountEqual([(lines[s], i, tags[d], lines[d]) for s, i, d in sites if d in tags],
+                              [(2, "0", "S", 2), (3, "0", "S", 3), (4, "0", "", 4), (5, "0", "", 5)])
+        self.assertCountEqual([(lines[s], i) for s, i, d in sites if d not in tags],
+                              [(4, "1"), (5, "1"), (6, "0")])
 
     def test_function_typedefs(self):
         self.load_fixture("function_typedefs")

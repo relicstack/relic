@@ -398,10 +398,11 @@ public:
           llvm::errs() << "relic: no USR for variable in DeclStmt " << vd->getNameAsString() << "\n";
       }
       if (in_project(d->getLocation(), ctx.getSourceManager()) && !d->isImplicit()) {
-        // Use the same site IDs as the declaration visitors. Tags have
-        // a type ID but no declaration site, so keep their index free.
+        // In struct S { int x; } a, b; the tag occupies slot 0.
+        // Join its declaration site, since a forward declaration of S
+        // has the same type ID but belongs to a different statement.
         if ((isa<VarDecl, FunctionDecl>(d) && usr_id(d)) || (isa<TypedefNameDecl>(d) && !d->isInvalidDecl()) ||
-            isa<StaticAssertDecl>(d))
+            (isa<TagDecl>(d) && has_tag_site(cast<TagDecl>(d))) || isa<StaticAssertDecl>(d))
           writer.row(Rel::decl_stmt_decls, stmt_id, index, node_id(d));
       }
       index++;
@@ -423,8 +424,13 @@ public:
     return "Other";
   }
 
+  bool has_tag_site(TagDecl *decl) {
+    return !decl->isImplicit() && !decl->isInvalidDecl() && decl->getLocation().isValid() &&
+           type_id(ctx.getCanonicalTagType(decl));
+  }
+
   bool VisitTagDecl(TagDecl *decl) {
-    if (decl->isImplicit() || decl->isInvalidDecl() || decl->getLocation().isInvalid())
+    if (!has_tag_site(decl))
       return true;
     auto found = decl_index.scopes.find(decl);
     emit_tag_site(decl, found == decl_index.scopes.end() ? type_scope(decl) : found->second);

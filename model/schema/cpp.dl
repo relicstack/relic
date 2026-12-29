@@ -711,13 +711,14 @@ compilation_nodes(unit, node) :-
 
 // decl_stmt_decls(stmt_id, index, decl_id): the declaration site at a
 // position in a declaration statement. Index starts at 0 and counts all
-// declarations, including tags and GNU labels without site rows.
+// declarations, including tags. GNU labels have no site rows.
 //   e.g. `extern int x; extern int x;` -> (s1, 0, d1), (s2, 0, d2)
 //        Both var_decls rows name x. Only d1 belongs to s1.
 // joins:
 //   stmt_id : join stmts or get_location for the whole statement
-//   decl_id : join var_decls, func_decls, typedef_decls or static_asserts
-//             for this declaration, or get_location for its own span
+//   decl_id : join var_decls, func_decls, typedef_decls, tag_decls or
+//             static_asserts for this declaration, or get_location for
+//             its own span
 .decl decl_stmt_decls(stmt_id:Id, index:number, decl_id:Id)
 .input decl_stmt_decls
 
