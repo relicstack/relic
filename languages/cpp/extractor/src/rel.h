@@ -55,7 +55,8 @@
   X(line_counts)                                                              \
   X(generated_nodes)                                                          \
   X(expr_owners)                                                              \
-  X(linker_symbols)
+  X(linker_symbols)                                                           \
+  X(attribute_arg_labels)
 
 enum class Rel {
 #define X(name) name,

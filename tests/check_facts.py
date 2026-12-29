@@ -1910,6 +1910,44 @@ int g(void) { int h(void) __asm__("local_label"); return f() + h(); }
                               [("_Z6choosei", "0"), ("_Z6choosed", "0"), ("f", "0"),
                                ("g", "0"), ("local_label", "1")])
 
+    def test_attribute_argument_labels(self):
+        self.load_fixture("attribute_labels")
+        self.extract(self.command())
+        names = {a: name for a, _, name, _ in self.rows("attributes")}
+        args = {(a, pos): text for a, pos, text in self.rows("attribute_args")}
+        self.assertCountEqual([(names[a], pos, label, args[a, pos])
+                               for a, pos, label in self.rows("attribute_arg_labels")], [
+            ("availability", "1", "introduced", "introduced=10.15"),
+            ("availability", "2", "deprecated", "deprecated=11.0"),
+            ("availability", "4", "message", 'message="x=y"'),
+            ("external_source_symbol", "0", "language", 'language="Swift"'),
+            ("external_source_symbol", "1", "defined_in", 'defined_in="Test"')])
+        self.assertEqual([(names[a], pos, name) for a, pos, name in self.rows("attribute_arg_names")],
+                         [("format", "0", "printf")])
+
+    def test_attribute_label_macro_name(self):
+        self.source.write_text("""\
+#define INTRO introduced
+void f(void) __attribute__((availability(macos, INTRO=10.15)));
+int check(int x) __attribute__((diagnose_if(x == 0, "test", "warning")));
+""")
+        self.extract(self.command())
+        (attr, pos, label), = self.rows("attribute_arg_labels")
+        self.assertEqual((pos, label), ("1", "INTRO"))
+        self.assertIn([attr, pos, "INTRO=10.15"], self.rows("attribute_args"))
+
+    def test_attribute_labels_follow_written_tokens(self):
+        self.source.write_text("""\
+#define VERSION introduced=10.12
+void other(void) __attribute__((availability(macos, VERSION)));
+[[clang::availability(macos, introduced /* since */ = 10.10)]] void start(void);
+int data __attribute__((section("key=value")));
+""")
+        self.extract(self.command("-std=c23"))
+        (attr, pos, label), = self.rows("attribute_arg_labels")
+        self.assertEqual((pos, label), ("1", "introduced"))
+        self.assertIn([attr, pos, "introduced /* since */ = 10.10"], self.rows("attribute_args"))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

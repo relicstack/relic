@@ -2068,11 +2068,23 @@ private:
     Lexer lexer(file_loc, ctx.getLangOpts(), begin, begin, begin + source.size());
     unsigned depth = 0, pos = 0;
     size_t start = 0;
+    // In message="x=y" only the first equals sign introduces a value.
+    // Other attributes can contain ordinary assignment expressions.
+    bool named = isa<AvailabilityAttr, ExternalSourceSymbolAttr>(a);
+    unsigned arg_tokens = 0;
+    StringRef label;
     Token tok;
     for (;;) {
       lexer.LexFromRawLexer(tok);
       if (tok.is(tok::eof))
         break;
+      if (named && depth == 1) {
+        if (arg_tokens == 0 && tok.is(tok::raw_identifier))
+          label = tok.getRawIdentifier();
+        if (arg_tokens == 1 && tok.is(tok::equal) && !label.empty())
+          writer.row(Rel::attribute_arg_labels, attr_id, pos, flatten_ws(label));
+        ++arg_tokens;
+      }
       size_t end = lexer.getBufferLocation() - begin;
       if (tok.isOneOf(tok::l_paren, tok::l_square, tok::l_brace)) {
         if (++depth == 1)
@@ -2084,6 +2096,8 @@ private:
         auto arg = text.slice(start, end - tok.getLength()).trim();
         if (!arg.empty())
           writer.row(Rel::attribute_args, attr_id, pos++, flatten_ws(arg));
+        arg_tokens = 0;
+        label = {};
         start = end;
       }
       if (close && (!depth || --depth == 0))
