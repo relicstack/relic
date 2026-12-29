@@ -912,6 +912,15 @@ compilation_nodes(unit, node) :-
 .decl typedefs(alias_id:Id, name:symbol, type_id:Id, base_id:Id)
 .input typedefs
 
+// typedef_forms(alias_id, form): how an alias was declared.
+//   e.g. `typedef int Count;` -> (<Count>, "typedef")
+//        `using Size = int;` -> (<Size>, "using") in C++
+// joins:
+//   alias_id : join typedefs for the alias name and canonical type or
+//              typedef_decls for each written site in the project
+.decl typedef_forms(alias_id:Id, form:symbol)
+.input typedef_forms
+
 // typedef_decls(decl_id, alias_id): a typedef declaration in the project.
 // For external headers, only referenced aliases and their direct chains
 // are recorded. Their declaration sites and nested type uses are omitted.

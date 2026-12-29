@@ -50,7 +50,8 @@
   X(extractor_builds)                                                         \
   X(project_roots)                                                            \
   X(compilation_timings)                                                      \
-  X(tag_decls) X(type_decl_scopes)
+  X(tag_decls) X(type_decl_scopes)                                            \
+  X(typedef_forms)
 
 enum class Rel {
 #define X(name) name,
