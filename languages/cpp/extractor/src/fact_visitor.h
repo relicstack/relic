@@ -1610,6 +1610,19 @@ private:
     if (!id)
       return 0;
 
+    // In const volatile int *restrict p, restrict belongs to the pointer.
+    // The recursive call for its pointee records const and volatile.
+    // Clang carries an array's element qualifiers on the canonical array
+    // too. Report them once, on the element reached by the Array edge.
+    if (!qt->isArrayType()) {
+      if (qt.isConstQualified())
+        writer.row(Rel::type_qualifiers, id, "const");
+      if (qt.isVolatileQualified())
+        writer.row(Rel::type_qualifiers, id, "volatile");
+      if (qt.isRestrictQualified())
+        writer.row(Rel::type_qualifiers, id, "restrict");
+    }
+
     // If this type carries top-level qualifier (e.g. `const int`), emit the
     // base type and link it to the derived type so we can see this qualified
     // type is const applied to that bare type.
