@@ -24,7 +24,8 @@
   X(decl_refs_enum_const)                                                     \
   X(typeof_exprs) X(typeof_types)                                             \
   X(vector_sizes)                                                             \
-  X(complex_sizes)
+  X(complex_sizes)                                                            \
+  X(func_prototypes)
 
 enum class Rel {
 #define X(name) name,
