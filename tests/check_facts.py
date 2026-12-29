@@ -347,6 +347,52 @@ _Complex long double wide;
         self.assertIn([variables["data"], "Array", variables["pair"]], self.rows("derived_types"))
         self.assertNotIn(variables["real"], layout)
 
+    def test_builtin_returns(self):
+        self.load_fixture("builtin_returns")
+        self.extract()
+        builtins = {fid for fid, name, *_ in self.rows("functions") if name.startswith("__builtin_")}
+        self.assertTrue(builtins.issubset(fid for fid, in self.rows("builtin_functions")))
+        names = {fid: name for fid, name, *_ in self.rows("functions")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(names[fid], types[t]) for fid, t in self.rows("func_ret") if fid in builtins], [
+            ("__builtin_abs", "int"), ("__builtin_labs", "long"),
+            ("__builtin_sqrtf", "float"), ("__builtin_trap", "void"),
+        ])
+        self.assertTrue(builtins.isdisjoint(node for node, *_ in self.rows("locations")))
+        self.assertTrue(builtins.isdisjoint(fid for _, fid, _ in self.rows("func_decls")))
+
+    def test_external_function_returns(self):
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "api.h").write_text("long fetch(void); int *lookup(int);")
+            self.source.write_text('#include "api.h"\nlong (*fp)(void) = fetch; int *run(void) { return lookup(1); }')
+            self.extract(self.command("-I", external))
+        names = {fid: name for fid, name, *_ in self.rows("functions")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(names[fid], types[t]) for fid, t in self.rows("func_ret")],
+                              [("fetch", "long"), ("lookup", "int *"), ("run", "int *")])
+        self.assertEqual([names[fid] for _, fid, _ in self.rows("func_decls")], ["run"])
+
+    def test_generic_builtin_result(self):
+        self.source.write_text("""\
+int f(int n) { return __builtin_elementwise_abs(n); }
+long g(long n) { return __builtin_elementwise_abs(n); }
+int h(int *n) { return __builtin_add_overflow(*n, 1, n); }
+int *a(int *p) { return __builtin_launder(p); }
+long *b(long *p) { return __builtin_launder(p); }
+int *c(int *p) { return __builtin_addressof(*p); }
+""")
+        self.extract()
+        types = dict(self.rows("types"))
+        names = {fid: name for fid, name, *_ in self.rows("functions")}
+        calls = {call: names[callee] for call, _, callee, _ in self.rows("calls")}
+        self.assertCountEqual([(calls[e], types[t]) for e, t, *_ in self.rows("expr_types") if e in calls], [
+            ("__builtin_elementwise_abs", "int"), ("__builtin_elementwise_abs", "long"),
+            ("__builtin_add_overflow", "_Bool"), ("__builtin_launder", "int *"),
+            ("__builtin_launder", "long *"), ("__builtin_addressof", "int *"),
+        ])
+        self.assertEqual([(names[fid], types[t]) for fid, t in self.rows("func_ret")
+                          if names[fid].startswith("__builtin")], [])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

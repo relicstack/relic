@@ -158,7 +158,7 @@ compilation_nodes(unit, node) :-
 // joins:
 //   agg_id   : join get_location(agg_id, ...) for the written `{...}` span.
 //              In `.obj.a = 1`, the inner list has no braces. Its location
-//              runs from the dot before `a` to the start of `1`.
+//              runs from the dot before `a` through the last digit of `1`.
 //   init_id  : join get_location / expr_text for the value, exprs /
 //              const_values / decl_refs_var for what it is
 //              or field_inits(init_id, ...) / element_inits(init_id, ...)
@@ -183,7 +183,7 @@ compilation_nodes(unit, node) :-
 // joins:
 //   agg_id  : join get_location(agg_id, ...) for the written `{...}` span.
 //             With omitted braces the location uses the first entry.
-//             For <row> above it runs from `[0]` to the start of `10`.
+//             For <row> above it runs from `[0]` through the last digit of `10`.
 //   init_id : join get_location / expr_text for the value, exprs / const_values
 //             / decl_refs_var for what it is
 //             or element_inits(init_id, ...) / field_inits(init_id, ...)
@@ -510,6 +510,11 @@ compilation_nodes(unit, node) :-
 // func_ret(func_id, type_id): the return type of a declared function entity.
 // A `void` function gets a row too, pointing at the `void` type. Distinct from
 // `func_ret_types`, which is the return of a function *type* (a function-pointer target).
+// A builtin or a function declared outside the project can have a return
+// type even when there is no func_decls row. For the type of a particular
+// call expression, join expr_types on the call ID. Implicit builtins
+// with custom type checking omit func_ret. Their signatures can use a
+// placeholder such as void or void * for an argument-dependent result.
 //   e.g. `char *f() {...}` -> (<f's id>, <id of "char *">)
 // joins:
 //   func_id : join functions(func_id, ...) for the function
