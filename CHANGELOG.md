@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Link enum constant uses to their declarations. Rebuild existing databases
+  to use [`decl_refs_enum_const`](docs/writing-a-query.md#find-an-enum-constant)
+  in schema 3.
 - Extract each distinct compile command for a source file. Schema 2 adds
   [compilation facts](docs/writing-a-query.md#compare-compilations) for command
   arguments, working directories, extraction status and node membership.

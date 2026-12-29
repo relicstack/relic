@@ -217,6 +217,19 @@ compilation_nodes(unit, node) :-
 .decl decl_refs_var(expr_id:Id, var_id:Id, func_id:Id)
 .input decl_refs_var
 
+// decl_refs_enum_const(expr_id, const_id, func_id): expression `expr_id` names
+// an enum constant. Two constants can have the same value and different IDs.
+//   e.g. in `enum E { V = 1, ALIAS = V }; int n = ALIAS;`, the initializer
+//        of n refers to ALIAS, and the initializer of ALIAS refers to V.
+// joins:
+//   expr_id  : join get_location / expr_text / exprs for this reference
+//              or compilation_nodes(unit, expr_id) for its compilation
+//   const_id : join enum_constants(const_id, ...) for the name, value and enum
+//   func_id  : join functions(func_id, ...) for the enclosing function
+//              (0 at file scope)
+.decl decl_refs_enum_const(expr_id:Id, const_id:Id, func_id:Id)
+.input decl_refs_enum_const
+
 // decl_refs_func(expr_id, func_id, enc_func_id): expression `expr_id` is a
 // reference to function `func_id`, occurring inside function `enc_func_id`.
 //   e.g. the `system` in `system(p)` -> (<system expr_id>, <system func_id>, <enclosing fn>)
@@ -255,8 +268,8 @@ compilation_nodes(unit, node) :-
 //   e.g. the `x` in `p->x` -> (<x expr_id>, <x member_id>, <enclosing fn>)
 // joins:
 //   expr_id     : join get_location / expr_text / exprs for this access
-//   member_id   : join fields(member_id, ...) for the accessed field (member_id
-//                 is the field's USR)
+//   member_id   : join fields(member_id, ...) for the accessed field or
+//                 enum_constants(member_id, ...) for a C++ enum constant
 //   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
 //                 (0 at file scope)
 .decl member_refs(expr_id:Id, member_id:Id, enc_func_id:Id)
@@ -462,9 +475,10 @@ compilation_nodes(unit, node) :-
 .decl decl_stmt_vars(decl_stmt_id:Id, index:number, var_id:Id, enc_func_id:Id)
 .input decl_stmt_vars
 
-// types(type_id, name): a type entity, keyed by a stable id (its USR). The name is
-// the type as written, e.g. "int", "char *", "struct foo". Each type is emitted
-// only once, even if it appears in multiple declarations.
+// types(type_id, name): a type entity, keyed by its USR. For enums with an
+// inferred underlying type, the definition site and list of constants also
+// identify the type. A fixed type such as `enum E : int` keeps the same ID
+// in files that see only a forward declaration.
 //   e.g. `int x; char *p;` -> (id1, "int"), (id2, "char *")
 // joins:
 //   type_id : join derived_types / builtin_types / user_types / array_sizes /
@@ -619,7 +633,7 @@ compilation_nodes(unit, node) :-
 //        `[[fallthrough]];`                         -> (a3, <stmt>, "fallthrough", "fallthrough")
 // joins:
 //   attr_id   : join attribute_args(attr_id, ...) for its split arguments
-//   entity_id : join functions / variables / fields / enum_constants (a USR),
+//   entity_id : join functions / variables / fields / enum_constants,
 //               user_types (a type id), or stmts (a statement node) for the
 //               attributed entity
 .decl attributes(attr_id:Id, entity_id:Id, name:symbol, text:symbol)
@@ -835,11 +849,15 @@ compilation_nodes(unit, node) :-
 // enum_constants(const_id, name, value, enum_type_id, index): a constant of an enum,
 // in declaration order. value is the integer value as a string, so negatives and wide
 // values survive and it compares directly against const_values (the `case` labels).
-// index is the 0-based position.
+// index is the 0-based position. If a flag adds a constant or changes its
+// value, the constants of each build have separate IDs.
+// A reference to a constant from an external header brings in all constants
+// of that enum without their source locations.
 //   e.g. `enum Color { RED, GREEN, BLUE };`
 //        -> (<RED>, "RED", "0", <enum Color>, 0), (<GREEN>, "GREEN", "1", <enum Color>, 1)
 // joins:
-//   const_id     : join get_location(const_id, ...) for its span
+//   const_id     : join get_location(const_id, ...) for its span in the project
+//                  or decl_refs_enum_const(_, const_id, _) for its uses
 //   enum_type_id : join types(enum_type_id, name) / user_types(enum_type_id,
 //                  ...) for the enum; expr_types(_, enum_type_id, _) to match a
 //                  switch on the enum

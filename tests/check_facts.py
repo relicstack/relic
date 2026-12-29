@@ -38,7 +38,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 2)
+        self.assertEqual(self.metadata["schema_version"], 3)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -185,6 +185,183 @@ class CompilationTests(unittest.TestCase):
         lines["0"] = 0
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
+
+    def test_enum_references(self):
+        self.load_fixture("enum_references")
+        self.extract(self.command())
+        files = {fid: Path(path).name for fid, path in self.rows("files")}
+        sites = {node: (files[fid], int(line), int(col)) for node, fid, line, col, *_ in self.rows("locations")}
+        owners = {fid: name for fid, name, *_ in self.rows("functions")}
+        owners["0"] = ""
+        constants = {cid: (name, value) for cid, name, value, *_ in self.rows("enum_constants")}
+        refs = self.rows("decl_refs_enum_const")
+        # V and ALIAS share a value. The V inside check shadows the first V.
+        self.assertCountEqual(
+            [(sites[expr][1:], sites[cid], owners[fn]) for expr, cid, fn in refs],
+            [((1, 27), ("unit.c", 1, 10), ""), ((2, 11), ("unit.c", 1, 10), ""),
+             ((3, 13), ("unit.c", 1, 19), ""), ((8, 10), ("unit.c", 6, 12), "check"),
+             ((8, 20), ("unit.c", 1, 19), "check"), ((9, 21), ("unit.c", 6, 12), "check"),
+             ((13, 25), ("unit.c", 1, 10), "pair"), ((13, 29), ("unit.c", 1, 19), "pair"),
+             ((18, 25), ("flags.h", 1, 18), "flag")],
+        )
+        text = {expr: name for expr, name, _ in self.rows("expr_text")}
+        values = {expr: value for expr, value, _ in self.rows("const_values")}
+        for expr, cid, fn in refs:
+            self.assertEqual((text[expr], values[expr]), constants[cid])
+            self.assertIn([expr, "DeclRefExpr", fn], self.rows("exprs"))
+        var_refs = self.rows("decl_refs_var")
+        self.assertCountEqual([(text[expr], owners[fn]) for expr, _, fn in var_refs],
+                              [("x", "check"), ("V", "variable")])
+        self.assertTrue(constants.keys().isdisjoint(var for _, var, _ in var_refs))
+
+    def test_same_enum_in_two_files(self):
+        other = self.root / "other.c"
+        for source, name in [(self.source, "a"), (other, "b")]:
+            source.write_text(f"enum E {{ V = 7 }}; int {name} = V;\n"
+                              f"enum E *p{name}, list{name}[2]; void (*cb{name})(enum E);\n")
+        self.relic("create-db", self.source, other, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+        refs = self.rows("decl_refs_enum_const")
+        self.assertEqual(len({cid for _, cid, _ in refs}), 2)
+        for expr, cid, _ in refs:
+            locations = self.rows("locations")
+            file_id, = [file for node, file, *_ in locations if node == expr]
+            self.assertEqual([file for node, file, *_ in locations if node == cid], [file_id])
+        enum_types = {tid for _, _, _, tid, _ in self.rows("enum_constants")}
+        self.assertEqual(len(enum_types), 2)
+        for relation in ("derived_types", "func_param_types"):
+            edges = [(tid, base) for tid, _, base in self.rows(relation) if base in enum_types]
+            self.assertEqual(len({tid for tid, _ in edges}), 4 if relation == "derived_types" else 2)
+            self.assertEqual(len(edges), len({tid for tid, _ in edges}))
+
+    def test_shared_enum_attributes(self):
+        (self.root / "shared.h").write_text("enum E { V __attribute__((deprecated)) = 1 };\n")
+        other = self.root / "other.c"
+        self.source.write_text('#include "shared.h"\nint a = V;\n')
+        other.write_text('#include "shared.h"\nint b = V;\n')
+        self.relic("create-db", self.source, other, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+        (cid, *_), = self.rows("enum_constants")
+        self.assertEqual([target for _, target, _ in self.rows("decl_refs_enum_const")], [cid, cid])
+        self.assertEqual([(target, name) for _, target, name, _ in self.rows("attributes")],
+                         [(cid, "deprecated")])
+
+    def test_unchanged_enum_value_in_different_builds(self):
+        # A is still 0 and its use still has type int when B is present.
+        self.source.write_text("enum E { A\n#ifdef EXTRA\n, B\n#endif\n};\nint n = A;\n")
+        self.extract(self.command("-std=c17"), self.command("-std=c17", "-DEXTRA"))
+        constants = self.rows("enum_constants")
+        for unit, *_ in self.rows("compilations"):
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            flags = [arg for owner, _, arg in self.rows("compilation_args") if owner == unit]
+            cid, = [cid for expr, cid, _ in self.rows("decl_refs_enum_const") if expr in nodes]
+            tid, = [tid for key, _, _, tid, _ in constants if key == cid]
+            self.assertCountEqual([name for _, name, _, enum, _ in constants if enum == tid],
+                                  ["A", "B"] if "-DEXTRA" in flags else ["A"])
+
+    def test_switch_enum_changes_with_flags(self):
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "flags.h").write_text("enum F { OFF, ON\n#ifdef EXTRA\n, MORE\n#endif\n};\n")
+            self.source.write_text("""\
+#include "flags.h"
+void f(enum F e) { switch (e) { case OFF: case ON: break; } }
+enum E { V = FLAG };
+void g(enum E e) { switch (e) { case V: break; } }
+""")
+            self.extract(self.command("-I", external, "-DFLAG=1"),
+                         self.command("-I", external, "-DFLAG=2", "-DEXTRA"))
+        # Only the second compilation of f leaves a value unhandled.
+        types = {expr: tid for expr, tid, *_ in self.rows("expr_types")}
+        constants = self.rows("enum_constants")
+        for unit, *_ in self.rows("compilations"):
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            flags = [arg for owner, _, arg in self.rows("compilation_args") if owner == unit]
+            extra = "-DEXTRA" in flags
+            refs = [cid for expr, cid, _ in self.rows("decl_refs_enum_const") if expr in nodes]
+            self.assertEqual(len(refs), 3)
+            targets = {tid for cid, _, _, tid, _ in constants if cid in refs}
+            self.assertTrue(targets.issubset({types[node] for node in nodes if node in types}))
+            expected = [("OFF", "0"), ("ON", "1"), ("V", "2" if extra else "1")]
+            if extra:
+                expected.append(("MORE", "2"))
+            self.assertCountEqual([(name, value) for _, name, value, tid, _ in constants if tid in targets],
+                                  expected)
+
+    def test_external_enum_reference(self):
+        with tempfile.TemporaryDirectory() as external:
+            header = Path(external) / "flags.h"
+            header.write_text("enum Flag { OFF, ON, ACTIVE = ON };\nenum Other { UNUSED };\n")
+            self.source.write_text('#include "flags.h"\n#ifdef WITH_A\nint a = ON;\n#endif\nint b = ON;\n')
+            self.extract(self.command("-I", external, "-DWITH_A"), self.command("-I", external))
+        # Seeing only ON would make a switch with one case look exhaustive.
+        constants = self.rows("enum_constants")
+        self.assertCountEqual([(name, value, index) for _, name, value, _, index in constants],
+                              [("OFF", "0", "0"), ("ON", "1", "1"), ("ACTIVE", "1", "2")])
+        cid, = [cid for cid, name, *_ in constants if name == "ON"]
+        names = {vid: name for vid, name, *_ in self.rows("variables")}
+        inits = {expr: names[vid] for vid, expr, _ in self.rows("var_inits")}
+        self.assertCountEqual(self.rows("decl_refs_enum_const"), [[expr, cid, "0"] for expr in inits])
+        for unit, *_ in self.rows("compilations"):
+            flags = [arg for owner, _, arg in self.rows("compilation_args") if owner == unit]
+            self.assertCountEqual([inits[node] for owner, node in self.membership()
+                                   if owner == unit and node in inits],
+                                  ["a", "b"] if "-DWITH_A" in flags else ["b"])
+        enum_type, = {tid for _, _, _, tid, _ in constants}
+        self.assertIn([enum_type, "Enum"], self.rows("user_types"))
+        self.assertNotIn(str(header), [path for _, path in self.rows("files")])
+
+    def test_cpp_enum_references(self):
+        self.source.write_text("""\
+struct S { enum { value = 5 }; };
+enum class State { ok, bad };
+int by_object(S s) { return s.value; }
+int qualified() { return S::value; }
+State example() { return State::ok; }
+""")
+        self.extract(self.command("-x", "c++", "-std=c++17"))
+        constants = {cid: name for cid, name, *_ in self.rows("enum_constants")}
+        owners = {fid: name for fid, name, *_ in self.rows("functions")}
+        refs = self.rows("decl_refs_enum_const")
+        self.assertCountEqual([(constants[cid], owners[fn]) for _, cid, fn in refs],
+                              [("value", "by_object"), ("value", "qualified"), ("ok", "example")])
+        self.assertEqual(self.rows("member_refs"), [row for row in refs if owners[row[2]] == "by_object"])
+
+    def test_instantiated_enum_references(self):
+        self.source.write_text("""\
+template<int N> struct S { enum { value = N }; };
+int a = S<1>::value;
+int b = S<2>::value;
+""")
+        self.extract(self.command("-x", "c++", "-std=c++17"))
+        constants = {cid: value for cid, _, value, *_ in self.rows("enum_constants")}
+        values = {expr: value for expr, value, _ in self.rows("const_values")}
+        self.assertCountEqual([(values[expr], constants[cid]) for expr, cid, _ in self.rows("decl_refs_enum_const")],
+                              [("1", "1"), ("2", "2")])
+
+    def test_opaque_enum(self):
+        for suffix, tag in [("cpp", "enum class"), ("c", "enum")]:
+            with self.subTest(suffix=suffix):
+                first = self.root / f"first.{suffix}"
+                second = self.root / f"second.{suffix}"
+                first.write_text(f"{tag} E : int; void f(enum E);\n")
+                second.write_text(f"{tag} E : int {{ V }}; void f(enum E e) {{}}\n")
+                self.relic("create-db", first, second, "--lang", "cpp", "--project-root", self.root,
+                           "-o", self.db)
+                tid, = [tid for tid, kind in self.rows("user_types") if kind == "Enum"]
+                self.assertEqual([param for _, _, param in self.rows("func_param_types")], [tid])
+
+    def test_enum_in_mixed_project(self):
+        (self.root / "shared.h").write_text("enum E { V };\n")
+        first = self.root / "first.c"
+        second = self.root / "second.cpp"
+        first.write_text('#include "shared.h"\nint f(enum E e) { return e == V; }\n')
+        second.write_text('#include "shared.h"\nint g(E e) { return e == V; }\n')
+        self.relic("create-db", first, second, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+        tid, = [tid for tid, kind in self.rows("user_types") if kind == "Enum"]
+        (cid, _, _, enum, _), = self.rows("enum_constants")
+        self.assertEqual(tid, enum)
+        self.assertEqual([target for _, target, _ in self.rows("decl_refs_enum_const")], [cid, cid])
 
     def test_macro_arguments(self):
         self.load_fixture("macro_arguments")
@@ -671,11 +848,15 @@ int skipped;
         values = {expr: value for expr, value, _ in self.rows("const_values")}
         self.assertCountEqual([name for _, name, *_ in self.rows("macros")], ["BASE", "ID"])
         self.assertEqual(sum(name == "BASE" for _, name, *_ in self.rows("macro_uses")), 1)
+        constants = self.rows("enum_constants")
         for unit, _, _, ok in self.rows("compilations"):
             self.assertEqual(ok, "1")
             nodes = {node for owner, node in self.membership() if owner == unit}
             flag, = [arg[-1] for owner, _, arg in self.rows("compilation_args")
                      if owner == unit and arg.startswith("-DFLAG=")]
+            self.assertEqual([(values[expr], value, names[fn]) for expr, cid, fn in self.rows("decl_refs_enum_const")
+                              if expr in nodes for key, _, value, *_ in constants if key == cid],
+                             [(flag, flag, "value")])
             self.assertTrue(all(mid in nodes for mid, *_ in self.rows("macros")))
             self.assertEqual([text for use, _, text in self.rows("macro_args_post")
                               if use in nodes], [flag])

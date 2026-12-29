@@ -99,6 +99,37 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Find an enum constant
+
+In the [enum fixture](../tests/cpp/extractor/enum_references/unit.c),
+`val` and `other` both start at 123. Which constant did each initializer use?
+
+```c
+enum E { V = 123, ALIAS = V };
+int val = V;
+int other = ALIAS;
+```
+
+In schema 3, follow the initializer expression to the constant it names.
+Joining on the value alone would match both constants for each variable.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(variable:symbol, constant:symbol)
+.output result
+
+result(variable, constant) :-
+    variables(var, variable, "Global", _, _),
+    var_inits(var, expr, _),
+    decl_refs_enum_const(expr, id, _),
+    enum_constants(id, constant, _, _, _).
+```
+
+This returns `val → V` and `other → ALIAS`. The query matches a direct
+reference. For an initializer such as `V + 1`, look for references among
+the expression's children.
+
 ## Compare compilations
 
 Suppose a build compiles this file twice, with `-DFLAG=1` and `-DFLAG=0`.
@@ -111,7 +142,7 @@ int second;
 #endif
 ```
 
-In schema 2, each distinct combination of source path, working directory
+Since schema 2, each distinct combination of source path, working directory
 and ordered arguments gets a compilation ID. Identical commands count once.
 For a compilation database, `relic-db.json` lists each source path once.
 Rebuild older databases to get the new facts.
