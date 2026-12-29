@@ -45,7 +45,16 @@ class PPTracer : public PPCallbacks {
 
 public:
   PPTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts, Preprocessor &pp)
-      : writer(w), sm(sm), lang_opts(lang_opts), pp(pp) {}
+      : writer(w), sm(sm), lang_opts(lang_opts), pp(pp) {
+    // In (Q int)x, Q can expand to const. Clang stores the qualifier
+    // on the type without its source location. Keep just macro tokens
+    // from the expanded stream, including those inside type operands.
+    pp.setTokenWatcher([this](const Token &token) {
+      auto loc = token.getLocation();
+      if (loc.isMacroID() && !token.isAnnotation() && !skip_location(loc))
+        macro_tokens.push_back(loc);
+    });
+  }
 
   bool skip_location(SourceLocation loc) {
     return loc.isInvalid() || sm.isWrittenInBuiltinFile(loc) || sm.isWrittenInCommandLineFile(loc) ||
@@ -369,6 +378,7 @@ public:
   std::vector<uint32_t> expansion_ids{0}; // index 0 means no parent
 
   llvm::DenseMap<uint32_t, unsigned> expansion_depth;
+  std::vector<SourceLocation> macro_tokens;
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
@@ -496,6 +506,24 @@ public:
       loc = sm.getImmediateSpellingLoc(loc);
     }
     return best;
+  }
+
+  // Argument substitution can reorder tokens relative to the source.
+  // Search in the same order used to compare the expression endpoints.
+  void index_macro_tokens() {
+    auto before = [&](SourceLocation a, SourceLocation b) { return sm.isBeforeInTranslationUnit(a, b); };
+    if (!std::is_sorted(macro_tokens.begin(), macro_tokens.end(), before))
+      std::sort(macro_tokens.begin(), macro_tokens.end(), before);
+  }
+
+  template <typename Record> void type_operand_macros(SourceRange range, Record record) const {
+    if (range.isInvalid() || macro_tokens.empty())
+      return;
+    auto before = [&](SourceLocation a, SourceLocation b) { return sm.isBeforeInTranslationUnit(a, b); };
+    auto it = std::lower_bound(macro_tokens.begin(), macro_tokens.end(), range.getBegin(), before);
+    for (; it != macro_tokens.end() && !before(range.getEnd(), *it); ++it)
+      if (auto use = expansion_id(*it))
+        record(use);
   }
 
   void EndOfMainFile() override { finish_expansions(); }

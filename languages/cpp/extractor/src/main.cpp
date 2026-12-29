@@ -47,6 +47,7 @@ public:
   void HandleTranslationUnit(ASTContext &ctx) override {
     // The AST can use a macro whose callback was delayed inside an argument.
     tracer.finish_expansions();
+    tracer.index_macro_tokens();
     visitor.TraverseDecl(ctx.getTranslationUnitDecl());
   }
 

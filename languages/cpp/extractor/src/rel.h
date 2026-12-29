@@ -35,7 +35,8 @@
   X(decl_stmt_decls)                                                          \
   X(func_decl_typedefs)                                                       \
   X(expr_reuse)                                                               \
-  X(macro_generated_by)
+  X(macro_generated_by)                                                       \
+  X(expr_macro_tokens)
 
 enum class Rel {
 #define X(name) name,

@@ -560,6 +560,46 @@ public:
     return tracer.expansion_id(expr ? expr->getExprLoc() : stmt->getBeginLoc());
   }
 
+  // sizeof(T) and (T)x have no child expression for T. Include
+  // tokens from the written type as well as the expression boundaries.
+  template <typename Record> void macro_tokens(const Expr *expr, Record record) const {
+    auto add = [&](SourceLocation loc) {
+      if (auto use = tracer.expansion_id(loc))
+        record(use);
+    };
+    add(expr->getBeginLoc());
+    add(expr->getEndLoc());
+    // A cast can wrap a whole statement expression. Scan the type
+    // between its parentheses, leaving the value to expr_child.
+    auto type = [&](const TypeSourceInfo *info) {
+      if (info)
+        tracer.type_operand_macros(info->getTypeLoc().getSourceRange(), record);
+    };
+    if (auto *cast = dyn_cast<CStyleCastExpr>(expr))
+      tracer.type_operand_macros({cast->getLParenLoc(), cast->getRParenLoc()}, record);
+    else if (auto *op = dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
+      if (op->isArgumentType())
+        tracer.type_operand_macros(op->getSourceRange(), record);
+    } else if (auto *other = dyn_cast<ExplicitCastExpr>(expr))
+      type(other->getTypeInfoAsWritten());
+    else if (auto *literal = dyn_cast<CompoundLiteralExpr>(expr))
+      type(literal->getTypeSourceInfo());
+    else if (auto *offset = dyn_cast<OffsetOfExpr>(expr))
+      type(offset->getTypeSourceInfo());
+    else if (auto *arg = dyn_cast<VAArgExpr>(expr))
+      type(arg->getWrittenTypeInfo());
+    else if (auto *vector = dyn_cast<ConvertVectorExpr>(expr))
+      type(vector->getTypeSourceInfo());
+    else if (auto *trait = dyn_cast<TypeTraitExpr>(expr))
+      tracer.type_operand_macros(trait->getSourceRange(), record);
+    else if (auto *selection = dyn_cast<GenericSelectionExpr>(expr)) {
+      if (!selection->isExprPredicate())
+        type(selection->getControllingType());
+      for (auto *info : selection->getAssocTypeSourceInfos())
+        type(info);
+    }
+  }
+
   bool VisitStmt(Stmt *s) {
     if (auto use = generating_macro(s))
       writer.row(Rel::macro_generated_by, node_id(s), use);
@@ -618,6 +658,7 @@ public:
       kind = expr->getStmtClassName();
 
     uint32_t expr_id = node_id(expr);
+    macro_tokens(expr, [&](uint32_t use) { writer.row(Rel::expr_macro_tokens, expr_id, use); });
     auto expr_type = type_id(expr->getType());
     emit_type(expr->getType());
     writer.row(Rel::exprs, expr_id, kind, enc_func());
@@ -1787,6 +1828,8 @@ private:
       // Two commands can expand different macros to the same value.
       if (auto use = visitor.generating_macro(stmt))
         sites.AddInteger(use);
+      if (auto *expr = dyn_cast<Expr>(stmt))
+        visitor.macro_tokens(expr, [&](uint32_t use) { sites.AddInteger(use); });
       add_span(stmt->getSourceRange());
       return true;
     }
