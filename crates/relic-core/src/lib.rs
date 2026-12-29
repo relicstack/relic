@@ -44,6 +44,9 @@ pub struct DbMeta {
     /// Record the build command or compilation database path.
     /// Use None when Relic extracts source files directly.
     pub build: Option<String>,
+    /// Record if the user requested facts from failed compilations.
+    #[serde(default)]
+    pub allow_partial: bool,
     /// Record the creation time in seconds since the Unix epoch.
     pub created_unix: u64,
     /// Record the first id that the extractor did not use.
@@ -55,7 +58,7 @@ pub struct DbMeta {
 
 const DB_META_VERSION: u32 = 1;
 /// The fact schema that this release writes.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const DB_META_FILE: &str = "relic-db.json";
 
 /// Select one source for the facts:
@@ -74,6 +77,8 @@ pub struct CreateDbOpts<'a> {
     /// Extract declarations only from this directory.
     /// Without this directory, the database also contains declarations from system headers.
     pub project_root: Option<&'a Path>,
+    /// Keep facts from failed compilations if true.
+    pub allow_partial: bool,
 }
 
 /// Extract facts into `opts.out`. Then write `relic-db.json`.
@@ -102,6 +107,14 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
         None => None,
     };
 
+    let mut command = Command::new(&extractor);
+    command
+        .current_dir(&out_abs)
+        .args(root_arg(root.as_deref()));
+    if opts.allow_partial {
+        command.arg("--allow-partial");
+    }
+
     // Keep this temporary directory until the extractor completes.
     let traced;
     let (sources, build_note): (Vec<String>, Option<String>) =
@@ -111,15 +124,13 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
             }
             (Some(cc), None) => {
                 let dir = compile_db_dir(cc)?;
-                let files = cc_files(&dir.join("compile_commands.json"))?;
-                extract_with_db(&extractor, &dir, &files, &out_abs, root.as_deref())?;
+                let files = add_compile_commands(&mut command, &dir)?;
                 (files, Some(format!("compile-commands: {}", cc.display())))
             }
             (None, Some(cmd)) => {
                 traced = tempfile::tempdir()?;
                 trace_build(&cfg.bear, cmd, traced.path())?;
-                let files = cc_files(&traced.path().join("compile_commands.json"))?;
-                extract_with_db(&extractor, traced.path(), &files, &out_abs, root.as_deref())?;
+                let files = add_compile_commands(&mut command, traced.path())?;
                 (files, Some(format!("build: {cmd}")))
             }
             (None, None) => {
@@ -133,11 +144,22 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
                             .with_context(|| format!("locating source {}", src.display()))?,
                     );
                 }
-                extract_sources(&extractor, &abs, opts.clang_args, &out_abs, root.as_deref())?;
+                command.args(&abs).arg("--").args(opts.clang_args);
                 (abs.iter().map(|p| p.display().to_string()).collect(), None)
             }
         };
 
+    // The extractor returns 3 after it records all compilation results.
+    // Stop on other errors, such as an invalid extractor option or a crash.
+    const COMPILATION_ERRORS: i32 = 3;
+    let status = command
+        .status()
+        .with_context(|| format!("running extractor {}", extractor.display()))?;
+    if !status.success() && status.code() != Some(COMPILATION_ERRORS) {
+        bail!("extractor {} failed with {status}", extractor.display());
+    }
+    flatten_facts(&out_abs)?;
+    let direct = build_note.is_none();
     let meta = DbMeta {
         version: DB_META_VERSION,
         schema_version: Some(SCHEMA_VERSION),
@@ -145,6 +167,7 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
         sources,
         clang_args: opts.clang_args.to_vec(),
         build: build_note,
+        allow_partial: opts.allow_partial,
         created_unix: unix_now(),
         next_id: take_id_state(&out_abs),
     };
@@ -152,6 +175,17 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
         out_abs.join(DB_META_FILE),
         serde_json::to_string_pretty(&meta)?,
     )?;
+    if !status.success() {
+        if opts.allow_partial {
+            eprintln!("relic: kept partial facts from failed compilations (--allow-partial)");
+        } else {
+            eprintln!("relic: discarded facts from failed compilations (use --allow-partial to keep them)");
+            // Preserve the error status for direct extraction after saving the database.
+            if direct {
+                bail!("one or more source files failed to compile");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -163,54 +197,14 @@ fn root_arg(project_root: Option<&Path>) -> Vec<String> {
     }
 }
 
-// Run direct extraction as `extractor <sources...> -- <clang flags>`.
-// Use the output directory as the current directory.
-fn extract_sources(
-    extractor: &Path,
-    sources: &[PathBuf],
-    clang_args: &[String],
-    out_abs: &Path,
-    project_root: Option<&Path>,
-) -> Result<()> {
-    let status = Command::new(extractor)
-        .current_dir(out_abs)
-        .args(root_arg(project_root))
-        .args(sources)
-        .arg("--")
-        .args(clang_args)
-        .status()
-        .with_context(|| format!("running extractor {}", extractor.display()))?;
-    if !status.success() {
-        bail!("extractor {} failed with {status}", extractor.display());
-    }
-    flatten_facts(out_abs)
-}
-
-// Run compilation database extraction as `extractor -p <db-dir> <files...>`.
-// Use the flags from the compilation database for each translation unit.
-// If the extractor fails, keep the facts from translation units that succeeded.
-fn extract_with_db(
-    extractor: &Path,
-    db_dir: &Path,
-    files: &[String],
-    out_abs: &Path,
-    project_root: Option<&Path>,
-) -> Result<()> {
+// Use the compilation database for all commands that refer to each file.
+fn add_compile_commands(command: &mut Command, db_dir: &Path) -> Result<Vec<String>> {
+    let files = cc_files(&db_dir.join("compile_commands.json"))?;
     if files.is_empty() {
         bail!("compilation database {} lists no files", db_dir.display());
     }
-    let status = Command::new(extractor)
-        .current_dir(out_abs)
-        .args(root_arg(project_root))
-        .arg("-p")
-        .arg(db_dir)
-        .args(files)
-        .status()
-        .with_context(|| format!("running extractor {}", extractor.display()))?;
-    if !status.success() {
-        eprintln!("relic: extractor reported errors ({status}); keeping facts that extracted");
-    }
-    flatten_facts(out_abs)
+    command.arg("-p").arg(db_dir).args(&files);
+    Ok(files)
 }
 
 // Read the next unused id from `id_state.json` into the database metadata.
@@ -288,7 +282,8 @@ fn trace_build(bear: &Path, cmd: &str, out_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// Read source file paths from `compile_commands.json` for the database metadata.
+// Pass each source path once. Clang looks up all commands for each path.
+// The compilations relation records the individual commands.
 fn cc_files(cc_json: &Path) -> Result<Vec<String>> {
     #[derive(serde::Deserialize)]
     struct Entry {
@@ -909,6 +904,7 @@ mod tests {
             compile_commands: None,
             build: None,
             project_root: None,
+            allow_partial: false,
         };
 
         let err = create_db(&cfg, &opts).unwrap_err();
@@ -1036,6 +1032,7 @@ mod tests {
             sources: vec!["/abs/foo.c".into()],
             clang_args: vec!["-I".into(), "inc".into()],
             build: Some("make -j".into()),
+            allow_partial: true,
             created_unix: 42,
             next_id: 7,
         };

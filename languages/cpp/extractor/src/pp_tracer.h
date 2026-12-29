@@ -13,6 +13,7 @@
 #include "llvm/ADT/SmallString.h"
 #include <cstdint>
 #include <filesystem>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -54,27 +55,15 @@ public:
     return (MD.getMacroInfo() != nullptr) == want_defined ? 1 : 0;
   }
 
-  // Stable id for a macro definition, keyed on its definition location, so a #define,
-  // its uses, and its #undef all resolve to the same id. 0 when the location has no file.
-  uint32_t loc_id(const char *kind, SourceLocation loc) {
-    PresumedLoc pl = sm.getPresumedLoc(loc);
-    if (pl.isInvalid())
-      return 0;
-    llvm::SmallString<256> path(pl.getFilename());
-    sm.getFileManager().makeAbsolutePath(path);
-    std::string where = std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
-                        std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
-    return writer.label(std::string(kind) + ":" + where);
+  // Add fields that can vary at one directive across compilations. Use
+  // flattened text so tabs separate fields even for complex macro arguments.
+  template <class... Fields> uint32_t loc_id(const char *kind, SourceLocation loc, const Fields &...fields) {
+    std::ostringstream details;
+    ((details << fields << '\t'), ...);
+    return loc_key_id(writer, sm, kind, loc, details.str());
   }
 
-  // A macro definition's stable id
   uint32_t macro_def_id(SourceLocation defloc) { return loc_id("macrodef", defloc); }
-  uint32_t include_id(SourceLocation loc) { return loc_id("include", loc); }
-  uint32_t cond_id(SourceLocation loc) { return loc_id("ppcond", loc); }
-  uint32_t macro_use_id(SourceLocation loc) { return loc_id("macrouse", loc); }
-  uint32_t macro_undef_id(SourceLocation loc) { return loc_id("macroundef", loc); }
-  uint32_t pragma_id(SourceLocation loc) { return loc_id("pragma", loc); }
-  uint32_t embed_id(SourceLocation loc) { return loc_id("embed", loc); }
 
   void MacroDefined(const Token &tok, const MacroDirective *md) override {
     const MacroInfo *mi = md->getMacroInfo();
@@ -125,7 +114,7 @@ public:
       sm.getFileManager().makeAbsolutePath(p);
       included_path = std::filesystem::path(std::string(p)).lexically_normal().string();
     }
-    uint32_t id = include_id(HashLoc);
+    uint32_t id = loc_id("include", HashLoc, flatten_ws(FileName), IsAngled, included_path);
     if (!id)
       return;
     bool is_next = IncludeTok.getIdentifierInfo() && IncludeTok.getIdentifierInfo()->getName() == "include_next";
@@ -142,17 +131,14 @@ public:
                  int taken) {
     if (skip_location(loc))
       return;
-    uint32_t id = cond_id(loc);
+    uint32_t opens_id = opener || cond_stack.empty() ? 0 : cond_stack.back();
+    uint32_t id = loc_id("ppcond", loc, kind, condition, opens_id, taken);
     if (!id)
       return;
-    uint32_t opens_id = 0;
-    if (opener) {
+    if (opener)
       cond_stack.push_back(id);
-    } else {
-      opens_id = cond_stack.empty() ? 0 : cond_stack.back();
-      if (closer && !cond_stack.empty())
-        cond_stack.pop_back();
-    }
+    else if (closer && !cond_stack.empty())
+      cond_stack.pop_back();
     emit_location(id, loc);
     writer.row(Rel::preproc_conds, id, kind, condition, opens_id, taken);
   }
@@ -210,7 +196,7 @@ public:
     if ((mi && mi->isBuiltinMacro()) || skip_location(loc))
       return;
     uint32_t def_id = (mi && !skip_location(mi->getDefinitionLoc())) ? macro_def_id(mi->getDefinitionLoc()) : 0;
-    uint32_t use_id = macro_use_id(loc);
+    uint32_t use_id = loc_id("macrouse", loc, macro_name(tok), def_id, "reference");
     if (!use_id)
       return;
     emit_location(use_id, loc);
@@ -223,11 +209,12 @@ public:
     if ((mi && mi->isBuiltinMacro()) || skip_location(MacroNameTok.getLocation()))
       return;
     uint32_t def_id = (mi && !skip_location(mi->getDefinitionLoc())) ? macro_def_id(mi->getDefinitionLoc()) : 0;
-    uint32_t use_id = macro_use_id(MacroNameTok.getLocation());
-    if (!use_id)
-      return;
-    emit_location(use_id, Range);
-    writer.row(Rel::macro_uses, use_id, macro_name(MacroNameTok), def_id, "expansion");
+    struct Argument {
+      unsigned index;
+      std::string before, after;
+    };
+    std::vector<Argument> args;
+    std::ostringstream details;
     if (Args) {
       for (unsigned a = 0; a < Args->getNumMacroArguments(); a++) {
         const Token *first = Args->getUnexpArgument(a);
@@ -236,7 +223,6 @@ public:
           continue;
         SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
         std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
-        writer.row(Rel::macro_args_pre, use_id, a, text);
 
         // Same argument after its own macros are expanded
         const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);
@@ -248,8 +234,19 @@ public:
             post += ' ';
           post += pp.getSpelling(tok);
         }
-        writer.row(Rel::macro_args_post, use_id, a, flatten_ws(post));
+        args.push_back({a, text, flatten_ws(post)});
+        details << a << '\t' << text << '\t' << args.back().after << '\t';
       }
+    }
+    auto name = macro_name(MacroNameTok);
+    uint32_t use_id = loc_id("macrouse", MacroNameTok.getLocation(), name, def_id, "expansion", details.str());
+    if (!use_id)
+      return;
+    emit_location(use_id, Range);
+    writer.row(Rel::macro_uses, use_id, name, def_id, "expansion");
+    for (const auto &arg : args) {
+      writer.row(Rel::macro_args_pre, use_id, arg.index, arg.before);
+      writer.row(Rel::macro_args_post, use_id, arg.index, arg.after);
     }
   }
 
@@ -261,7 +258,7 @@ public:
       return;
     const MacroInfo *mi = MD.getMacroInfo();
     uint32_t def_id = (mi && !skip_location(mi->getDefinitionLoc())) ? macro_def_id(mi->getDefinitionLoc()) : 0;
-    uint32_t undef_id = macro_undef_id(loc);
+    uint32_t undef_id = loc_id("macroundef", loc, def_id);
     if (!undef_id)
       return;
     emit_location(undef_id, loc);
@@ -271,7 +268,7 @@ public:
   void PragmaDirective(SourceLocation Loc, PragmaIntroducerKind) override {
     if (skip_location(Loc))
       return;
-    uint32_t id = pragma_id(Loc);
+    uint32_t id = loc_id("pragma", Loc);
     if (!id)
       return;
     auto [fid, off] = sm.getDecomposedLoc(Loc);
@@ -295,7 +292,7 @@ public:
       sm.getFileManager().makeAbsolutePath(p);
       resolved = std::filesystem::path(std::string(p)).lexically_normal().string();
     }
-    uint32_t id = embed_id(HashLoc);
+    uint32_t id = loc_id("embed", HashLoc, flatten_ws(FileName), IsAngled, resolved);
     if (!id)
       return;
     emit_location(id, HashLoc);

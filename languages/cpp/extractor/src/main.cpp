@@ -17,6 +17,9 @@
 #include "llvm/Support/CommandLine.h"
 #include <filesystem>
 #include <memory>
+#include <set>
+#include <unistd.h>
+#include <vector>
 
 using namespace clang;
 using namespace clang::tooling;
@@ -29,28 +32,19 @@ static llvm::cl::OptionCategory RelicCategory("relic-cpp-extractor options");
 llvm::cl::opt<std::string> ProjectRoot("project-root", llvm::cl::desc("only extract declarations under this directory"),
                                        llvm::cl::value_desc("dir"), llvm::cl::cat(RelicCategory));
 
+static llvm::cl::opt<bool> AllowPartial("allow-partial", llvm::cl::desc("keep facts from failed compilations"),
+                                        llvm::cl::cat(RelicCategory));
+
+// Tell the CLI that all commands ran and the database can be read even
+// though some commands failed. Other errors abort database creation.
+static constexpr int CompilationErrors = 3;
+
 class FactConsumer : public ASTConsumer {
 public:
-  FactConsumer(ASTContext &ctx, FactWriter &writer) : writer(writer), visitor(ctx, writer) {}
-  void HandleTranslationUnit(ASTContext &ctx) override {
-    // Extract each source file at most once per run. If the same file is
-    // compiled more than once (listed twice, or several compile-database
-    // entries for it), a second pass would mint fresh node ids and duplicate
-    // every node-keyed fact, since those ids no longer dedup across passes.
-    SourceManager &sm = ctx.getSourceManager();
-    PresumedLoc pl = sm.getPresumedLoc(sm.getLocForStartOfFile(sm.getMainFileID()));
-    if (pl.isValid()) {
-      llvm::SmallString<256> path(pl.getFilename());
-      sm.getFileManager().makeAbsolutePath(path);
-      std::string norm = std::filesystem::path(std::string(path)).lexically_normal().string();
-      if (!writer.first_time_extracting(norm))
-        return;
-    }
-    visitor.TraverseDecl(ctx.getTranslationUnitDecl());
-  }
+  FactConsumer(ASTContext &ctx, FactWriter &writer) : visitor(ctx, writer) {}
+  void HandleTranslationUnit(ASTContext &ctx) override { visitor.TraverseDecl(ctx.getTranslationUnitDecl()); }
 
 private:
-  FactWriter &writer;
   FactVisitor visitor;
 };
 
@@ -88,6 +82,18 @@ private:
   FactWriter &writer;
 };
 
+// Give ClangTool one complete command at a time. This keeps diagnostics,
+// preprocessor callbacks and AST traversal under the same compilation ID,
+// including commands that fail before Clang creates a frontend action.
+class SingleCommand : public CompilationDatabase {
+public:
+  explicit SingleCommand(const CompileCommand &command) : command(command) {}
+  std::vector<CompileCommand> getCompileCommands(StringRef) const override { return {command}; }
+
+private:
+  const CompileCommand &command;
+};
+
 int main(int argc, const char **argv) {
   auto parser = CommonOptionsParser::create(argc, argv, RelicCategory);
   if (!parser) {
@@ -100,8 +106,43 @@ int main(int argc, const char **argv) {
   FactWriter writer(std::filesystem::absolute("facts").string());
   FactActionFactory factory(writer);
 
-  ClangTool tool(parser->getCompilations(), parser->getSourcePathList());
-  int rc = tool.run(&factory);
+  int rc = 0;
+  std::set<std::string> sources;
+  for (const auto &source : parser->getSourcePathList()) {
+    std::string path = std::filesystem::path(getAbsolutePath(source)).lexically_normal().string();
+    if (!sources.insert(path).second)
+      continue;
+    auto commands = parser->getCompilations().getCompileCommands(path);
+    if (commands.empty()) {
+      llvm::errs() << "relic: no compile command for " << path << "\n";
+      rc = CompilationErrors;
+      continue;
+    }
+    std::set<std::pair<std::string, CommandLineArguments>> seen;
+    for (const auto &command : commands) {
+      auto directory = command.Directory.empty() ? std::filesystem::path{}
+                                                 : std::filesystem::absolute(command.Directory).lexically_normal();
+      if (directory.filename().empty() && directory.has_relative_path())
+        directory = directory.parent_path();
+      if (!seen.emplace(directory.string(), command.CommandLine).second)
+        continue;
+      writer.begin_compilation(path, directory.string(), command.CommandLine);
+      // ClangTool aborts the process if it cannot enter the build directory.
+      // Check the original path, including any symlinks, before invoking it.
+      bool success = false;
+      std::error_code error;
+      if (!std::filesystem::is_directory(command.Directory, error) || ::access(command.Directory.c_str(), X_OK) != 0) {
+        llvm::errs() << "relic: cannot enter working directory '" << command.Directory << "' for " << path << "\n";
+      } else {
+        SingleCommand db(command);
+        ClangTool tool(db, {path});
+        success = tool.run(&factory) == 0;
+      }
+      writer.end_compilation(success, AllowPartial);
+      if (!success)
+        rc = CompilationErrors;
+    }
+  }
   writer.write_id_state();
   return rc;
 }

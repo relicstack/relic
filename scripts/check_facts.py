@@ -35,7 +35,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 1)
+        self.assertEqual(self.metadata["schema_version"], 2)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -123,6 +123,344 @@ class FactTests(unittest.TestCase):
              if functions[func] == "update" and pos == "0"],
             ["increment"],
         )
+
+
+class CompilationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.db = self.root / "db"
+        self.source = self.root / "unit.c"
+
+    def relic(self, *args):
+        return subprocess.run(
+            [ROOT / "target/release/relic", *args], cwd=ROOT, timeout=60,
+            check=True, text=True, capture_output=True,
+        ).stdout
+
+    def extract(self, *commands, allow_partial=False):
+        if commands:
+            (self.root / "compile_commands.json").write_text(json.dumps(commands))
+            inputs = ["--compile-commands", self.root]
+        else:
+            inputs = [self.source, self.source]
+        if allow_partial:
+            inputs.append("--allow-partial")
+        self.relic("create-db", *inputs, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+
+    def command(self, *flags, directory=None):
+        return dict(directory=str(directory or self.root), file=str(self.source),
+                    arguments=["clang", *flags, "-c", str(self.source)])
+
+    def rows(self, name):
+        return [line.split("\t") for line in (self.db / f"{name}.facts").read_text().splitlines()]
+
+    def membership(self):
+        for unit, first, last in self.rows("compilation_node_ranges"):
+            self.assertLessEqual(int(first), int(last))
+            for node in range(int(first), int(last) + 1):
+                yield unit, str(node)
+
+    def test_flag_variants(self):
+        self.source.write_text("""\
+#if FLAG
+int first;
+#else
+int second;
+#endif
+""")
+        enabled = self.command("-DFLAG=1")
+        self.extract(enabled, enabled, self.command("-DFLAG=0"))
+        commands = self.rows("compilations")
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(len({unit for unit, *_ in commands}), 2)
+        self.assertEqual(len({file for _, file, *_ in commands}), 1)
+        self.assertEqual(len({cond for cond, kind, *_ in self.rows("preproc_conds")
+                              if kind == "if"}), 2)
+
+        query = self.root / "variants.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(flag:symbol, name:symbol, taken:number)
+.output result
+result(flag, name, taken) :-
+    compilations(unit, _, _, 1),
+    compilation_args(unit, 1, flag),
+    compilation_nodes(unit, decl),
+    var_decls(decl, var, _),
+    variables(var, name, "Global", _, _),
+    compilation_nodes(unit, cond),
+    preproc_conds(cond, "if", "FLAG", _, taken).
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual(json.loads(output)["result"], [
+            dict(flag="-DFLAG=1", name="first", taken=1),
+            dict(flag="-DFLAG=0", name="second", taken=0),
+        ])
+
+    def test_shared_and_variant_declarations(self):
+        (self.root / "api.h").write_text("""\
+/// A shared definition.
+static inline int stable(void) { return 7; }
+static inline int variant(void) { return FLAG; }
+""")
+        self.source.write_text('#include "api.h"\nint f(void) { return FLAG; }\nint common;\n')
+        self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
+        functions = {fid: name for fid, name, *_ in self.rows("functions")}
+        self.assertCountEqual(functions.values(), ["stable", "variant", "f"])
+        self.assertEqual(len(self.rows("variables")), 1)
+        self.assertEqual(len(self.rows("var_decls")), 1)
+        self.assertEqual(len(self.rows("returns")), 5)
+        values = {expr: value for expr, value, _ in self.rows("const_values")}
+        flags = {unit: arg for unit, index, arg in self.rows("compilation_args") if index == "1"}
+        self.assertCountEqual(flags.values(), ["-DFLAG=0", "-DFLAG=1"])
+        for unit, arg in flags.items():
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            self.assertEqual([functions[f] for comment, f in self.rows("comment_binding")
+                              if comment in nodes], ["stable"])
+            self.assertEqual(sum(decl in nodes for decl, *_ in self.rows("var_decls")), 1)
+            self.assertCountEqual(
+                [(functions[func], values[expr]) for expr, func in self.rows("returns")
+                 if expr in nodes],
+                [("stable", "7"), ("variant", arg[-1]), ("f", arg[-1])],
+            )
+
+    def test_failed_variant_isolated_in_either_order(self):
+        (self.root / "shared.h").write_text("""\
+#define INIT 42
+static inline int shared(void) { return INIT; }
+""")
+        (self.root / "broken.h").write_text("#define FAILED 1\nint partial = FAILED;\n")
+        self.source.write_text("""\
+#include "shared.h"
+#if BROKEN
+#include "broken.h"
+#include "missing.h"
+#else
+int valid = INIT;
+#endif
+""")
+        good, bad = self.command("-DBROKEN=0"), self.command("-DBROKEN=1")
+        self.extract(good)
+        # When success comes first, its rows and ids must survive unchanged.
+        metadata = {"compilations", "compilation_args"}
+        baseline = {p.stem: p.read_bytes() for p in self.db.glob("*.facts")
+                    if p.stem not in metadata}
+        for order in [(good, bad), (bad, good)]:
+            for partial in (True, False):
+                with self.subTest(first=order[0]["arguments"][1], allow_partial=partial):
+                    self.extract(*order, allow_partial=partial)
+                    commands = self.rows("compilations")
+                    self.assertEqual([ok for *_, ok in commands],
+                                     ["1" if cmd == good else "0" for cmd in order])
+                    self.assertEqual(len({file for _, file, *_ in commands}), 1)
+                    self.assertCountEqual([row[2] for row in self.rows("compilation_args")
+                                           if row[1] == "1"], ["-DBROKEN=0", "-DBROKEN=1"])
+                    meta = json.loads((self.db / "relic-db.json").read_text())
+                    self.assertEqual(meta["allow_partial"], partial)
+                    variables = {var: name for var, name, *_ in self.rows("variables")}
+                    self.assertCountEqual(variables.values(),
+                                          ["valid", "partial"] if partial else ["valid"])
+                    self.assertCountEqual([name for _, name, *_ in self.rows("macros")],
+                                          ["INIT", "FAILED"] if partial else ["INIT"])
+                    self.assertEqual(any(Path(name).name == "broken.h"
+                                         for _, name in self.rows("files")), partial)
+                    self.assertEqual(any(name == "missing.h"
+                                         for _, name, *_ in self.rows("includes")), partial)
+                    (shared, *_), = self.rows("func_decls")
+                    for unit, _, _, ok in commands:
+                        nodes = {node for owner, node in self.membership() if owner == unit}
+                        if ok == "0" and not partial:
+                            self.assertFalse(nodes)
+                            continue
+                        self.assertIn(shared, nodes)
+                        self.assertEqual([variables[var] for decl, var, _ in self.rows("var_decls")
+                                          if decl in nodes], ["valid" if ok == "1" else "partial"])
+                    if order[0] == good and not partial:
+                        for name, expected in baseline.items():
+                            self.assertEqual((self.db / f"{name}.facts").read_bytes(),
+                                             expected, name)
+
+    def test_failed_command_only(self):
+        self.source.write_text('#define X 3\nint partial = X;\n#include "missing.h"\n')
+        self.extract(self.command())
+        self.assertEqual(self.rows("compilations")[0][-1], "0")
+        self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
+                         {"compilations", "compilation_args", "files", "folders"})
+
+    def test_missing_working_directory_between_successes(self):
+        self.source.write_text("int shared;\nint x = VALUE;\n")
+        self.extract(self.command("-DVALUE=1"),
+                     self.command("-DVALUE=2", directory=self.root / "missing"),
+                     self.command("-DVALUE=3"))
+        commands = self.rows("compilations")
+        self.assertEqual([ok for *_, ok in commands], ["1", "0", "1"])
+        self.assertCountEqual([value for _, value, _ in self.rows("const_values")],
+                              ["1", "3"])
+        self.assertEqual({unit for unit, _ in self.membership()},
+                         {commands[0][0], commands[2][0]})
+
+    def test_direct_sources_continue_after_failure(self):
+        self.source.write_text('int partial;\n#include "missing.h"\n')
+        other = self.root / "other.c"
+        other.write_text("int valid;\n")
+        args = ["create-db", self.source, other, "--lang", "cpp",
+                "--project-root", self.root, "-o", self.db]
+        with self.assertRaises(subprocess.CalledProcessError) as failure:
+            self.relic(*args)
+        self.assertIn("--allow-partial", failure.exception.stderr)
+        self.assertFalse(json.loads((self.db / "relic-db.json").read_text())["allow_partial"])
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["valid"])
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["0", "1"])
+        self.relic(*args, "--allow-partial")
+        self.assertCountEqual([name for _, name, *_ in self.rows("variables")],
+                              ["valid", "partial"])
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["0", "1"])
+
+    def test_working_directory_and_failed_command(self):
+        self.source.write_text('#include "config.h"\n')
+        dirs = [self.root / name for name in ("left", "missing", "right")]
+        for directory in dirs:
+            directory.mkdir()
+            if directory.name != "missing":
+                (directory / "config.h").write_text(f"int {directory.name};\n")
+        self.extract(*(self.command("-I.", directory=directory) for directory in dirs))
+        self.assertCountEqual(
+            [(Path(directory).name, ok) for _, _, directory, ok in self.rows("compilations")],
+            [("left", "1"), ("missing", "0"), ("right", "1")],
+        )
+        self.assertCountEqual([name for _, name, *_ in self.rows("variables")], ["left", "right"])
+
+    def test_header_dependencies_and_preprocessor_events(self):
+        (self.root / "shared.h").write_text("""\
+#define ID(x) (x)
+#define BASE 7
+enum { K = FLAG };
+typedef WORD word;
+static const int c = FLAG;
+static inline int value(void) { return K; }
+static inline int size(void) { return sizeof(word); }
+static inline int constant(void) { return c; }
+static inline int expanded(void) { return ID(FLAG) + BASE; }
+""")
+        self.source.write_text('#include "shared.h"\n')
+        self.extract(self.command("-DFLAG=0", "-DWORD=char"),
+                     self.command("-DFLAG=1", "-DWORD=int"))
+        names = {fid: name for fid, name, *_ in self.rows("functions")}
+        values = {expr: value for expr, value, _ in self.rows("const_values")}
+        self.assertCountEqual([name for _, name, *_ in self.rows("macros")], ["BASE", "ID"])
+        self.assertEqual(sum(name == "BASE" for _, name, *_ in self.rows("macro_uses")), 1)
+        for unit, _, _, ok in self.rows("compilations"):
+            self.assertEqual(ok, "1")
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            flag, = [arg[-1] for owner, _, arg in self.rows("compilation_args")
+                     if owner == unit and arg.startswith("-DFLAG=")]
+            self.assertTrue(all(mid in nodes for mid, *_ in self.rows("macros")))
+            self.assertEqual([text for use, _, text in self.rows("macro_args_post")
+                              if use in nodes], [flag])
+            self.assertCountEqual(
+                [(names[func], values[expr]) for expr, func in self.rows("returns")
+                 if expr in nodes],
+                [("value", flag), ("size", "4" if flag == "1" else "1"),
+                 ("constant", flag), ("expanded", str(7 + int(flag)))],
+            )
+
+    def test_equal_branches_keep_source_lines(self):
+        self.source.write_text("""\
+int f(void) {
+#if FLAG
+    return 3;
+#else
+    return 3;
+#endif
+}
+""")
+        self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
+        lines = {node: line for node, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([lines[expr] for expr, _ in self.rows("returns")], ["3", "5"])
+
+    def test_compiled_and_included_source(self):
+        self.source.write_text('int g(void); int f(void) { return g(); }\n')
+        wrapper = self.root / "wrapper.c"
+        wrapper.write_text('#include "unit.c"\n')
+        self.relic("create-db", wrapper, self.source, "--lang", "cpp",
+                   "--project-root", self.root, "-o", self.db)
+        (call, *_), = self.rows("calls")
+        self.assertEqual(sum(node == call for _, node in self.membership()), 2)
+
+    def test_equivalent_commands_share_occurrences(self):
+        self.source.write_text('int g(void); int f(void) { return g(); }\n')
+        self.extract(self.command("-fPIC"), self.command("-fno-pic"))
+        self.assertEqual(len(self.rows("compilations")), 2)
+        (call, *_), = self.rows("calls")
+        self.assertEqual(sum(node == call for _, node in self.membership()), 2)
+
+    def test_header_resolves_file_local_callees(self):
+        (self.root / "api.h").write_text('static inline int f(void) { return cb(); }\n')
+        other = self.root / "other.c"
+        for source in [self.source, other]:
+            source.write_text('static int cb(void) { return 1; }\n#include "api.h"\n')
+        self.relic("create-db", self.source, other, "--lang", "cpp",
+                   "--project-root", self.root, "-o", self.db)
+        self.assertEqual(len({target for _, _, target, _ in self.rows("calls")}), 2)
+        for unit, *_ in self.rows("compilations"):
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            target, = [callee for call, _, callee, _ in self.rows("calls") if call in nodes]
+            self.assertTrue(any(decl in nodes and fid == target
+                                for decl, fid, _ in self.rows("func_decls")))
+
+    def test_noreturn_changes_control_flow(self):
+        self.source.write_text("""\
+#if FLAG
+_Noreturn
+#endif
+void die(void);
+int f(int x) { if (x) die(); return 1; }
+""")
+        self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
+        calls = {call for call, *_ in self.rows("calls")}
+        self.assertEqual(len(calls), 2)
+        for unit, _, arg in self.rows("compilation_args"):
+            if not arg.startswith("-DFLAG="):
+                continue
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            call, = calls & nodes
+            self.assertEqual(any(pred == call for pred, *_ in self.rows("cfg_edge")),
+                             arg == "-DFLAG=0")
+            for pred, succ, _ in self.rows("cfg_edge"):
+                self.assertEqual(pred in nodes, succ in nodes)
+
+    def test_variant_field_order_and_sites(self):
+        self.source.write_text("""\
+struct S {
+#if FLAG
+    int a, b;
+    int x;
+#else
+    int b, a;
+    int x;
+#endif
+};
+struct S s = {1};
+""")
+        self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
+        names = {field: name for field, name, *_ in self.rows("fields")}
+        self.assertCountEqual([line for field, _, line, *_ in self.rows("locations")
+                               if names.get(field) == "x"], ["4", "7"])
+        for unit, _, arg in self.rows("compilation_args"):
+            if not arg.startswith("-DFLAG="):
+                continue
+            nodes = {node for owner, node in self.membership() if owner == unit}
+            self.assertEqual([names[field] for agg, _, field, *_ in self.rows("field_inits")
+                              if agg in nodes], ["a" if arg == "-DFLAG=1" else "b"])
+
+    def test_duplicate_direct_source(self):
+        self.source.write_text("int x;\n")
+        self.extract()
+        self.assertEqual(len(self.rows("compilations")), 1)
+        self.assertEqual(len(self.rows("var_decls")), 1)
 
 
 if __name__ == "__main__":

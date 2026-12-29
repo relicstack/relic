@@ -3,7 +3,8 @@
 - **Platform.** The supported target is C on Linux with Clang 22 and Soufflé.
 - **C++.** Support for classes, templates and virtual dispatch is incomplete.
 - **Build coverage.** Build tracing misses files that were already up to date.
-  Relic extracts each source file once, even when compiler flags differ.
+  Queries that join only on shared function or variable IDs can combine
+  results from [different compilations](writing-a-query.md#compare-compilations).
 - **Preprocessing.** Relic omits `#error`, `#warning` and `#line`. Macro
   expansions can share locations or lose their original spelling.
 - **Memory.** Large projects can require substantial memory during extraction

@@ -5,12 +5,14 @@
 #include "util.h"
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/ODRHash.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
+#include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
@@ -34,12 +36,12 @@ public:
     if (!in_project(d->getLocation(), ctx.getSourceManager()))
       return true;
 
-    // If we have visited this declaration before, skip it. This is a
-    // once-per-declaration deduplication, so a header included in several
-    // translation units is only extracted once.
-    std::string key = decl_key(d);
-    if (!key.empty() && !writer.first_time_extracting_decl(key))
+    // A site may be compiled directly, included, or seen with different flags.
+    // Share it only when the declaration and its resolved dependencies agree.
+    std::string key = current_function ? "" : decl_key(d);
+    if (!key.empty() && writer.reuse_decl(key))
       return true;
+    size_t start = writer.node_count();
 
     // Record current function context, so we can emit the enclosing function
     // for statements and expressions.
@@ -59,6 +61,8 @@ public:
     // children.
     bool r = RecursiveASTVisitor::TraverseDecl(d);
 
+    if (!key.empty())
+      writer.finish_decl(key, start);
     current_function = prev;
     current_function_id = prev_id;
 
@@ -1127,10 +1131,103 @@ private:
       writer.row(Rel::comment_binding, cid, entity_id);
   }
 
+  // ODRHash alone can treat "return K" as unchanged when a command
+  // changes the value of K or selects a different declaration of K.
+  class Dependencies : public ConstDynamicRecursiveASTVisitor {
+    FactVisitor &visitor;
+    ODRHash &hash;
+
+  public:
+    Dependencies(FactVisitor &visitor, ODRHash &hash) : visitor(visitor), hash(hash) {}
+
+    llvm::FoldingSetNodeID sites;
+
+    void add_span(SourceRange range) {
+      // The same code can occur on different lines in #if and #else.
+      const auto &sm = visitor.ctx.getSourceManager();
+      for (auto loc : {range.getBegin(), range.getEnd()}) {
+        auto pl = sm.getPresumedLoc(loc);
+        if (pl.isValid()) {
+          sites.AddInteger(pl.getLine());
+          sites.AddInteger(pl.getColumn());
+        }
+      }
+    }
+
+    void add_attributes(const Decl *decl) {
+      if (const auto *fn = dyn_cast<FunctionDecl>(decl))
+        sites.AddBoolean(fn->isNoReturn());
+      for (auto *attr : decl->attrs()) {
+        sites.AddInteger(static_cast<unsigned>(attr->getKind()));
+        std::string text;
+        llvm::raw_string_ostream out(text);
+        attr->printPretty(out, visitor.ctx.getPrintingPolicy());
+        sites.AddString(text);
+      }
+    }
+
+    bool VisitDecl(const Decl *decl) override {
+      add_span(decl->getSourceRange());
+      add_attributes(decl);
+      return true;
+    }
+
+    bool VisitStmt(const Stmt *stmt) override {
+      add_span(stmt->getSourceRange());
+      return true;
+    }
+
+    bool VisitDeclRefExpr(const DeclRefExpr *ref) override {
+      auto *decl = ref->getDecl();
+      sites.AddInteger(visitor.usr_id(decl));
+      add_attributes(decl);
+      if (auto *constant = dyn_cast<EnumConstantDecl>(decl))
+        hash.AddStructuralValue(APValue(constant->getInitVal()));
+      return true;
+    }
+
+    bool VisitInitListExpr(const InitListExpr *list) override {
+      // A positional initializer depends on the active field order.
+      if (list->getType().isNull())
+        return true;
+      if (auto *record = list->getType()->getAs<RecordType>())
+        for (auto *field : record->getDecl()->fields())
+          sites.AddInteger(visitor.usr_id(field));
+      return true;
+    }
+
+    bool VisitExpr(const Expr *expr) override {
+      auto type = expr->getType();
+      if (type.isNull())
+        return true;
+      hash.AddQualType(type.getCanonicalType());
+      // Check values supplied by the surrounding declaration or target.
+      // Folding every enclosing operator would repeatedly evaluate long
+      // macro expansions already covered by the structural hash.
+      if (!isa<DeclRefExpr, UnaryExprOrTypeTraitExpr, OffsetOfExpr>(expr))
+        return true;
+      if (!expr->isValueDependent() && !expr->isTypeDependent() &&
+          (type->isIntegralOrEnumerationType() || type->isRealFloatingType())) {
+        Expr::EvalResult result;
+        bool folded = expr->EvaluateAsRValue(result, visitor.ctx) && (result.Val.isInt() || result.Val.isFloat());
+        hash.AddBoolean(folded);
+        if (folded)
+          hash.AddStructuralValue(result.Val);
+      }
+      return true;
+    }
+
+    bool VisitTypeLoc(TypeLoc loc) override {
+      if (!loc.isNull())
+        hash.AddQualType(loc.getType().getCanonicalType());
+      return true;
+    }
+  };
+
   // What makes two walks of a declaration "the same one", for the dedup gate.
   // Empty means do not gate.
   //
-  // Three parts, each earning its place:
+  // The key includes the resolved dependencies and sites above, plus these fields.
   //   kind  what sort of declaration, so two different ones written at the
   //         same spot by one macro cannot collide.
   //   usr   the entity, when it has a name. A prototype and its definition
@@ -1187,6 +1284,9 @@ private:
       return "";
     }
 
+    Dependencies deps(*this, hash);
+    deps.TraverseDecl(d);
+
     // Named declarations add their entity; the unnamed ones rely on kind + loc.
     llvm::SmallString<128> usr;
     if (const auto *nd = dyn_cast<NamedDecl>(d))
@@ -1203,7 +1303,8 @@ private:
     sm.getFileManager().makeAbsolutePath(path);
     std::string where = std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
                         std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
-    return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash());
+    return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash()) + ":" +
+           std::to_string(deps.sites.ComputeHash());
   }
 
   ASTContext &ctx;

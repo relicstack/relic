@@ -1,6 +1,62 @@
 #pragma once
 #include "core.dl"
 
+// compilations(compilation_id, file_id, directory, succeeded): one compile
+// command for a main source file. A different working directory or argument
+// list gives the same file a different compilation_id. Argument order matters.
+//   e.g. `clang -DFLAG=1 -c unit.c` in /src -> (c1, <unit.c>, "/src", 1)
+//        `clang -DFLAG=0 -c unit.c` in /src -> (c2, <unit.c>, "/src", 1)
+//   succeeded: 1 if Clang completed extraction, 0 if it failed. Relic keeps
+//              the command metadata in both cases. Only --allow-partial
+//              keeps nodes from a failed compilation.
+// joins:
+//   file_id        : join files(file_id, name) for the main source path
+//   compilation_id : join compilation_args(compilation_id, index, argument)
+//                    for the command, compilation_nodes(compilation_id, _)
+//                    for the nodes it produced
+.decl compilations(compilation_id:Id, file_id:Id, directory:symbol, succeeded:number)
+.input compilations
+
+// compilation_args(compilation_id, index, argument): one argument of the
+// command Clang reads before it adjusts the flags for syntax checking.
+//   e.g. `clang -DFLAG=1 -c unit.c` -> (c1, 0, "clang"), (c1, 1, "-DFLAG=1"),
+//        (c1, 2, "-c"), (c1, 3, "unit.c")
+//   index: 0 for the compiler executable, 1 for the first argument after it
+// joins:
+//   compilation_id : join compilations(compilation_id, file_id, directory, 1)
+//                    for the file and working directory of a successful run
+.decl compilation_args(compilation_id:Id, index:number, argument:symbol)
+.input compilation_args
+
+// compilation_node_ranges(compilation_id, first_id, last_id): one run of
+// consecutive node ids in a compilation, from first_id through last_id inclusive.
+// Use compilation_nodes below to query individual ids.
+//   e.g. nodes 20, 21, 22 and 25 -> (c1, 20, 22), (c1, 25, 25)
+// joins:
+//   compilation_id : join compilations(compilation_id, file_id, _, _)
+//                    for the compilation's main source file. Nodes in the
+//                    range can also come from included headers.
+.decl compilation_node_ranges(compilation_id:Id, first_id:Id, last_id:Id)
+.input compilation_node_ranges
+
+// compilation_nodes(compilation_id, node_id): one AST node or preprocessor
+// event in a compilation, derived from compilation_node_ranges. An unchanged
+// declaration can belong to several compilations.
+//   e.g. `int x;` in a header included by c1 and c2 -> (c1, <decl of x>),
+//        (c2, <decl of x>)
+// joins:
+//   compilation_id : join compilation_args(compilation_id, _, argument)
+//                    for the flags used to compile this node
+//   node_id        : join var_decls(node_id, var_id, _) or
+//                    func_decls(node_id, func_id, _) for the entity declared
+//                    at this site
+//   node_id        : join preproc_conds(node_id, kind, condition, _, taken)
+//                    for the branch outcome in this compilation
+.decl compilation_nodes(compilation_id:Id, node_id:Id)
+compilation_nodes(unit, node) :-
+    compilation_node_ranges(unit, lo, hi),
+    node = as(range(lo, hi + 1), Id).
+
 // functions(func_id, name, kind, is_variadic): a function entity, keyed by a
 // stable id (its USR).
 //   e.g. `int main() {...}` -> (id, "main", "Function", 0)
