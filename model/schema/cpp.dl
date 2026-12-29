@@ -643,9 +643,31 @@ compilation_nodes(unit, node) :-
 // in Clang's control-flow graph. Edges connect consecutive nodes in a block
 // and the last node of a block to each successor's first node. Empty blocks
 // are skipped. A branch can have more than one successor.
-// Join either endpoint to stmts or exprs and enc_func_id to functions.
+// Join both endpoints to cfg_nodes and enc_func_id to functions. A step
+// created by Clang for the graph need not appear in stmts or exprs.
 .decl cfg_edge(pred_id:Id, succ_id:Id, enc_func_id:Id)
 .input cfg_edge
+
+// cfg_nodes(node_id, kind, enc_func_id): one statement or expression in
+// Clang's control-flow graph, including a step with no incoming or outgoing
+// edges. kind is the Clang class name, e.g. BinaryOperator for a + b.
+// joins:
+//   node_id     : join get_location for its source position when available,
+//                 or exprs for the operator on a source expression
+//   enc_func_id : join functions for the enclosing function
+.decl cfg_nodes(node_id:Id, kind:symbol, enc_func_id:Id)
+.input cfg_nodes
+
+// cfg_decls(node_id, stmt_id, decl_id): one step of a declaration that
+// Clang split for control flow. In int x = a(), y = b(x); the step for x
+// precedes the call to b. Both steps share the written DeclStmt.
+// joins:
+//   node_id : join cfg_nodes or get_location for the declarator
+//   stmt_id : join stmts for the written statement
+//   decl_id : join decl_stmt_decls(stmt_id, index, decl_id) for the slot,
+//             or var_decls for a variable declared at this site
+.decl cfg_decls(node_id:Id, stmt_id:Id, decl_id:Id)
+.input cfg_decls
 
 // expr_types(expr_id, type_id, value_category, enc_func_id): the type of an
 // expression and its value category.
