@@ -1086,6 +1086,22 @@ compilation_nodes(unit, node) :-
 .decl macro_undefs(undef_id:Id, name:symbol, macro_id:Id)
 .input macro_undefs
 
+// macro_token_spellings(compilation_id, use_id, index, text, file_id, line, column, is_argument):
+// tokens delivered to the parser by a macro expansion. In `#define ADD(x) ((x)+1)`
+// followed by `ADD(n)`, + points to the definition and n points to the argument.
+//   index: starts at 0 for each invocation in a command, in output order
+//   text: expanded token spelling with tabs and line breaks flattened
+//   file_id, line, column: physical spelling site, starting at 1. All three
+//             are 0 for generated tokens such as a pasted identifier or a -D value.
+//   is_argument: 1 for an argument of this invocation. In DUP(ADD(n)),
+//                the plus supplied by ADD still has 0 in both copies.
+// joins:
+//   use_id : join macro_uses for the macro and get_location for the expansion
+//   file_id : join files for the path where this token was written
+//   compilation_id : join compilations to distinguish flags at a shared invocation
+.decl macro_token_spellings(compilation_id:Id, use_id:Id, index:number, text:symbol, file_id:Id, line:number, column:number, is_argument:number)
+.input macro_token_spellings
+
 // macro_generated_by(node_id, use_id): the expansion that supplied
 // the expression's main token or the first token of a statement.
 //   e.g. `#define PAIR INC(1) + INC(2)` -> the outer + belongs to PAIR.

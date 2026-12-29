@@ -41,7 +41,8 @@
   X(attribute_arg_names) X(attribute_arg_constants) X(attribute_arg_types) X(attribute_arg_exprs)\
   X(nonnull_params)                                                           \
   X(compilation_original_args)                                                \
-  X(file_folders) X(folder_parents)
+  X(file_folders) X(folder_parents)                                           \
+  X(macro_token_spellings)
 
 enum class Rel {
 #define X(name) name,
