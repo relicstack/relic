@@ -503,7 +503,7 @@ compilation_nodes(unit, node) :-
 //   e.g. `int x; char *p;` -> (id1, "int"), (id2, "char *")
 // joins:
 //   type_id : join derived_types / builtin_types / user_types / array_sizes /
-//             pointer_sizes / vector_sizes for its structure and size
+//             pointer_sizes / vector_sizes / complex_sizes for its structure and size
 .decl types(type_id:Id, name:symbol)
 .input types
 
@@ -518,10 +518,10 @@ compilation_nodes(unit, node) :-
 .input func_ret
 
 // derived_types(type_id, kind, element_id): a type built from another type - a
-// pointer, reference, member-pointer, array, vector or qualified type.
+// pointer, reference, member-pointer, array, vector, complex or qualified type.
 // `type_id` is the derived type, and `element_id` the type it is built from.
 // `kind` names the derivation ("Pointer", "Reference", "MemberPointer",
-// "Array", "Vector") or the qualifiers (e.g. "const").
+// "Array", "Vector", "Complex") or the qualifiers (e.g. "const").
 //   e.g. `char *` -> (<id of "char *">, "Pointer", <id of "char">)
 // A chain decomposes fully: `char **` -> Pointer to `char *` -> Pointer to `char`,
 // so following `element_id` through `derived_types` walks the type down to its
@@ -546,6 +546,16 @@ compilation_nodes(unit, node) :-
 //   type_id : join types(type_id, name) for its spelling
 .decl builtin_types(type_id:Id, kind:symbol, size:number, sign:symbol, alignment:number)
 .input builtin_types
+
+// complex_sizes(type_id, byte_size, alignment): the target size and byte
+// alignment of the canonical complex type, including both parts. Extra
+// alignment on a declaration or typedef does not change this layout.
+//   e.g. `_Complex double z;` -> (<complex double>, 16, 8) on x86-64
+// joins:
+//   type_id : join derived_types(type_id, "Complex", element_id) and
+//             types(element_id, name) for the type of either part (double here)
+.decl complex_sizes(type_id:Id, byte_size:number, alignment:number)
+.input complex_sizes
 
 // vector_sizes(type_id, num_elements, byte_size, alignment): a fixed-size
 // vector. The size and alignment are in bytes and depend on the target.

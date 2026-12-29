@@ -1363,6 +1363,16 @@ private:
       }
     }
 
+    // Both parts of _Complex double have type double. The size belongs
+    // to the pair, while its alignment can match a single component.
+    if (auto *complex_type = qt->getAs<ComplexType>()) {
+      if (auto element = emit_type(complex_type->getElementType()))
+        writer.row(Rel::derived_types, id, "Complex", element);
+      if (!qt->isDependentType())
+        writer.row(Rel::complex_sizes, id, ctx.getTypeSizeInChars(qt).getQuantity(),
+                   ctx.getTypeAlignInChars(qt).getQuantity());
+    }
+
     // A three-element float vector can occupy 16 bytes. The lane count
     // excludes padding, but sizeof includes it.
     if (auto *vector = qt->getAs<VectorType>()) {
