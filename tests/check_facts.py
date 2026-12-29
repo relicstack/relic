@@ -186,6 +186,33 @@ class CompilationTests(unittest.TestCase):
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
+    def test_comment_boundaries(self):
+        self.load_fixture("comments")
+        self.extract(self.command())
+        starts = {node: (int(line), int(col)) for node, _, line, col, *_ in self.rows("locations")}
+        self.assertCountEqual(
+            [(starts[node], text, kind) for node, text, kind in self.rows("comments")],
+            [
+                ((1, 1), "/* hello */", "block"),
+                ((2, 1), "/* first */", "block"),
+                ((2, 12), "/* second */", "block"),
+                ((3, 1), "/** Size in bytes. */", "doc"),
+                ((4, 14), "/* units */", "block"),
+                ((5, 1), "/* two lines */", "block"),
+                ((7, 1), "// trailing line", "line"),
+            ],
+        )
+        variables = {var: name for var, name, *_ in self.rows("variables")}
+        self.assertEqual([(starts[comment], variables[var]) for comment, var in self.rows("comment_binding")],
+                         [((3, 1), "size")])
+
+    def test_comments_at_end_of_file(self):
+        (self.root / "item.h").write_bytes(b"/* item */int item;\r\n/* end */")
+        self.source.write_bytes(b'#include "item.h"\r\n// no final newline')
+        self.extract(self.command())
+        self.assertCountEqual([text for _, text, _ in self.rows("comments")],
+                              ["/* item */", "/* end */", "// no final newline"])
+
     def test_statement_expression_bodies(self):
         self.load_fixture("statement_expression")
         self.extract(self.command("-std=gnu11"))
