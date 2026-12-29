@@ -129,12 +129,26 @@ compilation_nodes(unit, node) :-
 // `index`, of type `type_id`.
 //   e.g. `void run(char *cmd)` -> cmd is (id, <id of "char *">, run, 0)
 // joins:
-//   param_id : join get_location(param_id, ...) for its source span
-//   param_id : join variables(param_id, ...) for the parameter as a variable
+//   param_id : join get_location(param_id, ...) for its source spans or
+//              param_decls for a particular spelling and declaration
+//   param_id : join variables(param_id, ...) for the parameter in a definition
 //   type_id  : join types(type_id, name) for its spelling
 //   func_id  : join functions(func_id, name, kind, _) for the owning function
 .decl func_params(param_id:Id, type_id:Id, func_id:Id, index:number)
 .input func_params
+
+// param_decls(site_id, decl_id, index, param_id, name): a parameter as
+// written at one function declaration or definition. Index starts at 0.
+//   e.g. `void f(int x); void f(int y) {}` -> (s1, d1, 0, p, "x"),
+//                                           (s2, d2, 0, p, "y")
+//   An unnamed parameter has name "". A parameter supplied implicitly
+//   by a function typedef or an inherited prototype has no written site.
+// joins:
+//   site_id  : join get_location(site_id, ...) or array_dimensions
+//   decl_id  : join func_decls(decl_id, func_id, _) for this declaration
+//   param_id : join func_params(param_id, type_id, func_id, index)
+.decl param_decls(site_id:Id, decl_id:Id, index:number, param_id:Id, name:symbol)
+.input param_decls
 
 // param_array_bounds(decl_id, index, expr_id, modifier): the outer
 // brackets written on a function parameter, before conversion to a pointer.
@@ -643,7 +657,7 @@ compilation_nodes(unit, node) :-
 //   Parameter brackets describe the written type before pointer conversion.
 //   A use of a typedef does not repeat the bounds of its declaration.
 // joins:
-//   decl_id : join var_decls or typedef_decls for the owner
+//   decl_id : join var_decls, param_decls or typedef_decls for the owner
 //   expr_id : join exprs for the written bound, including repeated uses of n
 .decl array_dimensions(decl_id:Id, index:number, pointers:number, expr_id:Id, kind:symbol)
 .input array_dimensions

@@ -151,6 +151,17 @@ public:
         continue;
       }
 
+      // In void f(int x); void f(int y) {}, x and y share a parameter
+      // ID. Keep each written name on its own site. A function declared
+      // through a typedef can have parameters with no written site here.
+      if (!param->isImplicit()) {
+        uint32_t site = node_id(param);
+        writer.row(Rel::param_decls, site, node_id(fd), pos, param_id, param->getNameAsString());
+        emit_location(site, param);
+        if (!fd->isThisDeclarationADefinition())
+          emit_dimensions(site, param->getTypeSourceInfo());
+      }
+
       auto tid = type_id(param->getType());
       emit_type(param->getType());
       emit_written_type(param_id, param->getType());
@@ -1666,6 +1677,9 @@ private:
 
     bool VisitDecl(const Decl *decl) override {
       add_span(decl->getSourceRange());
+      // A macro can rename a prototype parameter without changing its type.
+      if (auto *param = dyn_cast<ParmVarDecl>(decl))
+        sites.AddString(param->getName());
       add_attributes(decl);
       if (const auto *ed = dyn_cast<EnumDecl>(decl); ed && ed->isCompleteDefinition())
         sites.AddInteger(visitor.enum_definition_id(ed));

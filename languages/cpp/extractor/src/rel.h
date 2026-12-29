@@ -30,7 +30,8 @@
   X(macro_parents)                                                            \
   X(diagnostics)                                                              \
   X(param_array_bounds)                                                       \
-  X(array_dimensions)
+  X(array_dimensions)                                                         \
+  X(param_decls)
 
 enum class Rel {
 #define X(name) name,
