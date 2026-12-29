@@ -1866,6 +1866,50 @@ _Atomic(typeof(3)) y;
         self.assertCountEqual([(owners[o], role, text[e]) for e, o, role in self.rows("expr_owners")
                                if o in owners], [("g", "TypeOf", "(f)"), ("x", "Bound", "N")])
 
+    def test_linker_symbols_by_target(self):
+        self.load_fixture("linker_symbols")
+        (self.root / "shared.h").write_text("int from_header(void);")
+        self.source.write_text('#include "shared.h"\n' + self.source.read_text())
+        self.extract(self.command("-target", "x86_64-linux-gnu"),
+                     self.command("-target", "x86_64-apple-darwin"))
+        targets = {unit: arg for unit, _, arg in self.rows("compilation_args")
+                   if arg.startswith("x86_64-")}
+        names = {node: name for node, name, *_ in self.rows("functions") + self.rows("variables")}
+        self.assertCountEqual([(targets[u], names[e], symbol, flag)
+                               for u, e, symbol, flag in self.rows("linker_symbols")],
+                              [(target, name, prefix + name, "0")
+                               for target, prefix in [("x86_64-linux-gnu", ""), ("x86_64-apple-darwin", "_")]
+                               for name in ("count", "plain", "from_header")] +
+                              [(target, name, label, "1") for target in targets.values()
+                               for name, label in [("renamed", "entry"), ("data", "data_slot")]])
+
+    def test_linker_symbols_storage(self):
+        self.source.write_text("""\
+static int file;
+int run(int a) {
+    extern int shared;
+    static int local;
+    int x = a;
+    return shared + local + x + file;
+}
+""")
+        self.extract(self.command("-target", "x86_64-linux-gnu"))
+        self.assertCountEqual([symbol for _, _, symbol, _ in self.rows("linker_symbols")],
+                              ["file", "run", "shared"])
+
+    def test_linker_symbol_extensions(self):
+        self.source.write_text("""\
+int choose(int n) __attribute__((overloadable));
+int choose(double d) __attribute__((overloadable));
+__attribute__((target("default"))) int f(void) { return 0; }
+__attribute__((target("avx2"))) int f(void) { return 1; }
+int g(void) { int h(void) __asm__("local_label"); return f() + h(); }
+""")
+        self.extract(self.command("-target", "x86_64-linux-gnu"))
+        self.assertCountEqual([(symbol, label) for _, _, symbol, label in self.rows("linker_symbols")],
+                              [("_Z6choosei", "0"), ("_Z6choosed", "0"), ("f", "0"),
+                               ("g", "0"), ("local_label", "1")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

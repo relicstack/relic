@@ -7,6 +7,7 @@
 
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
+#include "clang/AST/Mangle.h"
 #include "clang/AST/ODRHash.h"
 #include "clang/AST/RecursiveASTVisitor.h"
 #include "clang/Analysis/CFG.h"
@@ -36,19 +37,29 @@ public:
   // A tag inside a typedef or callback parameter can be a sibling
   // of the declarator in the AST. Index the written type before emitting
   // sites, since the tag can be visited before its owning declarator.
-  class TagScopes : public DynamicRecursiveASTVisitor {
+  class DeclarationIndex : public DynamicRecursiveASTVisitor {
     SourceManager &sm;
 
   public:
-    explicit TagScopes(SourceManager &sm) : sm(sm) {}
+    explicit DeclarationIndex(SourceManager &sm) : sm(sm) {}
     std::unordered_map<const TagDecl *, const char *> scopes;
     std::unordered_set<const TagDecl *> declarations;
+
+    std::vector<const NamedDecl *> symbols;
 
     bool TraverseDecl(Decl *decl) override {
       if (!decl || !in_project(decl->getLocation(), sm))
         return true;
       if (auto *tag = dyn_cast<TagDecl>(decl))
         declarations.insert(tag);
+      if (decl->getLocation().isValid() && !decl->isImplicit() && !decl->isInvalidDecl()) {
+        if (auto *fn = dyn_cast<FunctionDecl>(decl))
+          symbols.push_back(fn->getMostRecentDecl());
+        else if (auto *var = dyn_cast<VarDecl>(decl); var && !isa<ParmVarDecl>(var) &&
+                                                      var->getStorageClass() != SC_Register &&
+                                                      (var->isFileVarDecl() || var->hasExternalStorage()))
+          symbols.push_back(var->getMostRecentDecl());
+      }
       auto *previous = owner;
       if (isa<TypedefNameDecl>(decl))
         owner = "Typedef";
@@ -75,7 +86,23 @@ public:
   };
 
   void extract(TranslationUnitDecl *unit) {
-    tags.TraverseDecl(unit);
+    decl_index.TraverseDecl(unit);
+    // A header can be shared by Linux and Darwin builds. Even if
+    // reuse_decl skips its body, each target needs its own symbol.
+    if (!ctx.getLangOpts().CPlusPlus) {
+      ASTNameGenerator names(ctx);
+      llvm::SmallPtrSet<const NamedDecl *, 32> seen;
+      for (auto *decl : decl_index.symbols) {
+        if (decl->isInvalidDecl() || !seen.insert(decl).second)
+          continue;
+        // A later prototype can supply an asm label for the whole chain.
+        auto name = names.getName(decl);
+        if (!name.empty())
+          if (auto id = usr_id(decl))
+            writer.row(Rel::linker_symbols, writer.compilation_id(), id, flatten_ws(name),
+                       decl->hasAttr<AsmLabelAttr>());
+      }
+    }
     TraverseDecl(unit);
   }
 
@@ -396,8 +423,8 @@ public:
   bool VisitTagDecl(TagDecl *decl) {
     if (decl->isImplicit() || decl->isInvalidDecl() || decl->getLocation().isInvalid())
       return true;
-    auto found = tags.scopes.find(decl);
-    emit_tag_site(decl, found == tags.scopes.end() ? type_scope(decl) : found->second);
+    auto found = decl_index.scopes.find(decl);
+    emit_tag_site(decl, found == decl_index.scopes.end() ? type_scope(decl) : found->second);
     return true;
   }
 
@@ -640,7 +667,7 @@ public:
     // absent from the declaration list. Visit its fields and nested
     // tags too. An ordinary reference does not own its declaration.
     if (auto tag = tl.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned())
-      if (tags.declarations.insert(tag.getDecl()).second)
+      if (decl_index.declarations.insert(tag.getDecl()).second)
         TraverseDecl(tag.getDecl());
 
     if (auto type = tl.getAs<TypedefTypeLoc>())
@@ -2134,8 +2161,8 @@ private:
 
     bool VisitDecl(const Decl *decl) override {
       if (auto *tag = dyn_cast<TagDecl>(decl)) {
-        auto it = visitor.tags.scopes.find(tag);
-        sites.AddString(it == visitor.tags.scopes.end() ? type_scope(tag) : it->second);
+        auto it = visitor.decl_index.scopes.find(tag);
+        sites.AddString(it == visitor.decl_index.scopes.end() ? type_scope(tag) : it->second);
       }
       add_span(decl->getSourceRange());
       if (auto *fd = dyn_cast<FunctionDecl>(decl))
@@ -2340,7 +2367,7 @@ private:
   ASTContext &ctx;
   PPTracer &tracer;
   FactWriter &writer;
-  TagScopes tags{ctx.getSourceManager()};
+  DeclarationIndex decl_index{ctx.getSourceManager()};
   const FunctionDecl *current_function = nullptr;
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
