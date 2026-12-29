@@ -1346,9 +1346,9 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 .decl embeds(embed_id:Id, name:symbol, is_angled:number, resolved_path:symbol)
 .input embeds
 
-// comments(comment_id, text, kind): a comment written in the project. text is the comment
-// as written, flattened to one line. kind is "line" (`//`), "block" (`/* */`), or "doc"
-// (`///`, `//!`, `/**`, `/*!`).
+// comments(comment_id, text, kind): a comment written in the project, even in
+// an inactive branch. text is the comment as written, flattened to one line.
+// kind is "line" (`//`), "block" (`/* */`), or "doc" (`///`, `//!`, `/**`, `/*!`).
 //   e.g. `// TODO: fix` -> (<id>, "// TODO: fix", "line")
 // joins:
 //   comment_id : join get_location(comment_id, ...) for its span,
@@ -1357,12 +1357,12 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 .input comments
 
 // comment_binding(comment_id, entity_id): a documentation comment attached to the declaration it
-// documents.
+// documents. Each line in a group of /// comments has its own row.
 //   e.g. `/** the widget */ int w;` -> (<comment>, <w>)
 // joins:
 //   comment_id : join comments(comment_id, ...) for the comment text
-//   entity_id  : join functions / variables (a USR) or user_types / types (a
-//                type id) for the documented entity
+//   entity_id  : join functions, variables, fields, enum_constants or
+//                user_types / types for the documented entity
 .decl comment_binding(comment_id:Id, entity_id:Id)
 .input comment_binding
 

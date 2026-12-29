@@ -1,4 +1,4 @@
-// Preprocessor and comment callbacks: PPTracer + CommentTracer.
+// Preprocessor callbacks and physical source scans.
 #pragma once
 
 #include "fact_writer.h"
@@ -49,7 +49,7 @@ class PPTracer : public PPCallbacks {
     unsigned code = 0;
     unsigned comments = 0;
   };
-  llvm::DenseMap<const char *, std::vector<Lines>> line_totals;
+  llvm::DenseMap<FileID, std::vector<Lines>> line_totals;
 
   // In #include <sys//types.h>, the slashes belong to the filename.
   // Use Clang's header-name mode for the next raw token only.
@@ -63,6 +63,9 @@ class PPTracer : public PPCallbacks {
     }
   };
 
+  // Keep the offset of each documentation comment. A documentation block
+  // can span several adjacent /// tokens, each with its own comment ID.
+  llvm::DenseMap<FileID, std::vector<std::pair<unsigned, uint32_t>>> comments;
   // GCC's noreturn changes the function type. It leaves no Attr
   // node, so remember where its name occurs in the expanded tokens.
   struct NoreturnSite {
@@ -392,15 +395,19 @@ public:
   // Prefix sums let every declaration reuse the same scan of its file.
   const std::vector<Lines> &count_lines(FileID file) {
     auto buf = sm.getBufferDataOrNone(file);
-    if (!buf)
-      return line_totals[nullptr];
-    // Multiple inclusions of the same buffer have different FileIDs.
-    auto &lines = line_totals[buf->data()];
+    if (!buf) {
+      static const std::vector<Lines> empty;
+      return empty;
+    }
+    // A header can be read under different #line mappings. Keep the
+    // comment locations and skipped ranges of each inclusion together.
+    auto &lines = line_totals[file];
     if (!lines.empty())
       return lines;
     unsigned last = buf->empty() ? 0 : sm.getLineNumber(file, buf->size() - 1);
     lines.resize(last + 1);
     auto start = sm.getLocForStartOfFile(file);
+    auto &sites = comments[file];
     LineLexer lexer(start, lang_opts, buf->begin(), buf->begin(), buf->end());
     lexer.SetCommentRetentionState(true);
     Token tok;
@@ -416,7 +423,21 @@ public:
       if (tok.isAtStartOfLine())
         directive = filename = pragma = condition = header_test = false;
       unsigned limit = offset + tok.getLength();
-      if (tok.isNot(tok::comment)) {
+      if (tok.is(tok::comment)) {
+        // The preprocessor skips comments in #if 0. Read them here,
+        // without exposing comment tokens to the parser.
+        auto begin = tok.getLocation();
+        auto range = CharSourceRange::getCharRange(begin, begin.getLocWithOffset(tok.getLength()));
+        if (auto id = skip_location(begin) ? 0 : loc_key_id(writer, sm, "comment", begin)) {
+          auto text = flatten_ws(buf->substr(offset, tok.getLength()));
+          ::emit_location(writer, sm, lang_opts, id, range);
+          writer.row(Rel::comments, id, text, comment_kind(text));
+          // A merged RawComment can include ordinary comments under
+          // -fparse-all-comments. Only bind the documentation tokens.
+          if (StringRef(comment_kind(text)) == "doc")
+            sites.emplace_back(offset, id);
+        }
+      } else {
         auto word = (directive || pragma || condition) && tok.is(tok::raw_identifier)
                         ? Lexer::getSpelling(tok, sm, lang_opts)
                         : "";
@@ -455,6 +476,21 @@ public:
     auto id = writer.file_id(std::filesystem::path(std::string(path)).lexically_normal());
     writer.row(Rel::line_counts, id, last, lines.back().code, lines.back().comments);
     return lines;
+  }
+
+  void bind_comment(SourceRange range, uint32_t entity) {
+    if (range.isInvalid() || skip_location(range.getBegin()))
+      return;
+    auto [file, first] = sm.getDecomposedLoc(range.getBegin());
+    auto buf = sm.getBufferDataOrNone(file);
+    if (!buf || !sm.isWrittenInSameFile(range.getBegin(), range.getEnd()))
+      return;
+    count_lines(file);
+    auto &sites = comments[file];
+    auto it = std::lower_bound(sites.begin(), sites.end(), first,
+                               [](auto site, unsigned offset) { return site.first < offset; });
+    for (; it != sites.end() && it->first < sm.getFileOffset(range.getEnd()); ++it)
+      writer.row(Rel::comment_binding, it->second, entity);
   }
 
   void declaration_lines(uint32_t id, const Decl *decl) {
@@ -945,31 +981,5 @@ public:
       return;
     emit_location(id, HashLoc);
     writer.row(Rel::embeds, id, flatten_ws(FileName), IsAngled ? 1 : 0, resolved);
-  }
-};
-
-// Emits one `comments` row per comment in the project. Registered on the preprocessor as a
-// CommentHandler, so HandleComment fires for every comment (main file + headers) as it lexes.
-class CommentTracer : public CommentHandler {
-  FactWriter &writer;
-  SourceManager &sm;
-  const LangOptions &lang_opts;
-
-public:
-  CommentTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts)
-      : writer(w), sm(sm), lang_opts(lang_opts) {}
-
-  bool HandleComment(Preprocessor &, SourceRange r) override {
-    SourceLocation begin = r.getBegin();
-    if (begin.isInvalid() || sm.isWrittenInBuiltinFile(begin) || sm.isWrittenInCommandLineFile(begin) ||
-        !in_project(begin, sm))
-      return false;
-    uint32_t id = loc_key_id(writer, sm, "comment", begin);
-    if (!id)
-      return false;
-    std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getCharRange(r), sm, lang_opts));
-    emit_location(writer, sm, lang_opts, id, CharSourceRange::getCharRange(r));
-    writer.row(Rel::comments, id, text, comment_kind(text));
-    return false;
   }
 };
