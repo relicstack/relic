@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 6 preserves compiler arguments before response file expansion.
+  Rebuild existing databases to use the new facts.
 - Schema 5 records array bounds, parameter and declaration sites, function
   typedefs and shared values in GNU conditionals. Queries can follow macro
   invocations, read `#error`, `#warning` and `#line`, and inspect resolved

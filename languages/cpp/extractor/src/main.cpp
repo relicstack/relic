@@ -15,11 +15,14 @@
 #include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Tooling/CommonOptionsParser.h"
+#include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <set>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -171,10 +174,76 @@ private:
 };
 
 int main(int argc, const char **argv) {
+  // The tooling database expands @files before returning a command.
+  // Read the same JSON without the expansion wrapper to keep the argv
+  // written by the build. Stop at -- so a compiler flag cannot select a DB.
+  std::filesystem::path build_dir;
+  int separator = argc;
+  for (int i = 1; i < argc; ++i) {
+    StringRef arg(argv[i]);
+    if (arg == "--") {
+      separator = i;
+      break;
+    }
+    if ((arg == "-p" || arg == "--p") && i + 1 < argc)
+      build_dir = argv[++i];
+    else if (arg.consume_front("-p=") || arg.consume_front("--p="))
+      build_dir = arg.str();
+  }
+  std::unique_ptr<JSONCompilationDatabase> original;
+  CommandLineArguments direct;
+  llvm::BumpPtrAllocator storage;
+  llvm::SmallVector<const char *, 32> expanded;
+  if (separator < argc) {
+    direct.assign(argv + separator + 1, argv + argc);
+    // FixedCompilationDatabase drops @files as positional inputs.
+    // Expand only the compiler flags, before it filters those inputs.
+    expanded.append(argv + separator + 1, argv + argc);
+    llvm::cl::ExpansionContext rsp(storage, llvm::cl::TokenizeGNUCommandLine);
+    // The Rust driver writes facts in the output directory, but a user
+    // supplies --clang @flags.rsp relative to the invocation directory.
+    auto cwd = std::getenv("RELIC_RESPONSE_DIR");
+    if (cwd)
+      rsp.setCurrentDir(cwd);
+    if (auto error = rsp.expandResponseFiles(expanded)) {
+      llvm::errs() << error;
+      return 1;
+    }
+    for (StringRef arg : expanded) {
+      if (arg.starts_with("@")) {
+        llvm::errs() << "relic: cannot read response file " << arg.drop_front() << "\n";
+        return 1;
+      }
+    }
+    expanded.insert(expanded.begin(), argv, argv + separator + 1);
+    argc = expanded.size();
+    expanded.push_back(nullptr);
+    argv = expanded.data();
+  }
   auto parser = CommonOptionsParser::create(argc, argv, RelicCategory);
   if (!parser) {
     llvm::errs() << parser.takeError();
     return 1;
+  }
+
+  if (expanded.empty()) {
+    // Match the tooling search from -p or the first source directory.
+    // A caller can name a directory below the one containing the database.
+    if (build_dir.empty())
+      build_dir = std::filesystem::path(parser->getSourcePathList().front()).parent_path();
+    if (build_dir.empty())
+      build_dir = ".";
+    build_dir = std::filesystem::absolute(build_dir);
+    for (;;) {
+      std::string error;
+      original = JSONCompilationDatabase::loadFromFile((build_dir / "compile_commands.json").string(), error,
+                                                       JSONCommandLineSyntax::AutoDetect);
+      std::error_code ec;
+      if (original || std::filesystem::is_regular_file(build_dir / "compile_flags.txt", ec) ||
+          build_dir == build_dir.parent_path())
+        break;
+      build_dir = build_dir.parent_path();
+    }
   }
 
   // Absolute so facts land next to our startup dir even though ClangTool
@@ -194,15 +263,28 @@ int main(int argc, const char **argv) {
       rc = CompilationErrors;
       continue;
     }
-    std::set<std::pair<std::string, CommandLineArguments>> seen;
-    for (const auto &command : commands) {
+    std::vector<CompileCommand> entries;
+    if (original)
+      entries = original->getCompileCommands(path);
+    std::set<std::tuple<std::string, CommandLineArguments, CommandLineArguments>> seen;
+    for (size_t i = 0; i < commands.size(); ++i) {
+      const auto &command = commands[i];
+      CommandLineArguments written;
+      if (entries.size() == commands.size() && entries[i].Directory == command.Directory &&
+          entries[i].Filename == command.Filename && command.Heuristic.empty())
+        written = entries[i].CommandLine;
+      else if (!expanded.empty() && !command.CommandLine.empty()) {
+        written.push_back(command.CommandLine.front());
+        written.insert(written.end(), direct.begin(), direct.end());
+        written.push_back(path);
+      }
       auto directory = command.Directory.empty() ? std::filesystem::path{}
                                                  : std::filesystem::absolute(command.Directory).lexically_normal();
       if (directory.filename().empty() && directory.has_relative_path())
         directory = directory.parent_path();
-      if (!seen.emplace(directory.string(), command.CommandLine).second)
+      if (!seen.emplace(directory.string(), command.CommandLine, written).second)
         continue;
-      writer.begin_compilation(path, directory.string(), command.CommandLine);
+      writer.begin_compilation(path, directory.string(), command.CommandLine, written);
       // ClangTool aborts the process if it cannot enter the build directory.
       // Check the original path, including any symlinks, before invoking it.
       bool success = false;

@@ -58,7 +58,7 @@ pub struct DbMeta {
 
 const DB_META_VERSION: u32 = 1;
 /// The fact schema that this release writes.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 const DB_META_FILE: &str = "relic-db.json";
 
 /// Select one source for the facts:
@@ -144,6 +144,8 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
                             .with_context(|| format!("locating source {}", src.display()))?,
                     );
                 }
+                // Resolve @file arguments from the directory where the user ran Relic.
+                command.env("RELIC_RESPONSE_DIR", std::env::current_dir()?);
                 command.args(&abs).arg("--").args(opts.clang_args);
                 (abs.iter().map(|p| p.display().to_string()).collect(), None)
             }

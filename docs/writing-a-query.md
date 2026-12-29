@@ -187,6 +187,11 @@ and ordered arguments gets a compilation ID. Identical commands count once.
 For a compilation database, `relic-db.json` lists each source path once.
 Rebuild older databases to get the new facts.
 
+Use `compilation_original_args` to see an argument such as `@flags.rsp`
+and `compilation_args` to find the flags it supplied. Join by compilation
+ID. Expanding one argument into several shifts the later indexes.
+A command that lists the same flags directly has its own ID.
+
 Use the same `unit` for the argument and the declaration site.
 
 ```souffle
