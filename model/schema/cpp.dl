@@ -652,13 +652,18 @@ compilation_nodes(unit, node) :-
 // integer constant (a literal, `1 + 2`, `sizeof(int)`, an enum constant) records
 // the integer. Null pointer constants, including C's `((void *)0)`, record
 // "0". Non-constant expressions get no row.
+// A literal can contain a tab, NUL or line break. The facts file stores
+// a JSON array of rows. Use `.output result(IO=jsonfile)` when
+// returning them so each literal stays in one output cell. Use contains
+// for substring checks. A dot in a regular expression can stop at a newline.
+// Invalid UTF-8 bytes in narrow strings become replacement characters.
 //   e.g. `1 + 2` -> (<expr_id>, "3");  `"sh"` -> (<expr_id>, "sh")
 // joins:
 //   expr_id     : join exprs(expr_id, ...) / get_location / expr_text for the
 //                 expression
 //   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
 .decl const_values(expr_id:Id, value:symbol, enc_func_id:Id)
-.input const_values
+.input const_values(IO=jsonfile, filename="const_values.facts")
 
 // expr_text(expr_id, text, enc_func_id): the source text of an expression, if relic can recover it.
 //   For a macro subexpression with no contiguous source text, use the written

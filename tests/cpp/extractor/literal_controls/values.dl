@@ -1,0 +1,7 @@
+// Test: Return literal values without changing control characters.
+// Regression: A newline starts a new row when a literal reaches the output.
+#include "schema/cpp.dl"
+
+.decl result(value:symbol)
+.output result(IO=jsonfile)
+result(value) :- exprs(id, "StringLiteral", _), const_values(id, value, _).
