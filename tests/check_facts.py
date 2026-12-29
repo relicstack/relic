@@ -1744,6 +1744,61 @@ WORD n;
         (file, _), = self.rows("files")
         self.assertIn([file, "7", "6", "2"], self.rows("line_counts"))
 
+    def test_generated_nodes(self):
+        self.load_fixture("generated_nodes")
+        self.extract(self.command())
+        generated = dict(self.rows("generated_nodes"))
+        exprs = {e: kind for e, kind, _ in self.rows("exprs")}
+        for kind, reason in [("ImplicitCastExpr", "Conversion"), ("OpaqueValueExpr", "Reuse")]:
+            self.assertEqual({e for e, k in exprs.items() if k == kind},
+                             {e for e, r in generated.items() if r == reason})
+            self.assertIn(reason, generated.values())
+        self.assertIn("CStyleCastExpr", exprs.values())
+        self.assertTrue(all(e not in generated for e, k in exprs.items()
+                            if k in {"DeclRefExpr", "CStyleCastExpr", "ParenExpr"}))
+        self.assertEqual([name for f, name, *_ in self.rows("functions")
+                          if generated.get(f) == "Function"], ["__builtin_abs"])
+        self.assertEqual([name for f, name, *_ in self.rows("fields")
+                          if generated.get(f) == "Field"], [""])
+
+    def test_generated_initializer(self):
+        self.source.write_text("int a[1][2] = { 1, 2 }; int b[1][2] = { { 1, 2 } };")
+        self.extract(self.command())
+        (inner, kind), = self.rows("generated_nodes")
+        self.assertEqual(kind, "Initializer")
+        roots = {v: e for v, e, _ in self.rows("var_inits")}
+        a, = [roots[v] for v, name, *_ in self.rows("variables") if name == "a"]
+        self.assertEqual([p for p, child, *_ in self.rows("element_inits") if child == inner], [a])
+
+    def test_generated_union_literal(self):
+        self.source.write_text("""\
+typedef union { int *i; float *f; } U __attribute__((transparent_union));
+void g(U);
+void h(int *p) { g(p); g((U){.i=p}); }
+enum { N = 4 };
+""")
+        self.extract(self.command())
+        generated = dict(self.rows("generated_nodes"))
+        for kind, reason in [("CompoundLiteralExpr", "Literal"), ("InitListExpr", "Initializer"),
+                             ("ConstantExpr", "Constant")]:
+            self.assertCountEqual([generated.get(e) for e, k, _ in self.rows("exprs") if k == kind],
+                                  [reason] if reason == "Constant" else [reason, None])
+
+    def test_generated_member_and_function_name(self):
+        self.source.write_text("""\
+struct W { union { int n; }; };
+int f(struct W *w) { return w->n; }
+const char *name(void) { return __func__; }
+const char *literal(void) { return "name"; }
+""")
+        self.extract(self.command())
+        generated = dict(self.rows("generated_nodes"))
+        exprs = {e: k for e, k, _ in self.rows("exprs")}
+        self.assertCountEqual([(exprs[p], exprs[c], generated[c]) for p, c, *_ in self.rows("expr_child")
+                               if generated.get(c) in {"Member", "Literal"}],
+                              [("MemberExpr", "MemberExpr", "Member"),
+                               ("PredefinedExpr", "StringLiteral", "Literal")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
