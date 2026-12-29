@@ -276,6 +276,7 @@ public:
                fd->hasWrittenPrototype()     ? "written"
                : fd->hasInheritedPrototype() ? "inherited"
                                              : "none");
+    tracer.declaration_lines(decl_id, fd);
     emit_location(decl_id, fd);
 
     return true;
@@ -318,6 +319,7 @@ public:
     uint32_t decl_id = node_id(vrd);
     emit_dimensions(decl_id, vrd->getTypeSourceInfo());
     writer.row(Rel::var_decls, decl_id, id, var_def_kind(vrd));
+    tracer.declaration_lines(decl_id, vrd);
     emit_location(decl_id, vrd);
 
     // Record storage/cv specifiers as written (static/extern/register/const/volatile)
@@ -1317,6 +1319,7 @@ private:
       llvm::SmallString<32> buf;
       ecd->getInitVal().toString(buf, 10);
       if (in_project_file) {
+        tracer.declaration_lines(eid, ecd);
         emit_location(eid, ecd);
         emit_attributes(eid, ecd);
       }

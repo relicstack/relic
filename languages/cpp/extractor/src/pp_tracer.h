@@ -45,6 +45,24 @@ class PPTracer : public PPCallbacks {
   SourceLocation skipped_elif;
   uint32_t skipped_opener = 0;
 
+  struct Lines {
+    unsigned code = 0;
+    unsigned comments = 0;
+  };
+  llvm::DenseMap<const char *, std::vector<Lines>> line_totals;
+
+  // In #include <sys//types.h>, the slashes belong to the filename.
+  // Use Clang's header-name mode for the next raw token only.
+  class LineLexer : public Lexer {
+  public:
+    using Lexer::Lexer;
+    void read(Token &tok, bool filename) {
+      ParsingFilename = filename;
+      LexFromRawLexer(tok);
+      ParsingFilename = false;
+    }
+  };
+
   std::vector<FileID> project_files;
   llvm::DenseMap<FileID, std::vector<SourceRange>> skipped_ranges;
 
@@ -274,6 +292,101 @@ public:
     return cond_text(range);
   }
 
+  bool is_skipped(FileID file, SourceLocation loc) {
+    // After a taken #elif the end can be the first byte of live code.
+    for (auto range : skipped_ranges[file])
+      if (range.getBegin() <= loc && loc < range.getEnd())
+        return true;
+    return false;
+  }
+
+  // Count tokens in the physical file, including skipped branches.
+  // A line with both code and a comment contributes to both totals.
+  // Prefix sums let every declaration reuse the same scan of its file.
+  const std::vector<Lines> &count_lines(FileID file) {
+    auto buf = sm.getBufferDataOrNone(file);
+    if (!buf)
+      return line_totals[nullptr];
+    // Multiple inclusions of the same buffer have different FileIDs.
+    auto &lines = line_totals[buf->data()];
+    if (!lines.empty())
+      return lines;
+    unsigned last = buf->empty() ? 0 : sm.getLineNumber(file, buf->size() - 1);
+    lines.resize(last + 1);
+    auto start = sm.getLocForStartOfFile(file);
+    LineLexer lexer(start, lang_opts, buf->begin(), buf->begin(), buf->end());
+    lexer.SetCommentRetentionState(true);
+    Token tok;
+    bool directive = false, filename = false, pragma = false;
+    bool condition = false, header_test = false;
+    for (;;) {
+      lexer.read(tok, filename);
+      if (tok.is(tok::eof))
+        break;
+      unsigned offset = sm.getFileOffset(tok.getLocation());
+      if (!tok.getLength())
+        continue;
+      if (tok.isAtStartOfLine())
+        directive = filename = pragma = condition = header_test = false;
+      unsigned limit = offset + tok.getLength();
+      if (tok.isNot(tok::comment)) {
+        auto word = (directive || pragma || condition) && tok.is(tok::raw_identifier)
+                        ? Lexer::getSpelling(tok, sm, lang_opts)
+                        : "";
+        filename = directive && (word == "include" || word == "include_next" || word == "import" || word == "embed");
+        // #if __has_include(<...>) also reads a header name.
+        if (directive)
+          condition = word == "if" || word == "elif";
+        if (header_test && tok.is(tok::l_paren))
+          filename = true;
+        header_test = condition && (word == "__has_include" || word == "__has_include_next" || word == "__has_embed");
+        // Free text in a diagnostic or pragma mark can contain an
+        // unmatched comment opener. Do not lose the following lines.
+        if (((directive && (word == "warning" || word == "error")) || (pragma && word == "mark")) &&
+            !is_skipped(file, tok.getLocation())) {
+          lexer.setParsingPreprocessorDirective(true);
+          lexer.ReadToEndOfLine();
+          limit = std::max(limit, sm.getFileOffset(lexer.getSourceLocation()) - 1);
+        }
+        pragma = directive && word == "pragma";
+        directive = tok.is(tok::hash) && tok.isAtStartOfLine();
+      }
+      auto end = sm.getLineNumber(file, limit - 1);
+      for (auto i = sm.getLineNumber(file, offset); i <= end && i <= last; ++i) {
+        if (tok.is(tok::comment))
+          lines[i].comments = 1;
+        else
+          lines[i].code = 1;
+      }
+    }
+    for (unsigned i = 1; i <= last; ++i) {
+      lines[i].comments += lines[i - 1].comments;
+      lines[i].code += lines[i - 1].code;
+    }
+    llvm::SmallString<256> path(sm.getFilename(start));
+    sm.getFileManager().makeAbsolutePath(path);
+    auto id = writer.file_id(std::filesystem::path(std::string(path)).lexically_normal());
+    writer.row(Rel::line_counts, id, last, lines.back().code, lines.back().comments);
+    return lines;
+  }
+
+  void declaration_lines(uint32_t id, const Decl *decl) {
+    auto begin = sm.getExpansionLoc(decl->getBeginLoc());
+    auto end = last_character(sm, lang_opts, CharSourceRange::getTokenRange(decl->getSourceRange()));
+    if (begin.isInvalid() || end.isInvalid() || !sm.isWrittenInSameFile(begin, end) || skip_location(begin))
+      return;
+    auto file = sm.getFileID(begin);
+    if (!sm.getFileEntryRefForID(file))
+      return;
+    auto &lines = count_lines(file);
+    unsigned first = sm.getSpellingLineNumber(begin);
+    unsigned last = sm.getSpellingLineNumber(end);
+    if (!first || last < first || last >= lines.size())
+      return;
+    writer.row(Rel::line_counts, id, last - first + 1, lines[last].code - lines[first - 1].code,
+               lines[last].comments - lines[first - 1].comments);
+  }
+
   void LexedFileChanged(FileID file, LexedFileChangeReason reason, SrcMgr::CharacteristicKind, FileID,
                         SourceLocation) override {
     if (reason == LexedFileChangeReason::EnterFile && file.isValid() && sm.getFileEntryRefForID(file) &&
@@ -308,13 +421,7 @@ public:
       auto name = Lexer::getSpelling(tok, sm, lang_opts);
       if (name != "error" && name != "warning" && name != "line" && name != "pragma")
         continue;
-      // After a taken #elif the end can be the first byte of live code.
-      bool skipped = false;
-      for (auto range : skipped_ranges[file])
-        if (range.getBegin() <= hash && hash < range.getEnd()) {
-          skipped = true;
-          break;
-        }
+      bool skipped = is_skipped(file, hash);
       if (name == "pragma") {
         // A section title in #pragma mark is free text. Even an opening
         // /* in the title cannot start a comment on the following line.
@@ -676,8 +783,10 @@ public:
 
   void EndOfMainFile() override {
     finish_expansions();
-    for (auto file : project_files)
+    for (auto file : project_files) {
+      count_lines(file);
       read_directives(file);
+    }
   }
 
   void finish_expansions() {
