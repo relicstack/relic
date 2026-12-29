@@ -53,7 +53,8 @@
   X(tag_decls) X(type_decl_scopes)                                            \
   X(typedef_forms)                                                            \
   X(line_counts)                                                              \
-  X(generated_nodes)
+  X(generated_nodes)                                                          \
+  X(expr_owners)
 
 enum class Rel {
 #define X(name) name,

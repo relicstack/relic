@@ -450,6 +450,23 @@ compilation_nodes(unit, node) :-
 .decl modifies(target_id:Id, source_id:Id, kind:symbol, enc_func_id:Id)
 .input modifies
 
+// expr_owners(expr_id, owner_id, role): the expression at the root of a
+// declaration or type operand. In unsigned flag : N + 1, the owner of
+// N + 1 is the field. Follow expr_child from N + 1 to find the use of N.
+// These links describe where the expression occurs, even if it is never
+// evaluated. An expression shared by two declarators can have two owners.
+//
+//   expr_id  : join exprs for the whole expression, including implicit casts
+//   owner_id : join var_decls for Initializer, fields for Width,
+//              enum_constants for EnumValue, static_asserts for Condition
+//              or Message, and attributes for Alignment. For Bound and
+//              TypeOf, join var_decls, param_decls, typedef_decls, fields,
+//              func_decls, attributes or the expression containing the type.
+//   role     : Initializer, Width, EnumValue, Condition, Message, Alignment,
+//              Bound or TypeOf
+.decl expr_owners(expr_id:Id, owner_id:Id, role:symbol)
+.input expr_owners
+
 // generated_nodes(node_id, kind): a node added while interpreting the source.
 // In double f(int x) { return x; }, the conversion to double has the same
 // location as x. Only the conversion gets a row. A macro expansion by

@@ -217,6 +217,9 @@ public:
     if (written_noreturn(fd))
       writer.row(Rel::decl_site_specifiers, node_id(fd), "noreturn");
 
+    if (auto *info = fd->getTypeSourceInfo())
+      type_operands(node_id(fd), info->getTypeLoc());
+
     // Record function parameters, locations, and types.
     unsigned pos = 0;
     for (ParmVarDecl *param : fd->parameters()) {
@@ -335,6 +338,10 @@ public:
     // Is it initialized (e.g. `int x = 5;`)? If so, record the initializer
     // expression node.
     if (vrd->hasInit()) {
+      Expr *root = vrd->getInit();
+      if (auto *list = dyn_cast<InitListExpr>(root); list && list->getSyntacticForm())
+        root = list->getSyntacticForm();
+      expression_owner(decl_id, root, "Initializer");
       Expr *init = vrd->getInit()->IgnoreImpCasts();
       // Use the written list ID shared by field_inits and element_inits.
       init = written_initializer(init, vrd->getType());
@@ -433,6 +440,7 @@ public:
 
       // If this field is a bitfield, record its width (`: N`) in bits.
       if (field->isBitField()) {
+        expression_owner(fid, field->getBitWidth(), "Width");
         unsigned width = field->getBitWidthValue();
         writer.row(Rel::bit_fields, fid, width, width);
       }
@@ -445,6 +453,8 @@ public:
       auto ftid = type_id(field->getType());
       emit_type(field->getType());
       emit_written_type(fid, field->getType());
+      if (auto *info = field->getTypeSourceInfo())
+        type_operands(fid, info->getTypeLoc());
       emit_attributes(fid, field);
       emit_location(fid, field);
       writer.row(Rel::fields, fid, field->getNameAsString(), ftid, record_tid, field->getFieldIndex(), bit_offset / 8,
@@ -476,6 +486,8 @@ public:
     std::string message;
     if (const auto *msg = dyn_cast_or_null<StringLiteral>(sad->getMessage()))
       message = flatten_ws(msg->getString());
+    expression_owner(assert_id, sad->getAssertExpr(), "Condition");
+    expression_owner(assert_id, sad->getMessage(), "Message");
     writer.row(Rel::static_asserts, assert_id, cond_id, message);
     emit_location(assert_id, sad);
 
@@ -706,6 +718,21 @@ public:
     else if (auto *op = dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
       if (op->isArgumentType())
         tracer.type_operand_macros(op->getSourceRange(), record);
+    } else if (auto *trait = dyn_cast<TypeTraitExpr>(expr))
+      tracer.type_operand_macros(trait->getSourceRange(), record);
+    else
+      written_types(expr, type);
+  }
+
+  // A single expression can mention several types, for example in
+  // _Generic. Check every association, including unselected ones.
+  template <typename Visit> static void written_types(const Expr *expr, Visit type) {
+    if (auto *op = dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
+      if (op->isArgumentType())
+        type(op->getArgumentTypeInfo());
+    } else if (auto *trait = dyn_cast<TypeTraitExpr>(expr)) {
+      for (auto *info : trait->getArgs())
+        type(info);
     } else if (auto *other = dyn_cast<ExplicitCastExpr>(expr))
       type(other->getTypeInfoAsWritten());
     else if (auto *literal = dyn_cast<CompoundLiteralExpr>(expr))
@@ -716,8 +743,6 @@ public:
       type(arg->getWrittenTypeInfo());
     else if (auto *vector = dyn_cast<ConvertVectorExpr>(expr))
       type(vector->getTypeSourceInfo());
-    else if (auto *trait = dyn_cast<TypeTraitExpr>(expr))
-      tracer.type_operand_macros(trait->getSourceRange(), record);
     else if (auto *selection = dyn_cast<GenericSelectionExpr>(expr)) {
       if (!selection->isExprPredicate())
         type(selection->getControllingType());
@@ -848,6 +873,12 @@ public:
     if (auto *predefined = dyn_cast<PredefinedExpr>(expr))
       if (auto *value = predefined->getFunctionName())
         writer.row(Rel::generated_nodes, node_id(value), "Literal");
+    // A type inside sizeof(int[n]) or (int (*)[n])p can contain an
+    // expression that the ordinary child list leaves out.
+    written_types(expr, [&](const TypeSourceInfo *info) {
+      if (info)
+        type_operands(expr_id, info->getTypeLoc());
+    });
     macro_tokens(expr, [&](uint32_t use) { writer.row(Rel::expr_macro_tokens, expr_id, use); });
     auto expr_type = type_id(expr->getType());
     emit_type(expr->getType());
@@ -1350,6 +1381,7 @@ private:
       llvm::SmallString<32> buf;
       ecd->getInitVal().toString(buf, 10);
       if (in_project_file) {
+        expression_owner(eid, ecd->getInitExpr(), "EnumValue");
         tracer.declaration_lines(eid, ecd);
         emit_location(eid, ecd);
         emit_attributes(eid, ecd);
@@ -1376,12 +1408,31 @@ private:
     }
   }
 
+  void expression_owner(uint32_t owner, const Expr *expr, const char *role) {
+    if (expr)
+      writer.row(Rel::expr_owners, node_id(expr), owner, role);
+  }
+
+  // In typedef int Row[N]; Row table[2]; the typedef owns N and
+  // table owns 2. Follow the written type without expanding aliases.
+  // For a function pointer, the next type is the return type. Its
+  // parameters are separate declarations.
+  void type_operands(uint32_t owner, TypeLoc loc) {
+    for (; loc; loc = next_decl_type(loc)) {
+      if (auto array = loc.getAs<ArrayTypeLoc>())
+        expression_owner(owner, array.getSizeExpr(), "Bound");
+      if (auto type = loc.getAs<TypeOfExprTypeLoc>())
+        expression_owner(owner, type.getUnderlyingExpr(), "TypeOf");
+    }
+  }
+
   // Follow the declarator from its name outwards. In int (*rows[n])[m],
   // [n] sizes the array and [m] sizes each pointed-to row. A typedef
   // ends the walk: its bounds belong to the typedef declaration.
   void emit_dimensions(uint32_t site, TypeSourceInfo *info) {
     if (!info)
       return;
+    type_operands(site, info->getTypeLoc());
     unsigned dimension = 0, pointers = 0;
     for (TypeLoc loc = info->getTypeLoc(); loc; loc = next_decl_type(loc)) {
       if (loc.getAs<FunctionTypeLoc>())
@@ -1950,9 +2001,12 @@ private:
       // _Alignas(double) names a type. With aligned(sizeof(double)),
       // the visitor walks the expression and records its folded value.
       if (alignment->isAlignmentExpr()) {
-        if (auto *expr = alignment->getAlignmentExpr())
+        if (auto *expr = alignment->getAlignmentExpr()) {
+          expression_owner(id, expr, "Alignment");
           writer.row(Rel::attribute_arg_exprs, id, 0, node_id(expr));
+        }
       } else if (auto *type = alignment->getAlignmentType()) {
+        type_operands(id, type->getTypeLoc());
         if (auto tid = emit_type(type->getType()))
           writer.row(Rel::attribute_arg_types, id, 0, tid);
       }
