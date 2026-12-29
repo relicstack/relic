@@ -1363,6 +1363,16 @@ private:
       }
     }
 
+    // A three-element float vector can occupy 16 bytes. The lane count
+    // excludes padding, but sizeof includes it.
+    if (auto *vector = qt->getAs<VectorType>()) {
+      if (auto element = emit_type(vector->getElementType()))
+        writer.row(Rel::derived_types, id, "Vector", element);
+      if (!qt->isDependentType())
+        writer.row(Rel::vector_sizes, id, vector->getNumElements(), ctx.getTypeSizeInChars(qt).getQuantity(),
+                   ctx.getTypeAlignInChars(qt).getQuantity());
+    }
+
     // Builtin types (e.g. `int`, `char`, `void`)
     if (const BuiltinType *bt = qt->getAs<BuiltinType>()) {
       auto sz = ctx.getTypeSizeInCharsIfKnown(qt);
