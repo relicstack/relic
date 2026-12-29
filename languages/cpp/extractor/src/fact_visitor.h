@@ -13,6 +13,7 @@
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
 #include "llvm/ADT/FoldingSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cstdint>
@@ -174,9 +175,8 @@ public:
     // that computes its size at runtime.
     if (const VariableArrayType *vla = ctx.getAsVariableArrayType(vrd->getType()))
       if (Expr *se = vla->getSizeExpr()) {
-        // Clang's own walk does not visit a VLA size that is a bare identifier (`[n]`),
-        // so without this the size node would carry no exprs/expr_text/decl_refs_var
-        // to join to.
+        // For [n] the written type gives us n, but the array size also
+        // includes the implicit load of n.
         TraverseStmt(se);
         writer.row(Rel::vla_sizes, id, node_id(se->IgnoreImpCasts()));
       }
@@ -398,6 +398,8 @@ public:
           writer.row(Rel::stmt_child, stmt_id, node_id(child), index, enc_func());
         index++;
       }
+      if (auto *ds = dyn_cast<DeclStmt>(s))
+        emit_decl_type_children(ds, stmt_id, index);
 
       return true;
     }
@@ -721,6 +723,71 @@ public:
 private:
   // The enclosing function's id (0 outside any function).
   uint32_t enc_func() const { return current_function_id; }
+
+  // In typeof(int (*)[n]), the type inside the parentheses has its own
+  // TypeSourceInfo. getNextTypeLoc() stops at the typeof.
+  static TypeLoc next_decl_type(TypeLoc loc) {
+    if (auto type = loc.getAs<TypeOfTypeLoc>())
+      if (auto *info = type.getUnmodifiedTInfo())
+        return info->getTypeLoc();
+    return loc.getNextTypeLoc();
+  }
+
+  // For int (*p)[n] = q, DeclStmt::children() gives us q but skips n.
+  // Append missing bounds after the existing children so q keeps its index.
+  // Walk the type as written: a use of a typedef does not evaluate its
+  // bounds again.
+  void emit_decl_type_children(DeclStmt *ds, uint32_t stmt_id, uint32_t index) {
+    llvm::SmallPtrSet<const Stmt *, 8> seen;
+    auto append = [&](Expr *expr) {
+      if (seen.empty())
+        for (Stmt *child : ds->children())
+          seen.insert(child);
+      if (seen.insert(expr).second)
+        writer.row(Rel::stmt_child, stmt_id, node_id(expr), index++, enc_func());
+    };
+
+    for (Decl *decl : ds->decls()) {
+      TypeSourceInfo *info = nullptr;
+      if (auto *var = dyn_cast<VarDecl>(decl))
+        info = var->getTypeSourceInfo();
+      else if (auto *alias = dyn_cast<TypedefNameDecl>(decl))
+        info = alias->getTypeSourceInfo();
+      if (!info)
+        continue;
+
+      for (TypeLoc loc = info->getTypeLoc(); loc; loc = next_decl_type(loc)) {
+        // In typeof(expr), even an expression that contains a VLA declaration
+        // is unevaluated if its result has a fixed type, e.g. typeof(({ int a[n]; 0; })).
+        if (auto type = loc.getAs<TypeOfExprTypeLoc>()) {
+          if (Expr *operand = type.getUnderlyingExpr()) {
+            append(operand);
+            // A dependent type can acquire a runtime bound at instantiation.
+            if (!operand->isTypeDependent() && !operand->getType()->isVariablyModifiedType())
+              writer.row(Rel::stmt_role, stmt_id, node_id(operand), "unevaluated", enc_func());
+          }
+          continue;
+        }
+        auto array = loc.getAs<VariableArrayTypeLoc>();
+        if (!array)
+          continue;
+        Expr *bound = array.getTypePtr()->getSizeExpr();
+        if (!bound)
+          continue;
+        append(bound);
+
+        // The type visitor handles the written expression. Record just the
+        // implicit casts around it, including the load in [n].
+        for (Expr *e = bound; e != array.getSizeExpr();) {
+          auto *cast = dyn_cast<ImplicitCastExpr>(e);
+          if (!cast)
+            break;
+          WalkUpFromImplicitCastExpr(cast);
+          e = cast->getSubExpr();
+        }
+      }
+    }
+  }
 
   void emit_cfg(const FunctionDecl *fd) {
     if (!fd || !fd->hasBody() || !fd->isThisDeclarationADefinition())
