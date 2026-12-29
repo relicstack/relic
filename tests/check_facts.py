@@ -38,7 +38,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 3)
+        self.assertEqual(self.metadata["schema_version"], 4)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -244,6 +244,54 @@ class CompilationTests(unittest.TestCase):
                 func, = [node for node, *_ in self.rows("functions")]
                 self.assertEqual([tuple(map(int, coords)) for node, _, *coords in self.rows("locations")
                                   if node == func], [(1, 1, *end)])
+
+    def test_typeof_operands(self):
+        self.load_fixture("typeof_operands")
+        self.extract()
+        uses = {node: func for node, _, func in self.rows("type_uses")}
+        text = {node: value for node, value, _ in self.rows("expr_text")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(text[expr], uses[use] == "0", flag)
+                               for use, expr, flag in self.rows("typeof_exprs")], [
+            ("word", True, "0"), ("other", True, "0"),
+            ("word + 1", False, "0"), ("(int)other", False, "0"),
+        ])
+        self.assertEqual([(types[t], uses[use], flag) for use, t, flag in self.rows("typeof_types")],
+                         [("long", "0", "0")])
+
+    def test_typeof_unqual(self):
+        self.source.write_text("const int n = 0; typeof_unqual((n)) a; typeof_unqual(const int) b;")
+        self.extract(self.command("-std=c23"))
+        types = dict(self.rows("types"))
+        uses = {use: types[t] for use, t, _ in self.rows("type_uses")}
+        refs = {ref: var for ref, var, _ in self.rows("decl_refs_var")}
+        names = {var: name for var, name, *_ in self.rows("variables")}
+        self.assertEqual([(uses[u], names[refs[e]], flag) for u, e, flag in self.rows("typeof_exprs")],
+                         [("int", "n", "1")])
+        self.assertEqual([(uses[u], types[t], flag) for u, t, flag in self.rows("typeof_types")],
+                         [("int", "const int", "1")])
+
+    def test_typeof_command_changes(self):
+        self.source.write_text("int word; OP(word) x; OP(int) y;")
+        self.extract(self.command("-std=c23", "-DOP=typeof"),
+                     self.command("-std=c23", "-DOP=typeof_unqual"))
+        members = set(self.membership())
+        for relation in ("typeof_exprs", "typeof_types"):
+            self.assertCountEqual([(flag, arg) for use, _, flag in self.rows(relation)
+                                   for unit, _, arg in self.rows("compilation_args")
+                                   if arg.startswith("-DOP=") and (unit, use) in members],
+                                  [("0", "-DOP=typeof"), ("1", "-DOP=typeof_unqual")])
+
+    def test_typeof_selection(self):
+        self.source.write_text("""\
+int a; double b;
+__typeof__(_Generic(0, int: a, default: b)) x;
+__typeof__(__builtin_choose_expr(1, a, b)) y;
+""")
+        self.extract()
+        kinds = {node: kind for node, kind, _ in self.rows("exprs")}
+        self.assertCountEqual([kinds[expr] for _, expr, _ in self.rows("typeof_exprs")],
+                              ["GenericSelectionExpr", "ChooseExpr"])
 
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")

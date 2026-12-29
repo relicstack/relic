@@ -323,6 +323,22 @@ public:
     emit_location(mention_id, &tl);
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
 
+    // typeof(x) and typeof(y) can both resolve to int. Keep the operand
+    // on the written use so a query can tell which declaration it names.
+    if (auto type = tl.getAs<TypeOfExprTypeLoc>()) {
+      if (auto *operand = type.getUnderlyingExpr()) {
+        // IgnoreParens also selects a branch of _Generic. Keep the
+        // selection itself when it is the operand of typeof.
+        while (auto *paren = dyn_cast<ParenExpr>(operand))
+          operand = paren->getSubExpr();
+        writer.row(Rel::typeof_exprs, mention_id, node_id(operand),
+                   type.getTypePtr()->getKind() == TypeOfKind::Unqualified);
+      }
+    } else if (auto type = tl.getAs<TypeOfTypeLoc>()) {
+      if (uint32_t operand = emit_type(type.getUnmodifiedType()))
+        writer.row(Rel::typeof_types, mention_id, operand, type.getTypePtr()->getKind() == TypeOfKind::Unqualified);
+    }
+
     return true;
   }
 
@@ -1569,6 +1585,12 @@ private:
 
     bool VisitTypeLoc(TypeLoc loc) override {
       if (!loc.isNull()) {
+        // With an unqualified operand, typeof(x) and typeof_unqual(x)
+        // produce the same type. A macro can choose either at this site.
+        if (auto t = loc.getAs<TypeOfExprTypeLoc>())
+          sites.AddBoolean(t.getTypePtr()->getKind() == TypeOfKind::Unqualified);
+        if (auto t = loc.getAs<TypeOfTypeLoc>())
+          sites.AddBoolean(t.getTypePtr()->getKind() == TypeOfKind::Unqualified);
         hash.AddQualType(loc.getType().getCanonicalType());
         sites.AddString(visitor.enum_suffix(loc.getType().getCanonicalType()));
       }
