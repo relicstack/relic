@@ -56,8 +56,10 @@ public:
     // from the expanded stream, including those inside type operands.
     pp.setTokenWatcher([this](const Token &token) {
       auto loc = token.getLocation();
-      if (loc.isMacroID() && !token.isAnnotation() && !skip_location(loc))
+      if (loc.isMacroID() && !token.isAnnotation() && !skip_location(loc)) {
         macro_tokens.push_back(loc);
+        spellings.push_back(flatten_ws(Lexer::getSpelling(token, this->sm, this->lang_opts)));
+      }
     });
   }
 
@@ -480,7 +482,9 @@ public:
   std::vector<Expansion> pending;
   std::vector<uint32_t> expansion_ids{0}; // index 0 means no parent
 
+  llvm::DenseMap<uint32_t, unsigned> occurrences;
   llvm::DenseMap<uint32_t, unsigned> expansion_depth;
+  std::vector<std::string> spellings;
   std::vector<SourceLocation> macro_tokens;
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
@@ -518,6 +522,10 @@ public:
     id = loc_id("macrouse", loc, use.name, use.definition, "expansion", parent, details.str());
     if (!id)
       return;
+    // A header without a guard can be included twice in one command.
+    // Separate the two invocations even if their arguments are identical.
+    if (unsigned occurrence = occurrences[id]++)
+      id = loc_id("macrouse", loc, use.name, use.definition, "expansion", parent, details.str(), occurrence);
     expansion_depth[id] = 1 + expansion_depth.lookup(parent);
     emit_location(id, use.range);
     writer.row(Rel::macro_uses, id, use.name, use.definition, "expansion");
@@ -587,7 +595,7 @@ public:
   // In ID(NUM), a substituted token can already come from another
   // expansion. Follow the argument back to NUM. For ID(3), the argument
   // was written directly, so the receiving invocation is ID.
-  uint32_t expansion_id(SourceLocation loc) const {
+  uint32_t expansion_id(SourceLocation loc, bool *argument = nullptr) const {
     if (!loc.isMacroID())
       return 0;
     // WRAP(ID(3)) and a WRAP(x) defined as ID(x) both pass 3 through
@@ -599,8 +607,13 @@ public:
         call = sm.getImmediateExpansionRange(call).getBegin();
       if (auto index = expansion_at.lookup(call)) {
         uint32_t id = expansion_ids[index];
-        if (!sm.isMacroArgExpansion(loc))
+        if (!sm.isMacroArgExpansion(loc)) {
+          // DUP(ADD(n)) substitutes all of ADD's tokens, but the plus
+          // still belongs to ADD's body. Only n is an argument of ADD.
+          if (argument)
+            *argument = false;
           return id;
+        }
         if (!best || expansion_depth.lookup(id) > expansion_depth.lookup(best))
           best = id;
       }
@@ -608,12 +621,44 @@ public:
         break;
       loc = sm.getImmediateSpellingLoc(loc);
     }
+    if (argument)
+      *argument = true;
     return best;
+  }
+
+  // In ADD(n), the plus sign comes from the definition and n comes
+  // from the caller. Keep the output order before sorting by location.
+  // Two copies of n in DUP(n) have one spelling but distinct positions.
+  void emit_macro_spellings() {
+    llvm::DenseMap<uint32_t, unsigned> positions;
+    for (size_t i = 0; i < macro_tokens.size(); ++i) {
+      auto loc = macro_tokens[i];
+      bool argument = false;
+      auto use = expansion_id(loc, &argument);
+      if (!use)
+        continue;
+      auto written = sm.getSpellingLoc(loc);
+      uint32_t file = 0;
+      unsigned line = 0, column = 0;
+      // Pasting and stringification produce a token in scratch space.
+      // Like a -D definition it has no single spelling in a source file.
+      if (sm.getFileEntryRefForID(sm.getFileID(written))) {
+        llvm::SmallString<256> path(sm.getFilename(written));
+        sm.getFileManager().makeAbsolutePath(path);
+        file = writer.file_id(std::filesystem::path(std::string(path)).lexically_normal());
+        line = sm.getSpellingLineNumber(written);
+        column = sm.getSpellingColumnNumber(written);
+      }
+      writer.row(Rel::macro_token_spellings, writer.compilation_id(), use, positions[use]++, spellings[i], file, line,
+                 column, argument);
+    }
+    spellings.clear();
   }
 
   // Argument substitution can reorder tokens relative to the source.
   // Search in the same order used to compare the expression endpoints.
   void index_macro_tokens() {
+    emit_macro_spellings();
     auto before = [&](SourceLocation a, SourceLocation b) { return sm.isBeforeInTranslationUnit(a, b); };
     if (!std::is_sorted(macro_tokens.begin(), macro_tokens.end(), before))
       std::sort(macro_tokens.begin(), macro_tokens.end(), before);

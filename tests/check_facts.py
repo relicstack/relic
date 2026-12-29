@@ -1331,6 +1331,62 @@ int x __attribute__((section("a  b")));
                               [str(self.root), str(self.root / "src"), str(self.root / "src/net")])
         self.assertEqual(len(self.rows("folder_parents")), 2)
 
+    def test_macro_token_spellings(self):
+        self.load_fixture("macro_spellings")
+        self.extract(self.command())
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        files = dict(self.rows("files"))
+        tokens = self.rows("macro_token_spellings")
+        self.assertTrue(all(files[file] == str(self.source) for *_, file, _, _, _ in tokens))
+        self.assertEqual([(names[u], i, text, line, col, arg)
+                          for _, u, i, text, _, line, col, arg in tokens if text in {"+", "m", "n"}],
+                         [("ADD", "2", "n", "5", "27", "1"), ("ADD", "4", "+", "3", "20", "0"),
+                          ("DUP", "2", "m", "6", "27", "1"), ("DUP", "4", "+", "4", "20", "0"),
+                          ("DUP", "6", "m", "6", "27", "1"),
+                          ("ADD", "2", "n", "7", "31", "1"), ("ADD", "4", "+", "3", "20", "0"),
+                          ("DUP", "3", "+", "4", "20", "0"),
+                          ("ADD", "9", "n", "7", "31", "1"), ("ADD", "11", "+", "3", "20", "0")])
+
+    def test_generated_token_spellings(self):
+        self.source.write_text("""\
+#define CAT(a,b) a##b
+#define STR(x) #x
+int CAT(te,st) = FLAG;
+char *s = STR(a);
+""")
+        self.extract(self.command("-DFLAG=1"), self.command("-DFLAG=2"))
+        for unit, *_ in self.rows("compilations"):
+            argv = [arg for c, _, arg in self.rows("compilation_args") if c == unit]
+            generated = [t for c, _, _, t, file, line, col, _ in self.rows("macro_token_spellings")
+                         if c == unit and (file, line, col) == ("0", "0", "0")]
+            self.assertCountEqual(generated, ["test", '"a"', "1" if "-DFLAG=1" in argv else "2"])
+
+    def test_nested_token_spellings(self):
+        header = self.root / "add.h"
+        header.write_text("#define ADD(x) ((x)+1)\n#define TWICE(x) ADD(ADD(x))\n")
+        self.source.write_text('#include "add.h"\nint x = TWICE(3);\n')
+        self.extract(self.command())
+        files = dict(self.rows("files"))
+        tokens = self.rows("macro_token_spellings")
+        self.assertEqual(len({u for _, u, _, t, file, *_ in tokens
+                              if t == "+" and files[file] == str(header)}), 2)
+        self.assertIn("3", [t for _, _, _, t, file, *_ in tokens if files[file] == str(self.source)])
+
+    def test_repeated_header_macro_tokens(self):
+        (self.root / "decl.h").write_text("int NAME = ADD(1);\n")
+        self.source.write_text("""\
+#define ADD(x) ((x)+1)
+#define NAME a
+#include "decl.h"
+#undef NAME
+#define NAME b
+#include "decl.h"
+""")
+        self.extract(self.command())
+        plus = [(u, i) for _, u, i, t, *_ in self.rows("macro_token_spellings") if t == "+"]
+        self.assertEqual(len({u for u, _ in plus}), 2)
+        self.assertEqual([i for _, i in plus], ["4", "4"])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

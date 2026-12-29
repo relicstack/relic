@@ -95,6 +95,8 @@ public:
     staging = true;
   }
 
+  uint32_t compilation_id() const { return compilation; }
+
   void diagnostic(const char *severity, std::string message, std::filesystem::path path = {}, unsigned line = 0,
                   unsigned column = 0) {
     diagnostics.push_back({severity, std::move(message), std::move(path), line, column});
