@@ -672,6 +672,20 @@ compilation_nodes(unit, node) :-
 .decl derived_types(type_id:Id, kind:symbol, element_id:Id)
 .input derived_types
 
+// type_qualifiers(type_id, qualifier): one const, volatile or restrict
+// qualifier at a single level of a canonical type. Qualifiers on array
+// elements appear on the element type.
+//   e.g. `const volatile int *restrict p` -> (<pointer>, "restrict"),
+//        (<pointee>, "const"), (<pointee>, "volatile")
+// joins:
+//   type_id : join variables(_, _, _, type_id, _) for the outermost type.
+//             Follow derived_types(type_id, "Pointer", pointee_id) or
+//             an "Array" edge on the original type to keep the element
+//             qualifiers when checking the next level. A qualifier
+//             edge in derived_types removes qualifiers at the same level.
+.decl type_qualifiers(type_id:Id, qualifier:symbol)
+.input type_qualifiers
+
 // builtin_types(type_id, kind, size, sign, alignment): a built-in leaf type (int, char,
 // double, void, ...) with its size in bytes, its signedness, and its byte alignment.
 // Every type chain bottoms out at one of these.

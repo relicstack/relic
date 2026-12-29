@@ -1387,6 +1387,45 @@ char *s = STR(a);
         self.assertEqual(len({u for u, _ in plus}), 2)
         self.assertEqual([i for _, i in plus], ["4", "4"])
 
+    def test_type_qualifiers(self):
+        self.load_fixture("type_qualifiers")
+        self.extract(self.command())
+        ids = {n: t for _, n, _, t, _ in self.rows("variables")}
+        pointees = {t: target for t, kind, target in self.rows("derived_types") if kind == "Pointer"}
+        self.assertCountEqual(self.rows("type_qualifiers"), [
+            [ids["p"], "restrict"], [pointees[ids["p"]], "const"], [pointees[ids["p"]], "volatile"],
+            [ids["chain"], "volatile"], [pointees[ids["chain"]], "const"], [ids["scalar"], "const"]])
+
+    def test_qualified_array_and_alias(self):
+        self.source.write_text("""\
+typedef int *IP;
+const IP ptr;
+const volatile int a[2][3];
+volatile const int b;
+""")
+        self.extract(self.command())
+        ids = {n: t for _, n, _, t, _ in self.rows("variables")}
+        elements = {t: target for t, kind, target in self.rows("derived_types") if kind == "Array"}
+        inner = elements[ids["a"]]
+        self.assertEqual(elements[inner], ids["b"])
+        self.assertCountEqual(self.rows("type_qualifiers"),
+                              [[ids["ptr"], "const"], [ids["b"], "const"], [ids["b"], "volatile"]])
+
+    def test_qualifiers_through_pointers(self):
+        self.source.write_text("""\
+const int *const *p;
+const volatile int (*q)[2];
+void read_a(int a[restrict static 2]) { a[0] = 4; }
+""")
+        self.extract(self.command())
+        ids = {n: t for _, n, _, t, _ in self.rows("variables")}
+        links = {(t, k): target for t, k, target in self.rows("derived_types")}
+        inner = links[ids["p"], "Pointer"]
+        element = links[links[ids["q"], "Pointer"], "Array"]
+        self.assertCountEqual(self.rows("type_qualifiers"), [
+            [inner, "const"], [links[inner, "Pointer"], "const"], [element, "const"],
+            [element, "volatile"], [ids["a"], "restrict"]])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
