@@ -286,35 +286,14 @@ public:
     if (!ed->isCompleteDefinition())
       return true;
 
-    // Emit canonical (sugar/typedefs stripped) type for the record.
-    QualType et = ctx.getCanonicalTagType(ed);
-    emit_type(et);
-
-    // Emit the record itself, its location, attributes, and any comment binding.
-    uint32_t enum_tid = type_id(et);
+    uint32_t enum_tid = emit_type(ctx.getCanonicalTagType(ed));
     if (!enum_tid)
       return true;
     emit_location(enum_tid, ed);
     emit_attributes(enum_tid, ed);
     emit_comment_binding(enum_tid, ed);
 
-    // Record the enum's constants, their values, and their locations.
-    unsigned index = 0;
-    for (const EnumConstantDecl *ecd : ed->enumerators()) {
-      uint32_t eid = usr_id(ecd);
-      if (!eid) {
-        llvm::errs() << "relic: no USR for enum constant " << ecd->getNameAsString() << "\n";
-        index++;
-        continue;
-      }
-      llvm::SmallString<32> buf;
-      ecd->getInitVal().toString(buf, 10);
-      emit_location(eid, ecd);
-      emit_attributes(eid, ecd);
-      writer.row(Rel::enum_constants, eid, ecd->getNameAsString(), buf.c_str(), enum_tid, index);
-      index++;
-    }
-
+    emit_enum_constants(ed, enum_tid, true);
     return true;
   }
 
@@ -505,6 +484,13 @@ public:
   }
 
   bool VisitDeclRefExpr(DeclRefExpr *dre) {
+    // In `enum E { V = 1, ALIAS = V }`, both constants have the value 1.
+    // Link a use of ALIAS to its own declaration and keep it out of variable reads.
+    if (auto *constant = dyn_cast<EnumConstantDecl>(dre->getDecl())) {
+      emit_enum_reference(dre, constant);
+      return true;
+    }
+
     // If this is a FunctionDecl (not a var), emit decl_refs_func(ref_id, usr_id(func)).
     FunctionDecl *fd = dyn_cast<FunctionDecl>(dre->getDecl());
     if (fd) {
@@ -557,13 +543,19 @@ public:
 
   bool VisitMemberExpr(MemberExpr *me) {
     ValueDecl *vd = me->getMemberDecl();
+    // Given `struct S { enum { value = 5 }; }; S s;`, both `S::value` and
+    // `s.value` name the same constant. Only `S::value` goes through
+    // VisitDeclRefExpr. Record `s.value` here so a query for uses of
+    // the constant finds both spellings.
+    if (auto *constant = dyn_cast<EnumConstantDecl>(vd))
+      emit_enum_reference(me, constant);
     uint32_t vd_id = usr_id(vd);
     if (!vd_id) {
       llvm::errs() << "relic: no USR for member " << vd->getNameAsString() << "\n";
       return true;
     }
 
-    // Record the member declaration (the field being accessed)
+    // Keep the member access even when the member is an enum constant.
     uint32_t expr_id = emit_location_by_node_id(me);
     emit_expr_text(expr_id, me);
     writer.row(Rel::member_refs, expr_id, vd_id, enc_func());
@@ -723,6 +715,43 @@ public:
 private:
   // The enclosing function's id (0 outside any function).
   uint32_t enc_func() const { return current_function_id; }
+
+  void emit_enum_constants(const EnumDecl *ed, uint32_t enum_tid, bool in_project_file) {
+    unsigned index = 0;
+    for (const EnumConstantDecl *ecd : ed->enumerators()) {
+      uint32_t eid = usr_id(ecd);
+      if (!eid) {
+        llvm::errs() << "relic: no USR for enum constant " << ecd->getNameAsString() << "\n";
+        index++;
+        continue;
+      }
+      llvm::SmallString<32> buf;
+      ecd->getInitVal().toString(buf, 10);
+      if (in_project_file) {
+        emit_location(eid, ecd);
+        emit_attributes(eid, ecd);
+      }
+      writer.row(Rel::enum_constants, eid, ecd->getNameAsString(), buf.c_str(), enum_tid, index);
+      index++;
+    }
+  }
+
+  void emit_enum_reference(Expr *expr, const EnumConstantDecl *constant) {
+    uint32_t id = usr_id(constant);
+    if (!id)
+      return;
+    writer.row(Rel::decl_refs_enum_const, node_id(expr), id, enc_func());
+
+    // Traversal can skip an external header or an implicit instantiation
+    // such as S<int>::value. Keep the whole enum so a switch with only
+    // one case cannot look exhaustive just because it names one constant.
+    const auto *ed = cast<EnumDecl>(constant->getDeclContext());
+    bool local = in_project(ed->getLocation(), ctx.getSourceManager());
+    if ((!local || ed->getInstantiatedFromMemberEnum()) && referenced_enums.insert(ed).second) {
+      if (uint32_t tid = emit_type(ctx.getCanonicalTagType(ed)))
+        emit_enum_constants(ed, tid, local);
+    }
+  }
 
   // In typeof(int (*)[n]), the type inside the parentheses has its own
   // TypeSourceInfo. getNextTypeLoc() stops at the typeof.
@@ -955,10 +984,64 @@ private:
       }
       return 0;
     }
+    if (const auto *constant = dyn_cast<EnumConstantDecl>(d)) {
+      const auto *ed = cast<EnumDecl>(constant->getDeclContext());
+      return label("enum-constant:" + usr.str().str() + "@" + std::to_string(enum_definition_id(ed)));
+    }
     return label("usr:" + usr.str().str());
   }
 
-  // Map a type's USR as a type id, stable across translation units.
+  // Two files can both declare `enum E { V };` with the same USR. Even in
+  // a shared header, a flag can add a case or change the value of V. Keep
+  // each switch and its constants tied to the definition that Clang saw.
+  uint32_t enum_definition_id(const EnumDecl *ed) {
+    auto [it, inserted] = enum_ids.try_emplace(ed, 0);
+    if (inserted) {
+      std::string key = "enum:" + source_site(ed->getLocation());
+      for (const auto *constant : ed->enumerators()) {
+        llvm::SmallString<32> value;
+        constant->getInitVal().toString(value, 10);
+        key += "@" + source_site(constant->getLocation()) + ":" + constant->getNameAsString();
+        key += "=" + value.str().str();
+      }
+      it->second = label(key);
+    }
+    return it->second;
+  }
+
+  // `enum E *` must point to the same E as the one in this file.
+  // Follow the same component types as emit_type, including the parameters
+  // of a function pointer. Cache the result for repeated uses of the type.
+  const std::string &enum_suffix(QualType type) {
+    auto [it, inserted] = enum_suffixes.try_emplace(type.getTypePtr());
+    auto &suffix = it->second;
+    if (!inserted)
+      return suffix;
+    if (const auto *ed = type->getAsEnumDecl()) {
+      // A file can use `enum E : int;` without seeing the definition.
+      // Keep the USR for fixed underlying types so both files agree.
+      if (!ed->isFixed() && ed->isCompleteDefinition())
+        suffix = "@" + std::to_string(enum_definition_id(ed));
+    } else if (auto pointee = type->getPointeeType(); !pointee.isNull()) {
+      suffix = enum_suffix(pointee);
+    } else if (const auto *array = ctx.getAsArrayType(type)) {
+      suffix = enum_suffix(array->getElementType());
+    } else if (const auto *fn = type->getAs<FunctionType>()) {
+      suffix = enum_suffix(fn->getReturnType());
+      if (const auto *proto = dyn_cast<FunctionProtoType>(fn)) {
+        unsigned index = 0;
+        for (QualType param : proto->getParamTypes()) {
+          const auto &part = enum_suffix(param);
+          if (!part.empty())
+            suffix += ":" + std::to_string(index) + "(" + part + ")";
+          ++index;
+        }
+      }
+    }
+    return suffix;
+  }
+
+  // Map a type to an id that is stable across translation units.
   // Returns 0 (the null id) when the type has no USR.
   uint32_t type_id(QualType qt) {
     if (qt.isNull())
@@ -967,7 +1050,7 @@ private:
     llvm::SmallString<128> usr;
     if (index::generateUSRForType(canonical, ctx, usr))
       return 0;
-    return label("type:" + usr.str().str());
+    return label("type:" + usr.str().str() + enum_suffix(canonical));
   }
 
   // Record a node's source span under an already-known id (e.g. a usr).
@@ -1246,6 +1329,8 @@ private:
     bool VisitDecl(const Decl *decl) override {
       add_span(decl->getSourceRange());
       add_attributes(decl);
+      if (const auto *ed = dyn_cast<EnumDecl>(decl); ed && ed->isCompleteDefinition())
+        sites.AddInteger(visitor.enum_definition_id(ed));
       return true;
     }
 
@@ -1260,6 +1345,12 @@ private:
       add_attributes(decl);
       if (auto *constant = dyn_cast<EnumConstantDecl>(decl))
         hash.AddStructuralValue(APValue(constant->getInitVal()));
+      return true;
+    }
+
+    bool VisitMemberExpr(const MemberExpr *ref) override {
+      if (auto *constant = dyn_cast<EnumConstantDecl>(ref->getMemberDecl()))
+        sites.AddInteger(visitor.usr_id(constant));
       return true;
     }
 
@@ -1278,6 +1369,7 @@ private:
       if (type.isNull())
         return true;
       hash.AddQualType(type.getCanonicalType());
+      sites.AddString(visitor.enum_suffix(type.getCanonicalType()));
       // Check values supplied by the surrounding declaration or target.
       // Folding every enclosing operator would repeatedly evaluate long
       // macro expansions already covered by the structural hash.
@@ -1295,8 +1387,10 @@ private:
     }
 
     bool VisitTypeLoc(TypeLoc loc) override {
-      if (!loc.isNull())
+      if (!loc.isNull()) {
         hash.AddQualType(loc.getType().getCanonicalType());
+        sites.AddString(visitor.enum_suffix(loc.getType().getCanonicalType()));
+      }
       return true;
     }
   };
@@ -1369,8 +1463,16 @@ private:
     if (const auto *nd = dyn_cast<NamedDecl>(d))
       index::generateUSRForDecl(nd, usr);
 
+    std::string where = source_site(d->getLocation());
+    if (where.empty())
+      return "";
+    return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash()) + ":" +
+           std::to_string(deps.sites.ComputeHash());
+  }
+
+  std::string source_site(SourceLocation loc) const {
     SourceManager &sm = ctx.getSourceManager();
-    PresumedLoc pl = sm.getPresumedLoc(d->getLocation());
+    PresumedLoc pl = sm.getPresumedLoc(loc);
     if (pl.isInvalid())
       return "";
     // Absolute and normalized, like emit_location: each translation unit is
@@ -1378,10 +1480,8 @@ private:
     // differently in each, and two spellings of one path would never match.
     llvm::SmallString<256> path(pl.getFilename());
     sm.getFileManager().makeAbsolutePath(path);
-    std::string where = std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
-                        std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
-    return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash()) + ":" +
-           std::to_string(deps.sites.ComputeHash());
+    return std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
+           std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
   }
 
   ASTContext &ctx;
@@ -1390,5 +1490,8 @@ private:
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
   std::unordered_map<const void *, uint32_t> node_ids;
+  llvm::SmallPtrSet<const EnumDecl *, 8> referenced_enums;
+  std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
+  std::unordered_map<const Type *, std::string> enum_suffixes;
   std::vector<const Stmt *> loops_switches;
 };
