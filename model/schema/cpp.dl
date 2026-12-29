@@ -714,16 +714,19 @@ compilation_nodes(unit, node) :-
 .input macro_uses
 
 // macro_args_pre(use_id, position, text): an argument passed at a function-like macro expansion.
-// position is the 0-based argument slot; text is the argument's source as written
-// (unexpanded), flattened to one line.
+// position is the 0-based parameter slot. text is the unexpanded argument,
+// flattened to one line. An empty argument has text "". A macro with no
+// parameters has no rows. The variadic parameter has one slot, even when omitted.
 //   e.g. `MIN(a, b + 1)` -> (<use>, 0, "a"), (<use>, 1, "b + 1")
+//        `SECOND(, 42)` -> (<use>, 0, ""), (<use>, 1, "42")
 // joins:
 //   use_id : join macro_uses(use_id, ...) for the expansion
 .decl macro_args_pre(use_id:Id, position:number, text:symbol)
 .input macro_args_pre
 
 // macro_args_post(use_id, position, text): the same argument after its own macros are
-// expanded. Matches `macro_args_pre` unless the argument is itself a macro or contains one.
+// expanded. Tokens are joined with spaces. An empty expansion has text "",
+// whether the argument was empty or a macro expanded to nothing.
 //   e.g. `#define TWO 2` then `SQ(TWO)` -> (<use>, 0, "2")   [`macro_args_pre` has "TWO"]
 // joins:
 //   use_id : join macro_uses(use_id, ...) for the expansion

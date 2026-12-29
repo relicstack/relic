@@ -250,20 +250,22 @@ public:
       for (unsigned a = 0; a < Args->getNumMacroArguments(); a++) {
         const Token *first = Args->getUnexpArgument(a);
         unsigned len = MacroArgs::getArgLength(first);
-        if (!len)
-          continue;
-        SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
-        std::string text = flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
+        // In SECOND(, 42), slot 0 has no tokens to spell, but it still
+        // needs a row before and after expansion. Slot 1 contains 42.
+        std::string text, post;
+        if (len) {
+          SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
+          text = flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
 
-        // Same argument after its own macros are expanded
-        const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);
-        std::string post;
-        for (const Token &tok : exp) {
-          if (tok.is(tok::eof))
-            break;
-          if (!post.empty())
-            post += ' ';
-          post += pp.getSpelling(tok);
+          // Same argument after its own macros are expanded
+          const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);
+          for (const Token &tok : exp) {
+            if (tok.is(tok::eof))
+              break;
+            if (!post.empty())
+              post += ' ';
+            post += pp.getSpelling(tok);
+          }
         }
         args.push_back({a, text, flatten_ws(post)});
         details << a << '\t' << text << '\t' << args.back().after << '\t';
