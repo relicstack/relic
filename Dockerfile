@@ -61,7 +61,7 @@ COPY . .
 
 # Query CI supplies a local checkout. A standalone engine build uses the
 # same revision as the gitlink and discards the cloned history in the same layer.
-ARG RELIC_QUERIES_REF=c53c57d50964e6ca619ed3ab482d8fc0d76c85e1
+ARG RELIC_QUERIES_REF=c3d5f250fbddd2cc618ed84a9d0f11d5b787dfd7
 RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
         git init -q queries \
         && git -C queries fetch --depth=1 https://github.com/relicstack/relic-queries.git "$RELIC_QUERIES_REF" \
