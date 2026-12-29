@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 8)
+        self.assertEqual(self.metadata["schema_version"], 9)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -786,6 +786,82 @@ void f(int n, int a[n][n]) {
         with self.assertRaises(subprocess.CalledProcessError) as error:
             self.relic("query", self.root / "values.dl", "--db", self.db)
         self.assertIn("Rebuild the database", error.exception.stderr)
+
+    def test_subscript_pointer_casts(self):
+        self.source.write_text("""\
+int fetch(void *p, int *a, int i, unsigned long address) {
+    return ((unsigned char *)p)[i] + (a)[i] + i[(int *)p]
+         + ((char *)address)[i] + (a + 1)[i];
+}
+""")
+        self.extract()
+        names = {node: name for node, name, *_ in self.rows("variables")}
+        refs = {e: names[v] for e, v, _ in self.rows("decl_refs_var")}
+        self.assertCountEqual([(names[v], refs[i]) for _, v, i, _ in self.rows("subscript_refs")],
+                              [("p", "i"), ("a", "i"), ("p", "i")])
+
+    def test_subscript_base_conversions(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+struct Base { int id; };
+struct Derived : Base {};
+int up(Derived *p, int i) { return ((Base *)p)[i].id; }
+int down(Base *q, int i) { return static_cast<Derived *>(q)[i].id; }
+int bytes(char *buf) { return ((int *)buf)[1]; }
+""")
+        self.extract()
+        names = {node: name for node, name, *_ in self.rows("variables")}
+        self.assertCountEqual([names[v] for _, v, _, _ in self.rows("subscript_refs")], ["p", "q", "buf"])
+
+    def test_offset_fields(self):
+        self.source.write_text("""\
+struct Cell { int id; };
+struct Table { union { struct Cell rows[4]; }; };
+int offset = __builtin_offsetof(struct Table, rows[2].id);
+int lookup(struct Cell *p) {
+    return __builtin_offsetof(struct Table, rows[p->id].id);
+}
+""")
+        self.extract()
+        fields = {node: name for node, name, *_ in self.rows("fields")}
+        locations = {node: (int(line), int(col)) for node, _, line, col, *_ in self.rows("locations")}
+        offsets = {e for e, kind, _ in self.rows("exprs") if kind == "OffsetOfExpr"}
+        refs = self.rows("offset_fields")
+        self.assertEqual({e for e, *_ in refs}, offsets)
+        source = self.source.read_text().splitlines()
+        self.assertCountEqual([(locations[site][0], pos, fields[field], locations[site][1])
+                               for e, pos, field, site in refs],
+                              [(line, str(pos), name, source[line - 1].rindex(name) + 1)
+                               for line in (3, 5) for pos, name in enumerate(("rows", "id"))])
+        # Only the index expression evaluates a member access.
+        self.assertEqual([fields[field] for _, field, _ in self.rows("member_refs")], ["id"])
+
+    def test_offset_field_designators(self):
+        self.source.write_text("""\
+struct Inner { int a, x; };
+struct Outer { struct Inner; };
+struct Desc { int offset; };
+struct Desc d = { .offset = __builtin_offsetof(struct Outer, x) };
+struct Desc table[2] = { [1].offset = __builtin_offsetof(struct Inner, x) };
+""")
+        self.extract(self.command("-fms-extensions"))
+        fields = {node: name for node, name, *_ in self.rows("fields")}
+        sites = self.rows("offset_fields")
+        self.assertCountEqual([(pos, fields[f]) for _, pos, f, _ in sites], [("0", "x")] * 2)
+        self.assertEqual(len({expr for expr, *_ in sites}), 2)
+
+    def test_offset_field_identity(self):
+        self.source.write_text("""\
+struct Pair { union { int left; int right; }; };
+int offset = __builtin_offsetof(struct Pair, SIDE);
+""")
+        self.extract(self.command("-DSIDE=left"), self.command("-DSIDE=right"))
+        fields = {node: name for node, name, *_ in self.rows("fields")}
+        members = set(self.membership())
+        refs = self.rows("offset_fields")
+        self.assertCountEqual([fields[field] for _, _, field, _ in refs], ["left", "right"])
+        for expr, _, _, site in refs:
+            self.assertEqual({u for u, n in members if n == expr}, {u for u, n in members if n == site})
 
     def test_parameter_sites(self):
         self.load_fixture("parameter_sites")
