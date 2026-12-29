@@ -7,7 +7,7 @@
 //   e.g. `clang -DFLAG=1 -c unit.c` in /src -> (c1, <unit.c>, "/src", 1)
 //        `clang -DFLAG=0 -c unit.c` in /src -> (c2, <unit.c>, "/src", 1)
 //   succeeded: 1 if Clang completed extraction, 0 if it failed. Relic keeps
-//              the command metadata and diagnostics. Only --allow-partial
+//              command metadata, directives and diagnostics. Only --allow-partial
 //              keeps nodes from a failed compilation.
 // joins:
 //   file_id        : join files(file_id, name) for the main source path
@@ -45,6 +45,28 @@
 //                    which can be a header instead of the main file
 .decl diagnostics(compilation_id:Id, index:number, severity:symbol, message:symbol, file_id:Id, line:number, column:number)
 .input diagnostics
+
+// directives(compilation_id, index, file_id, line, column, kind, text, skipped):
+// a written #error, #warning or #line in a project file entered by this
+// command. Physical line and column start at 1 and point to the hash.
+//   e.g. `#warning check build` -> (c, 0, <unit.c>, 1, 1, "warning", "check build", 0)
+//   index: starts at 0 in file entry order, then source order within each file
+//   text: the directive payload before macro expansion, with line splices removed
+//   skipped: 1 in a skipped range. A 0 does not prove execution after a fatal error.
+//   Relic keeps these rows after a failed command, even without --allow-partial.
+// joins:
+//   compilation_id : join compilations for the command status
+//   file_id        : join files for the physical path, unaffected by #line
+.decl directives(compilation_id:Id, index:number, file_id:Id, line:number, column:number, kind:symbol, text:symbol, skipped:number)
+.input directives
+
+// line_directives(compilation_id, index, line, filename): the position
+// requested for the next line by a processed #line directive.
+//   e.g. `#line 42 "generated.c"` -> (c, i, 42, "generated.c")
+// joins:
+//   compilation_id, index : join directives for the original text and position
+.decl line_directives(compilation_id:Id, index:number, line:number, filename:symbol)
+.input line_directives
 
 // compilation_node_ranges(compilation_id, first_id, last_id): one run of
 // consecutive node ids in a compilation, from first_id through last_id inclusive.

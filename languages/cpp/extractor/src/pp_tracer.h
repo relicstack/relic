@@ -5,6 +5,7 @@
 #include "util.h"
 
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/SourceManagerInternals.h"
 #include "clang/Lex/Lexer.h"
 #include "clang/Lex/MacroArgs.h"
 #include "clang/Lex/MacroInfo.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -42,6 +44,9 @@ class PPTracer : public PPCallbacks {
   // The #endif callback closes the block before we see that range.
   SourceLocation skipped_elif;
   uint32_t skipped_opener = 0;
+
+  std::vector<FileID> project_files;
+  llvm::DenseMap<FileID, std::vector<SourceRange>> skipped_ranges;
 
 public:
   PPTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts, Preprocessor &pp)
@@ -263,8 +268,102 @@ public:
     return cond_text(range);
   }
 
+  void LexedFileChanged(FileID file, LexedFileChangeReason reason, SrcMgr::CharacteristicKind, FileID,
+                        SourceLocation) override {
+    if (reason == LexedFileChangeReason::EnterFile && file.isValid() && sm.getFileEntryRefForID(file) &&
+        !skip_location(sm.getLocForStartOfFile(file)))
+      project_files.push_back(file);
+  }
+
+  // A suppressed #warning has no diagnostic. Read directives from the
+  // physical file, including inactive branches. A raw lexer keeps hashes
+  // inside strings and comments out of the results.
+  void read_directives(FileID file) {
+    auto buf = sm.getBufferDataOrNone(file);
+    if (!buf)
+      return;
+    auto start = sm.getLocForStartOfFile(file);
+    llvm::SmallString<256> path(sm.getFilename(start));
+    sm.getFileManager().makeAbsolutePath(path);
+    auto physical = std::filesystem::path(std::string(path)).lexically_normal();
+    Lexer lexer(start, lang_opts, buf->begin(), buf->begin(), buf->end());
+    Token tok;
+    for (;;) {
+      lexer.LexFromRawLexer(tok);
+      if (tok.is(tok::eof))
+        break;
+      if (tok.isNot(tok::hash) || !tok.isAtStartOfLine())
+        continue;
+      auto hash = tok.getLocation();
+      lexer.setParsingPreprocessorDirective(true);
+      lexer.LexFromRawLexer(tok);
+      if (tok.isNot(tok::raw_identifier))
+        continue;
+      auto name = Lexer::getSpelling(tok, sm, lang_opts);
+      if (name != "error" && name != "warning" && name != "line" && name != "pragma")
+        continue;
+      // After a taken #elif the end can be the first byte of live code.
+      bool skipped = false;
+      for (auto range : skipped_ranges[file])
+        if (range.getBegin() <= hash && hash < range.getEnd()) {
+          skipped = true;
+          break;
+        }
+      if (name == "pragma") {
+        // A section title in #pragma mark is free text. Even an opening
+        // /* in the title cannot start a comment on the following line.
+        if (!skipped) {
+          lexer.LexFromRawLexer(tok);
+          if (tok.is(tok::raw_identifier) && Lexer::getSpelling(tok, sm, lang_opts) == "mark")
+            lexer.ReadToEndOfLine();
+        }
+        continue;
+      }
+      llvm::SmallString<128> text;
+      if (!skipped && name != "line") {
+        // An active #error or #warning takes the rest of the line as
+        // a message. An apostrophe in "don't" does not start a literal.
+        lexer.ReadToEndOfLine(&text);
+      } else {
+        // In a #line or a skipped branch, a comment can span several
+        // lines. Consume the whole comment before looking for another #.
+        auto first = sm.getFileOffset(lexer.getSourceLocation());
+        do {
+          lexer.LexFromRawLexer(tok);
+        } while (!tok.isOneOf(tok::eod, tok::eof));
+        auto last = sm.getFileOffset(tok.getLocation());
+        while (first < last) {
+          auto ch = Lexer::getCharAndSizeNoWarn(buf->data() + first, lang_opts);
+          first += ch.Size;
+          if (first <= last)
+            text.push_back(ch.Char);
+        }
+      }
+
+      // Read the requested line from the mapping itself. At EOF there
+      // may be no following line whose presumed location we can ask for.
+      std::optional<unsigned> next_line;
+      std::string next_file;
+      if (name == "line" && !skipped && sm.getSLocEntry(file).getFile().hasLineDirectives()) {
+        auto after = lexer.getSourceLocation();
+        auto *entry = sm.getLineTable().FindNearestLineEntry(file, sm.getFileOffset(after));
+        if (entry && entry->FileOffset > sm.getFileOffset(hash)) {
+          auto pos = sm.getPresumedLoc(after);
+          if (pos.isValid()) {
+            next_line = entry->LineNo;
+            next_file = flatten_ws(pos.getFilename());
+          }
+        }
+      }
+      writer.directive(physical, sm.getSpellingLineNumber(hash), sm.getSpellingColumnNumber(hash), name,
+                       flatten_ws(StringRef(text).trim()), skipped, next_line, next_file);
+    }
+  }
+
   void SourceRangeSkipped(SourceRange range, SourceLocation end) override {
     SourceLocation begin = range.getBegin();
+    if (begin.isValid() && range.getEnd().isValid() && sm.isWrittenInSameFile(begin, range.getEnd()))
+      skipped_ranges[sm.getFileID(begin)].push_back(range);
     if (skip_location(begin) || end.isInvalid() || !sm.isWrittenInSameFile(begin, end))
       return;
     auto [file, offset] = sm.getDecomposedLoc(begin);
@@ -526,7 +625,11 @@ public:
         record(use);
   }
 
-  void EndOfMainFile() override { finish_expansions(); }
+  void EndOfMainFile() override {
+    finish_expansions();
+    for (auto file : project_files)
+      read_directives(file);
+  }
 
   void finish_expansions() {
     // Resolve the missing argument-list callbacks before emitting their
