@@ -754,6 +754,69 @@ void f(int n, int a[n][n]) {
             self.assertEqual(param, params[sites[decl], index])
         self.assertEqual(len({param for _, _, _, param, _ in rows}), 2)
 
+    def test_parameter_identity_across_files(self):
+        self.load_fixture("parameter_identity")
+        definition = self.command()
+        self.source = self.root / "client.c"
+        self.extract(definition, self.command())
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        params = self.rows("func_params")
+        combined = [(p, i) for p, _, f, i in params if functions[f] == "combine"]
+        self.assertCountEqual([i for _, i in combined], ["0", "1"])
+        names = {name: p for _, _, _, p, name in self.rows("param_decls")}
+        self.assertEqual(names[""], names["left"])
+        self.assertEqual(names["second"], names["right"])
+        self.assertNotEqual(names["left"], names["right"])
+        self.assertEqual(len({p for p, _, f, _ in params if functions[f] == "local"}), 2)
+        refs = {p for _, p, _ in self.rows("decl_refs_var")}
+        self.assertTrue({names["left"], names["right"]} <= refs)
+
+    def test_parameter_identity_with_matching_basenames(self):
+        self.load_fixture("parameter_identity")
+        sources = []
+        (self.root / "shared.h").write_text("static int local(int proto);\n")
+        # Identical bytes put the local variable at the same offset in both files.
+        for folder in ("left", "right"):
+            target = self.root / folder / "same.c"
+            target.parent.mkdir()
+            target.write_text('#include "../shared.h"\n' + self.source.read_text())
+            sources.append(target)
+        self.relic("create-db", *sources, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+        owners = {f for f, name, *_ in self.rows("functions") if name == "local"}
+        self.assertEqual(len(owners), 2)
+        params = {p for p, _, f, _ in self.rows("func_params") if f in owners}
+        self.assertEqual(len(params), 2)
+        prototypes = {site: f for site, f, definition in self.rows("func_decls")
+                      if f in owners and definition == "0"}
+        self.assertCountEqual(prototypes.values(), owners)
+        self.assertEqual({p for _, decl, _, p, _ in self.rows("param_decls")
+                          if decl in prototypes}, params)
+        locals_ = {v for v, name, _, _, f in self.rows("variables") if name == "copy" and f in owners}
+        self.assertEqual(len(locals_), 2)
+
+    def test_lambda_parameters_are_distinct(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+inline void run() {
+    auto first = [](int x) { return x; };
+    auto second = [](int y) { return y; };
+}
+""")
+        self.extract(self.command())
+        params = {name: v for v, name, kind, *_ in self.rows("variables") if kind == "Parameter"}
+        self.assertNotEqual(params["x"], params["y"])
+        self.assertCountEqual([v for _, v, _ in self.rows("decl_refs_var")], params.values())
+
+    def test_parameter_identity_cpp_qualifiers(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("void f(const int x); void f(int y) {}")
+        other = self.root / "other.cpp"
+        other.write_text("void f(int z);")
+        self.relic("create-db", self.source, other, "--lang", "cpp", "--project-root", self.root,
+                   "-o", self.db)
+        self.assertEqual(len({p for p, *_ in self.rows("func_params")}), 1)
+
     def test_written_parameter_sites(self):
         self.source.write_text("""\
 typedef void Callback(int a);

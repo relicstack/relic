@@ -1702,8 +1702,20 @@ private:
 
   // Map a declaration to an ID that is stable across translation units.
   uint32_t usr_id(const Decl *d) {
-    if (const auto *p = dyn_cast<ParmVarDecl>(d))
-      d = canonical_param(p);
+    // One file can see int f(int x); first, another int f(int y) { ... }.
+    // The first visible declaration and its parameter USR are local to
+    // each translation unit. The function and slot identify x and y even
+    // when the prototype leaves the name out or declares no parameters.
+    if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
+      // A parameter inside a type such as void (*fp)(int x) does not
+      // occupy a slot in the enclosing function.
+      if (const auto *fd = dyn_cast_or_null<FunctionDecl>(param->getDeclContext())) {
+        unsigned index = param->getFunctionScopeIndex();
+        if (index < fd->getNumParams() && fd->getParamDecl(index) == param)
+          if (uint32_t owner = usr_id(fd))
+            return label("param:" + std::to_string(owner) + ":" + std::to_string(index));
+      }
+    }
     llvm::SmallString<128> usr;
     if (index::generateUSRForDecl(d, usr)) {
       // In `struct S { union { int a, b; }; };` a path to .b passes
@@ -1711,19 +1723,40 @@ private:
       if (const auto *field = dyn_cast<FieldDecl>(d); field && field->isAnonymousStructOrUnion())
         return label("anonymous-field:" + std::to_string(usr_id(field->getParent())) + ":" +
                      source_site(field->getLocation()) + ":" + std::to_string(field->getFieldIndex()));
-      // An unnamed parameter in the first prototype has no USR. Its position
-      // still identifies the same parameter in a later definition and its uses.
-      if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
-        if (const auto *fd = dyn_cast_or_null<FunctionDecl>(param->getDeclContext())) {
-          if (uint32_t owner = usr_id(fd->getCanonicalDecl()))
-            return label("param:" + std::to_string(owner) + ":" + std::to_string(param->getFunctionScopeIndex()));
-        }
-      }
       return 0;
     }
     if (const auto *constant = dyn_cast<EnumConstantDecl>(d)) {
       const auto *ed = cast<EnumDecl>(constant->getDeclContext());
       return label("enum-constant:" + usr.str().str() + "@" + std::to_string(enum_definition_id(ed)));
+    }
+    // Clang can give static helpers in left/io.c and right/io.c the
+    // same USR. Their local variables can also have the same offset.
+    // Use the physical file of the definition, even when both files
+    // include the same prototype.
+    const Decl *site = nullptr;
+    if (const auto *fd = dyn_cast<FunctionDecl>(d)) {
+      // Two lambdas with the same signature in an inline function can
+      // share a USR. Each lambda has its own parameters.
+      if (const auto *method = dyn_cast<CXXMethodDecl>(fd); method && method->getParent()->isLambda())
+        return label("lambda:" + usr.str().str() + "@" + source_site(method->getParent()->getLocation()));
+      if (fd->getFormalLinkage() == Linkage::Internal) {
+        site = fd->getDefinition();
+        if (!site)
+          site = fd->getCanonicalDecl();
+      }
+    } else if (const auto *vd = dyn_cast<VarDecl>(d); vd && !vd->hasExternalFormalLinkage()) {
+      site = vd->getCanonicalDecl();
+    }
+    if (site) {
+      auto &sm = ctx.getSourceManager();
+      auto loc = sm.getExpansionLoc(site->getLocation());
+      if (auto file = sm.getFileEntryRefForID(sm.getFileID(loc))) {
+        auto real = file->getFileEntry().tryGetRealPathName();
+        llvm::SmallString<256> path(real.empty() ? file->getName() : real);
+        sm.getFileManager().makeAbsolutePath(path);
+        return label("usr:" + usr.str().str() + "@" +
+                     std::filesystem::path(std::string(path)).lexically_normal().string());
+      }
     }
     return label("usr:" + usr.str().str());
   }
@@ -2156,6 +2189,10 @@ private:
 
     void add_attributes(const Decl *decl) {
       if (const auto *fn = dyn_cast<FunctionDecl>(decl)) {
+        // A shared header can declare static int f(int) and leave each
+        // source file to define it. Record the prototype for each owner.
+        if (fn->getFormalLinkage() == Linkage::Internal)
+          sites.AddInteger(visitor.usr_id(fn));
         sites.AddInteger(static_cast<unsigned>(fn->getStorageClass()));
         sites.AddBoolean(fn->isInlineSpecified());
         sites.AddBoolean(written_noreturn(fn));
