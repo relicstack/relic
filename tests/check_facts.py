@@ -472,6 +472,7 @@ Name item;
         aliases = {a: (name, base) for a, name, _, base in self.rows("typedefs")}
         (_, size), = self.rows("typedef_uses")
         self.assertEqual(aliases[size][0], "Size")
+        self.assertCountEqual(self.rows("typedef_forms"), [[a, "typedef"] for a in aliases])
         self.assertEqual(aliases[aliases[size][1]], ("Count", "0"))
         self.assertEqual(self.rows("typedef_decls"), [])
 
@@ -1677,6 +1678,27 @@ typedef typeof(struct U { int n; }) V;
         self.assertCountEqual([(name, scopes[d]) for d, _, name, _ in self.rows("tag_decls")],
                               [("S", "Prototype"), ("P", "Prototype"),
                                ("T", "Typedef"), ("U", "Typedef")])
+
+    def test_typedef_forms(self):
+        self.source.write_text("""\
+typedef int Number, *Pointer;
+typedef Number Number;
+typedef struct { int a; } Record;
+typedef int (*Callback)(int);
+#define WORD int
+WORD n;
+""")
+        self.extract(self.command())
+        forms = dict(self.rows("typedef_forms"))
+        self.assertCountEqual([(name, forms[a]) for a, name, *_ in self.rows("typedefs")],
+                              [(name, "typedef") for name in
+                               ("Number", "Pointer", "Number", "Record", "Callback")])
+        self.assertEqual(len(forms), 5)
+        self.source.write_text("typedef int Count;\nusing Size = Count;\n")
+        self.extract(self.command("-x", "c++", "-std=c++17"))
+        forms = dict(self.rows("typedef_forms"))
+        self.assertCountEqual([(name, forms[a]) for a, name, *_ in self.rows("typedefs")],
+                              [("Count", "typedef"), ("Size", "using")])
 
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")

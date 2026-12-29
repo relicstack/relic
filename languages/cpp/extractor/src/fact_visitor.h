@@ -581,6 +581,9 @@ public:
     auto id = alias_id(decl);
     if (emitted_aliases.insert(id).second) {
       auto *base = base_alias(decl);
+      // Two aliases of int can have different declaration forms. Keep
+      // the form on the alias, including aliases from external headers.
+      writer.row(Rel::typedef_forms, id, isa<TypeAliasDecl>(decl) ? "using" : "typedef");
       writer.row(Rel::typedefs, id, decl->getNameAsString(), emit_type(decl->getUnderlyingType()),
                  base ? emit_alias(base) : 0);
     }
