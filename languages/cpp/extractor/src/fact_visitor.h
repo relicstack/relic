@@ -802,8 +802,8 @@ private:
 
   // A range can appear anywhere in a path, e.g. [1 ... 2][0].a.
   // Only the last destination determines where the next entry goes.
-  void emit_designators(std::vector<InitCursor> &lists, DesignatedInitExpr *de, unsigned depth,
-                        uint32_t &shared_value, bool last_path) {
+  void emit_designators(std::vector<InitCursor> &lists, DesignatedInitExpr *de, unsigned depth, uint32_t &shared_value,
+                        bool last_path) {
     if (depth >= de->size() || !de->getInit())
       return;
     auto *d = de->getDesignator(depth);
@@ -1660,8 +1660,8 @@ private:
     // differently in each, and two spellings of one path would never match.
     llvm::SmallString<256> path(pl.getFilename());
     sm.getFileManager().makeAbsolutePath(path);
-    return std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
-           std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
+    return std::filesystem::path(std::string(path)).lexically_normal().string() + ":" + std::to_string(pl.getLine()) +
+           ":" + std::to_string(pl.getColumn());
   }
 
   ASTContext &ctx;
