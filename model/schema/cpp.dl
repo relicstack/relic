@@ -82,7 +82,8 @@ compilation_nodes(unit, node) :-
 // func_decls(decl_id, func_id, is_definition): one declaration site of a function,
 // keyed on a fresh id (decl_id) and the function's stable id (func_id).
 // Each declaration is a separate row, even if they share the same func_id.
-// is_definition is 1 for a definition, 0 for a prototype.
+// is_definition is 1 for a definition, 0 for any other declaration.
+// Join func_prototypes to check whether this site has a prototype.
 //   e.g. `void f(); void f(){}` -> two rows, same func_id, is_definition 0 then 1
 // joins:
 //   decl_id : join get_location(decl_id, ...) for this declaration site's
@@ -90,6 +91,21 @@ compilation_nodes(unit, node) :-
 //   func_id : join functions(func_id, name, kind, _) for the function it declares
 .decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
 .input func_decls
+
+// func_prototypes(decl_id, kind): the prototype available at a function
+// declaration or definition. In C17, `int f();` leaves the parameters
+// unspecified. In C23 and C++, it declares a function with no parameters.
+//   e.g. `int f(); int f(void); int f();` in C17 ->
+//        (d1, "none"), (d2, "written"), (d3, "inherited")
+//   kind: "written" for a prototype here, "inherited" for a prototype
+//         from an earlier declaration, "none" if neither applies.
+//         A builtin can supply an implicit earlier declaration, as in
+//         `int abs();` in C17 with builtins enabled.
+// joins:
+//   decl_id : join func_decls(decl_id, func_id, _) for the function or
+//             get_location(decl_id, ...) for this declaration's span
+.decl func_prototypes(decl_id:Id, kind:symbol)
+.input func_prototypes
 
 // func_params(param_id, type_id, func_id, index): a parameter of `func_id`, at position
 // `index`, of type `type_id`.

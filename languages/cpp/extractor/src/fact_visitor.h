@@ -163,6 +163,13 @@ public:
     // distinguishable even though they share one func_id.
     uint32_t decl_id = node_id(fd);
     writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    // In C17, `int f(void); int f();` gives the second declaration
+    // the first one's prototype. Its empty parentheses alone say nothing
+    // about the number of parameters.
+    writer.row(Rel::func_prototypes, decl_id,
+               fd->hasWrittenPrototype()     ? "written"
+               : fd->hasInheritedPrototype() ? "inherited"
+                                             : "none");
     emit_location(decl_id, fd);
 
     return true;
@@ -1525,8 +1532,11 @@ private:
     }
 
     void add_attributes(const Decl *decl) {
-      if (const auto *fn = dyn_cast<FunctionDecl>(decl))
+      if (const auto *fn = dyn_cast<FunctionDecl>(decl)) {
         sites.AddBoolean(fn->isNoReturn());
+        sites.AddBoolean(fn->hasWrittenPrototype());
+        sites.AddBoolean(fn->hasInheritedPrototype());
+      }
       for (auto *attr : decl->attrs()) {
         sites.AddInteger(static_cast<unsigned>(attr->getKind()));
         std::string text;

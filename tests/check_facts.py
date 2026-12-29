@@ -393,6 +393,37 @@ int *c(int *p) { return __builtin_addressof(*p); }
         self.assertEqual([(names[fid], types[t]) for fid, t in self.rows("func_ret")
                           if names[fid].startswith("__builtin")], [])
 
+    def test_function_prototypes(self):
+        self.load_fixture("prototypes")
+        self.extract(self.command("-std=c17"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        sites = {decl: func for decl, func, _ in self.rows("func_decls")}
+        self.assertCountEqual([(lines[d], kind) for d, kind in self.rows("func_prototypes")], [
+            (1, "none"), (2, "written"), (3, "written"), (4, "written"),
+            (5, "none"), (6, "written"), (7, "inherited"), (8, "none"),
+            (9, "written"), (11, "written"),
+        ])
+        self.assertEqual(len({sites[d] for d in sites if lines[d] in (5, 6, 7)}), 1)
+
+    def test_empty_parameters_by_language(self):
+        self.source.write_text("int f();")
+        self.extract(self.command("-std=c17"), self.command("-std=c23"))
+        members = set(self.membership())
+        self.assertCountEqual([(arg, kind) for d, kind in self.rows("func_prototypes")
+                               for unit, _, arg in self.rows("compilation_args")
+                               if arg.startswith("-std=") and (unit, d) in members],
+                              [("-std=c17", "none"), ("-std=c23", "written")])
+
+    def test_prototype_visibility(self):
+        self.source.write_text("void g(void) { extern int f(int); }\nint f();\nint abs();\n")
+        self.extract(self.command("-std=c17"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        names = {fid: name for fid, name, *_ in self.rows("functions")}
+        kinds = dict(self.rows("func_prototypes"))
+        self.assertCountEqual([(names[fid], lines[d], kinds[d]) for d, fid, _ in self.rows("func_decls")], [
+            ("g", 1, "written"), ("f", 1, "written"), ("f", 2, "none"), ("abs", 3, "inherited"),
+        ])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
