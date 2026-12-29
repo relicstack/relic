@@ -1470,6 +1470,45 @@ Job halt __attribute__((noreturn));
                               [(1, "noreturn"), (6, "noreturn")])
         self.assertEqual(len(self.rows("decl_specifiers")), 4)
 
+    def test_trait_operands(self):
+        self.load_fixture("trait_operands")
+        self.extract(self.command())
+        names = dict(self.rows("types"))
+        texts = {node: text for node, text, _ in self.rows("expr_text")}
+        children = {(parent, child) for parent, child, *_ in self.rows("expr_child")}
+        rows = self.rows("type_trait_operands")
+        for node, _, _, operand in rows:
+            if operand != "0":
+                self.assertIn((node, operand), children)
+        self.assertCountEqual([(texts[node], op, names[t], texts.get(arg)) for node, op, t, arg in rows], [
+            ("sizeof a", "sizeof", "int[4]", "a"),
+            ("sizeof(int)", "sizeof", "int", None),
+            ("sizeof x", "sizeof", "int", "x"),
+            ("sizeof(*p)", "sizeof", "double", "(*p)"),
+            ("_Alignof(double)", "alignof", "double", None),
+            ("_Alignof(struct packet)", "alignof", "struct packet", None),
+            ("sizeof(struct packet)", "sizeof", "struct packet", None),
+        ])
+
+    def test_trait_array_operands(self):
+        self.source.write_text("""\
+typedef int Word;
+int measure(int n) {
+    int a[4], vla[n];
+    return sizeof a + sizeof(vla) + sizeof(int[n]) + sizeof(Word)
+         + sizeof(int (*)[n]) + __alignof__(a) + _Alignof(int[n]) + _Alignof(vla);
+}
+""")
+        self.extract(self.command())
+        names = dict(self.rows("types"))
+        self.assertCountEqual([(op, names[t], arg != "0")
+                               for _, op, t, arg in self.rows("type_trait_operands")], [
+            ("sizeof", "int[4]", True), ("sizeof", "int[n]", True),
+            ("sizeof", "int[n]", False), ("sizeof", "int", False),
+            ("sizeof", "int (*)[n]", False), ("__alignof", "int[4]", True),
+            ("alignof", "int[n]", False), ("alignof", "int[n]", True),
+        ])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

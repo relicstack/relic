@@ -451,6 +451,18 @@ compilation_nodes(unit, node) :-
 .decl exprs(expr_id:Id, kind:symbol, enc_func_id:Id)
 .input exprs
 
+// type_trait_operands(expr_id, op, type_id, operand_id): the type measured
+// by sizeof, standard alignof (_Alignof in C) or GNU __alignof.
+//   e.g. `sizeof(int)` -> (<sizeof(int)>, "sizeof", <int>, 0)
+//        `sizeof a` for int a[4] -> (<sizeof a>, "sizeof", <int[4]>, <a>)
+// joins:
+//   expr_id    : join expr_types for the result type (size_t)
+//   type_id    : join types for the operand type, including array bounds
+//   operand_id : join exprs for the operand, including parentheses.
+//                0 for a type name, even if a bound in it is an expression.
+.decl type_trait_operands(expr_id:Id, op:symbol, type_id:Id, operand_id:Id)
+.input type_trait_operands
+
 // expr_reuse(expr_id, source_id): the value shared by the test and true
 // arm of a GNU conditional with the middle operand omitted.
 //   e.g. `next() ?: 7` -> (<OpaqueValueExpr>, <next()>)
