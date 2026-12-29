@@ -802,6 +802,53 @@ int old(n) int n; { return n; }
         self.assertEqual({d for _, _, d in sites if d not in variables},
                          {d for d, *_ in self.rows("static_asserts")})
 
+    def test_function_typedefs(self):
+        self.load_fixture("function_typedefs")
+        self.extract()
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        funcs = {d: (names[f], kind) for d, f, kind in self.rows("func_decls")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        self.assertCountEqual([(*funcs[d], aliases[a]) for d, a in self.rows("func_decl_typedefs")],
+                              [("run", "0", "Handler"), ("first", "0", "Callback"),
+                               ("second", "0", "Callback"), ("wrapped", "0", "Handler"),
+                               ("flush", "0", "Callback"), ("stop", "0", "Task"),
+                               ("finish", "0", "Task")])
+
+    def test_function_typedef_variants(self):
+        self.source.write_text("""\
+typedef int First(int);
+typedef int Second(int);
+SELECT run __attribute__((noreturn));
+__typeof__(run) other;
+""")
+        self.extract(self.command("-DSELECT=First"), self.command("-DSELECT=Second"))
+        names = {a: name for a, name, *_ in self.rows("typedefs")}
+        members = set(self.membership())
+        self.assertCountEqual([(arg, names[alias]) for site, alias in self.rows("func_decl_typedefs")
+                               for unit, _, arg in self.rows("compilation_args")
+                               if arg.startswith("-DSELECT") and (unit, site) in members],
+                              [("-DSELECT=First", "First"), ("-DSELECT=Second", "Second")])
+
+    def test_attributed_function_typedefs(self):
+        self.source.write_text("""\
+typedef void Task(int);
+Task stop __attribute__((noreturn));
+typedef void Task(int);
+Task (finish) __attribute__((noreturn));
+Task tick __attribute__((nonblocking));
+typedef void Legacy();
+void halt(int);
+Legacy halt __attribute__((noreturn));
+__typeof__(Task) again;
+typedef int Count;
+Count size(int) __attribute__((noreturn));
+""")
+        self.extract()
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        aliases = {a: lines[d] for d, a in self.rows("typedef_decls")}
+        self.assertCountEqual([(lines[d], aliases[a]) for d, a in self.rows("func_decl_typedefs")],
+                              [(2, 1), (4, 3), (5, 3), (8, 6)])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

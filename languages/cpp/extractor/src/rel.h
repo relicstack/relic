@@ -32,7 +32,8 @@
   X(param_array_bounds)                                                       \
   X(array_dimensions)                                                         \
   X(param_decls)                                                              \
-  X(decl_stmt_decls)
+  X(decl_stmt_decls)                                                          \
+  X(func_decl_typedefs)
 
 enum class Rel {
 #define X(name) name,
