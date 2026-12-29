@@ -849,6 +849,29 @@ Count size(int) __attribute__((noreturn));
         self.assertCountEqual([(lines[d], aliases[a]) for d, a in self.rows("func_decl_typedefs")],
                               [(2, 1), (4, 3), (5, 3), (8, 6)])
 
+    def test_expression_reuse(self):
+        self.load_fixture("expression_reuse")
+        self.extract()
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        exprs = {e: (kind, names[f]) for e, kind, f in self.rows("exprs")}
+        pairs = self.rows("expr_reuse")
+        self.assertCountEqual([exprs[source] for _, source in pairs], [
+            ("CallExpr", "first"), ("CallExpr", "nested"), ("CallExpr", "nested"),
+            ("ImplicitCastExpr", "converted"), ("ImplicitCastExpr", "pointer"),
+            ("ImplicitCastExpr", "promoted"), ("ParenExpr", "parens"), ("ParenExpr", "sum")])
+        self.assertCountEqual([names[caller] for _, caller, *_ in self.rows("calls")],
+                              ["first", "nested", "nested", "ordinary", "ordinary",
+                               "promoted", "parens", "sum"])
+        edges = {(p, i): c for p, c, i, _ in self.rows("expr_child")}
+        for use, source in pairs:
+            self.assertEqual(exprs[use], ("OpaqueValueExpr", exprs[source][1]))
+            (op,) = [p for (p, i), c in edges.items() if i == "0" and c == source
+                     and exprs[p][0] == "BinaryConditionalOperator"]
+            self.assertEqual(edges[op, "1"], use)
+            self.assertNotIn((use, "0"), edges)
+            arm = edges[op, "2"]
+            self.assertEqual(arm if arm == use else edges[arm, "0"], use)
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

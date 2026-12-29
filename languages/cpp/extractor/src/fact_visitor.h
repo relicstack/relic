@@ -600,6 +600,12 @@ public:
     emit_expr_text(expr_id, expr);
     emit_const_value(expr_id, expr);
 
+    // In next() ?: 7, the test and the true arm share the result of
+    // one call. Link the placeholder to the shared value, including
+    // promotions. A child edge here would suggest another evaluation.
+    if (auto *conditional = dyn_cast<BinaryConditionalOperator>(expr))
+      writer.row(Rel::expr_reuse, node_id(conditional->getOpaqueValue()), node_id(conditional->getCommon()));
+
     // In sizeof(({ int x = n; x; })), the GNU statement expression ({ ... })
     // has one child, the CompoundStmt for { ... }. The loop below only keeps
     // Expr children, so it would skip the block. Link it here so a query can

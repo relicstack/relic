@@ -416,6 +416,18 @@ compilation_nodes(unit, node) :-
 .decl exprs(expr_id:Id, kind:symbol, enc_func_id:Id)
 .input exprs
 
+// expr_reuse(expr_id, source_id): the value shared by the test and true
+// arm of a GNU conditional with the middle operand omitted.
+//   e.g. `next() ?: 7` -> (<OpaqueValueExpr>, <next()>)
+//   The call runs once. An ordinary `next() ? next() : 7` has two call
+//   sites and no reuse row. Keep conversions on the source expression.
+// joins:
+//   expr_id   : join expr_child(parent_id, expr_id, _, _) for uses
+//   source_id : join exprs or expr_types for the shared value. A char
+//               result can already have been promoted to int.
+.decl expr_reuse(expr_id:Id, source_id:Id)
+.input expr_reuse
+
 // expr_child(parent_id, child_id, index, enc_func_id): an expression's immediate
 // child at position `index` (0-based, in AST order).
 //   e.g. `a - b` -> (<a-b>, <a>, 0), (<a-b>, <b>, 1)
