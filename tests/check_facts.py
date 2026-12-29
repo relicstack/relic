@@ -293,6 +293,29 @@ __typeof__(__builtin_choose_expr(1, a, b)) y;
         self.assertCountEqual([kinds[expr] for _, expr, _ in self.rows("typeof_exprs")],
                               ["GenericSelectionExpr", "ChooseExpr"])
 
+    def test_vector_layout(self):
+        self.load_fixture("vector_layout")
+        with self.source.open("a") as source:
+            source.write("""\
+typedef float Triple __attribute__((ext_vector_type(3)));
+const Triple padded;
+typedef _Bool Mask __attribute__((ext_vector_type(8)));
+Mask packed;
+int array[4];
+""")
+        self.extract(self.command("-target", "x86_64-linux-gnu"))
+        elements = {t: element for t, kind, element in self.rows("derived_types") if kind == "Vector"}
+        names = dict(self.rows("types"))
+        layout = {t: tuple(map(int, sizes)) for t, *sizes in self.rows("vector_sizes")}
+        self.assertCountEqual([(name, names[elements[t]], layout[t]) for _, name, _, t, _ in self.rows("variables")
+                               if t in layout], [
+            ("lanes", "int", (4, 16, 16)), ("samples", "float", (4, 16, 16)),
+            ("bytes", "unsigned char", (8, 8, 8)), ("plain", "int", (4, 16, 16)),
+            ("qualified", "int", (4, 16, 16)), ("padded", "float", (3, 16, 16)),
+            ("packed", "_Bool", (8, 1, 1)),
+        ])
+        self.assertTrue(set(layout).isdisjoint(t for t, *_ in self.rows("array_sizes")))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

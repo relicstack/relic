@@ -503,7 +503,7 @@ compilation_nodes(unit, node) :-
 //   e.g. `int x; char *p;` -> (id1, "int"), (id2, "char *")
 // joins:
 //   type_id : join derived_types / builtin_types / user_types / array_sizes /
-//             pointer_sizes for its structure and size
+//             pointer_sizes / vector_sizes for its structure and size
 .decl types(type_id:Id, name:symbol)
 .input types
 
@@ -518,9 +518,10 @@ compilation_nodes(unit, node) :-
 .input func_ret
 
 // derived_types(type_id, kind, element_id): a type built from another type - a
-// pointer, reference, or member-pointer. `type_id` is the derived type, and
-// `element_id` the type it is built from. `kind` is the derivation (from type_kind:
-// "Pointer", "Reference", "MemberPointer").
+// pointer, reference, member-pointer, array, vector or qualified type.
+// `type_id` is the derived type, and `element_id` the type it is built from.
+// `kind` names the derivation ("Pointer", "Reference", "MemberPointer",
+// "Array", "Vector") or the qualifiers (e.g. "const").
 //   e.g. `char *` -> (<id of "char *">, "Pointer", <id of "char">)
 // A chain decomposes fully: `char **` -> Pointer to `char *` -> Pointer to `char`,
 // so following `element_id` through `derived_types` walks the type down to its
@@ -545,6 +546,18 @@ compilation_nodes(unit, node) :-
 //   type_id : join types(type_id, name) for its spelling
 .decl builtin_types(type_id:Id, kind:symbol, size:number, sign:symbol, alignment:number)
 .input builtin_types
+
+// vector_sizes(type_id, num_elements, byte_size, alignment): a fixed-size
+// vector. The size and alignment are in bytes and depend on the target.
+// The count describes storage elements. Alignment is for the canonical
+// type, before extra alignment on a declaration or typedef.
+//   e.g. `int v __attribute__((vector_size(16)));` -> (<vector>, 4, 16, 16)
+//        on x86-64. A three-element float vector can have the same size.
+// joins:
+//   type_id : join derived_types(type_id, "Vector", element_id) and
+//             types(element_id, name) for the element type
+.decl vector_sizes(type_id:Id, num_elements:number, byte_size:number, alignment:number)
+.input vector_sizes
 
 // array_sizes(type_id, num_elements, byte_size, alignment): a fixed-size array's
 // element count, total size in bytes, and byte alignment. Only constant-size arrays
