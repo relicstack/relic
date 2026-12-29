@@ -865,13 +865,16 @@ compilation_nodes(unit, node) :-
 
 // attributes(attr_id, entity_id, name, text): one row per source-written attribute on a
 // declaration, type, or statement - `__attribute__((...))` or `[[...]]`. name is the
-// attribute name; text is the whole attribute as written.
+// attribute name. text is the available source range. It can be empty for
+// macro expansions or just the keyword for an alignment specifier.
 //   e.g. `__attribute__((packed)) struct S {...}` -> (a1, <struct S type>, "packed", "packed")
 //        `int x __attribute__((aligned(16)))`      -> (a2, <x>, "aligned", "aligned(16)")
 //        `[[fallthrough]];`                         -> (a3, <stmt>, "fallthrough", "fallthrough")
 // joins:
 //   attr_id   : join attribute_args(attr_id, ...) for its split arguments
-//   entity_id : join functions / variables / fields / enum_constants,
+//               and attribute_arg_names, attribute_arg_constants,
+//               attribute_arg_types or attribute_arg_exprs for resolved values
+//   entity_id : join functions / variables / func_params / fields / enum_constants,
 //               user_types (a type id), or stmts (a statement node) for the
 //               attributed entity
 .decl attributes(attr_id:Id, entity_id:Id, name:symbol, text:symbol)
@@ -886,6 +889,58 @@ compilation_nodes(unit, node) :-
 //   attr_id : join attributes(attr_id, ...) for the attribute
 .decl attribute_args(attr_id:Id, position:number, text:symbol)
 .input attribute_args
+
+// The next four relations describe arguments that the compiler resolved.
+// Join attr_id to attributes. Positions start at 0 after macro expansion.
+// In format(HEAD, 2), HEAD can expand to printf, 1. Then position 1 is
+// the resolved integer 1, but attribute_args has the written text 2 there.
+// Compare by position only when expansion preserves argument boundaries.
+// Other attributes can have text without any of these rows.
+
+// attribute_arg_names(attr_id, position, name): the format family or the
+// function named by cleanup. The name is an identifier, not a string literal.
+//   e.g. `format(printf, 1, 2)` -> (a, 0, "printf")
+.decl attribute_arg_names(attr_id:Id, position:number, name:symbol)
+.input attribute_arg_names
+
+// attribute_arg_constants(attr_id, position, kind, value): an integer in
+// format or alloc_size, or a string in section or alias.
+//   e.g. `format(printf, 1, 2)` -> (a, 1, "Integer", "1"), (a, 2, "Integer", "2")
+//        `section("a,b")` -> (a, 0, "String", "a,b")
+//   position: starts at 0. Parameter numbers in the value start at 1.
+//             The last value of format can be 0 for a va_list function.
+//   Strings keep ordinary spaces. Tabs and line breaks become spaces
+//   so the value fits in one field of a facts file.
+.decl attribute_arg_constants(attr_id:Id, position:number, kind:symbol, value:symbol)
+.input attribute_arg_constants
+
+// attribute_arg_types(attr_id, position, type_id): the type in an alignment
+// specifier, e.g. `_Alignas(double)` -> (a, 0, <double>)
+// joins:
+//   type_id : join types for the canonical type name
+.decl attribute_arg_types(attr_id:Id, position:number, type_id:Id)
+.input attribute_arg_types
+
+// attribute_arg_exprs(attr_id, position, expr_id): an alignment expression.
+//   e.g. `aligned(sizeof(long))` -> (a, 0, <sizeof(long)>)
+// joins:
+//   expr_id : join expr_text for the expression and const_values for its
+//             value on the target. A bare aligned has no argument.
+.decl attribute_arg_exprs(attr_id:Id, position:number, expr_id:Id)
+.input attribute_arg_exprs
+
+// nonnull_params(attr_id, parameter): each valid pointer parameter selected
+// explicitly by nonnull. Parameter numbers start at 1. A bare nonnull
+// on a function applies to all pointer parameters and has no numbers here.
+// On a parameter the attribute's entity_id identifies that parameter.
+// An ignored number, e.g. one naming an int, also has no row. Check
+// attribute_args for the original list, including ignored numbers.
+//   e.g. `nonnull(3, 1)` -> (a, 1), (a, 3)
+// joins:
+//   attr_id : join attributes for the function and attribute_args for the
+//             written order. Subtract 1 from parameter to join func_params by index.
+.decl nonnull_params(attr_id:Id, parameter:number)
+.input nonnull_params
 
 // static_asserts(assert_id, cond_id, message): a `_Static_assert` / `static_assert`.
 // message is the diagnostic text ("" when omitted, as C23 allows).

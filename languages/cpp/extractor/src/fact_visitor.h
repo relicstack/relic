@@ -160,8 +160,13 @@ public:
         uint32_t site = node_id(param);
         writer.row(Rel::param_decls, site, node_id(fd), pos, param_id, param->getNameAsString());
         emit_location(site, param);
-        if (!fd->isThisDeclarationADefinition())
+        // VisitVarDecl skips prototype parameters. Keep their attributes
+        // here so a nonnull on the prototype also joins the parameter
+        // used in the body, even if its name changes in the definition.
+        if (!fd->isThisDeclarationADefinition()) {
+          emit_attributes(param_id, param);
           emit_dimensions(site, param->getTypeSourceInfo());
+        }
       }
 
       auto tid = type_id(param->getType());
@@ -1711,6 +1716,45 @@ private:
       writer.row(Rel::written_type, id, written);
   }
 
+  // In format(printf, FMT, 2), the spelling FMT and its integer value
+  // answer different questions. Read values from the attribute even when
+  // a macro leaves no continuous source range to split into arguments.
+  void emit_attribute_values(uint32_t id, const Attr *a) {
+    auto integer = [&](unsigned pos, int value) {
+      writer.row(Rel::attribute_arg_constants, id, pos, "Integer", std::to_string(value));
+    };
+    if (auto *format = dyn_cast<FormatAttr>(a)) {
+      writer.row(Rel::attribute_arg_names, id, 0, format->getType()->getName().str());
+      integer(1, format->getFormatIdx());
+      integer(2, format->getFirstArg());
+    } else if (auto *cleanup = dyn_cast<CleanupAttr>(a)) {
+      writer.row(Rel::attribute_arg_names, id, 0, cleanup->getFunctionDecl()->getNameAsString());
+    } else if (auto *nonnull = dyn_cast<NonNullAttr>(a)) {
+      // Clang sorts these indexes. In nonnull(3, 1) the first written
+      // argument is 3, so a sorted position would link 1 to the wrong text.
+      for (auto index : nonnull->args())
+        writer.row(Rel::nonnull_params, id, index.getSourceIndex());
+    } else if (auto *size = dyn_cast<AllocSizeAttr>(a)) {
+      integer(0, size->getElemSizeParam().getSourceIndex());
+      if (auto count = size->getNumElemsParam(); count.isValid())
+        integer(1, count.getSourceIndex());
+    } else if (auto *section = dyn_cast<SectionAttr>(a)) {
+      writer.row(Rel::attribute_arg_constants, id, 0, "String", flatten_ws(section->getName()));
+    } else if (auto *alias = dyn_cast<AliasAttr>(a)) {
+      writer.row(Rel::attribute_arg_constants, id, 0, "String", flatten_ws(alias->getAliasee()));
+    } else if (auto *alignment = dyn_cast<AlignedAttr>(a)) {
+      // _Alignas(double) names a type. With aligned(sizeof(double)),
+      // the visitor walks the expression and records its folded value.
+      if (alignment->isAlignmentExpr()) {
+        if (auto *expr = alignment->getAlignmentExpr())
+          writer.row(Rel::attribute_arg_exprs, id, 0, node_id(expr));
+      } else if (auto *type = alignment->getAlignmentType()) {
+        if (auto tid = emit_type(type->getType()))
+          writer.row(Rel::attribute_arg_types, id, 0, tid);
+      }
+    }
+  }
+
   // Emit each source-written attribute on a declaration.
   void emit_attr(uint32_t id, const Attr *a) {
     if (a->isImplicit())
@@ -1724,42 +1768,55 @@ private:
     uint32_t attr_id = node_id(a);
     writer.row(Rel::attributes, attr_id, id, name->getName().str(), flatten_ws(text));
 
-    // Split the parenthesized argument list (e.g. __attribute__((format(printf, 2, 3))))
-    // into one row per top-level argument.
-    size_t open = text.find('(');
-    if (open == llvm::StringRef::npos)
-      return;
-    int depth = 0;
-    size_t start = open + 1;
-    unsigned pos = 0;
-    auto emit_arg = [&](llvm::StringRef s) {
-      s = s.trim();
-      if (!s.empty())
-        writer.row(Rel::attribute_args, attr_id, pos++, flatten_ws(s));
-    };
+    emit_attribute_values(attr_id, a);
 
-    for (size_t i = open; i < text.size(); i++) {
-      char c = text[i];
-      if (c == '(') {
+    // In section("a,b"), the comma belongs to the string. Split at
+    // comma tokens in the outer argument list, keeping the source text
+    // between delimiters. The raw lexer needs a NUL after the last byte.
+    if (!text.contains('('))
+      return;
+    std::string source = text.str();
+    auto begin = source.c_str();
+    // An attribute passed to a macro can have a macro location even
+    // when its entire argument list is available in the source file.
+    auto file_loc = ctx.getSourceManager().getFileLoc(a->getLocation());
+    Lexer lexer(file_loc, ctx.getLangOpts(), begin, begin, begin + source.size());
+    unsigned depth = 0, pos = 0;
+    size_t start = 0;
+    Token tok;
+    for (;;) {
+      lexer.LexFromRawLexer(tok);
+      if (tok.is(tok::eof))
+        break;
+      size_t end = lexer.getBufferLocation() - begin;
+      if (tok.isOneOf(tok::l_paren, tok::l_square, tok::l_brace)) {
         if (++depth == 1)
-          start = i + 1;
-      } else if (c == ',' && depth == 1) {
-        emit_arg(text.slice(start, i));
-        start = i + 1;
-      } else if (c == ')') {
-        if (--depth == 0) {
-          emit_arg(text.slice(start, i));
-          break;
-        }
+          start = end;
+        continue;
       }
+      bool close = tok.isOneOf(tok::r_paren, tok::r_square, tok::r_brace);
+      if (depth == 1 && (close || tok.is(tok::comma))) {
+        auto arg = text.slice(start, end - tok.getLength()).trim();
+        if (!arg.empty())
+          writer.row(Rel::attribute_args, attr_id, pos++, flatten_ws(arg));
+        start = end;
+      }
+      if (close && (!depth || --depth == 0))
+        break;
     }
   }
 
   void emit_attributes(uint32_t id, const Decl *d) {
     if (!d->hasAttrs())
       return;
-    for (const Attr *a : d->attrs())
+    for (const Attr *a : d->attrs()) {
+      // A function or variable already has its written attribute on
+      // the earlier declaration. For tags we visit only the definition,
+      // which can inherit alignment from a forward declaration.
+      if (a->isInherited() && !isa<TagDecl>(d) && in_project(a->getLocation(), ctx.getSourceManager()))
+        continue;
       emit_attr(id, a);
+    }
   }
 
   // Link a declaration's documentation comment (if any) to the entity it documents.

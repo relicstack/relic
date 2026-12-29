@@ -1096,6 +1096,123 @@ result(k, name) :- macro_affected(e, u), exprs(e, k, _), macro_uses(u, name, _, 
         self.extract(self.command())
         self.assertEqual([r[5:] for r in self.rows("directives")], [["warning", "visible", "0"]])
 
+    def test_attribute_values(self):
+        self.load_fixture("attribute_values")
+        self.extract(self.command())
+        names = {a: name for a, _, name, _ in self.rows("attributes")}
+        self.assertCountEqual([(names[a], pos, val) for a, pos, val in self.rows("attribute_arg_names")],
+                              [("format", "0", "printf"), ("cleanup", "0", "drop")])
+        self.assertCountEqual([(names[a], pos, kind, val)
+                               for a, pos, kind, val in self.rows("attribute_arg_constants")],
+                              [("format", "1", "Integer", "1"), ("format", "2", "Integer", "2"),
+                               ("section", "0", "String", "a,b"), ("alloc_size", "0", "Integer", "1"),
+                               ("alloc_size", "1", "Integer", "2")])
+        raw = [(names[a], pos, text) for a, pos, text in self.rows("attribute_args")]
+        self.assertEqual([r for r in raw if r[0] == "section"], [("section", "0", '"a,b"')])
+        self.assertEqual([r for r in raw if r[0] == "nonnull"],
+                         [("nonnull", "0", "3"), ("nonnull", "1", "1")])
+        self.assertCountEqual([(names[a], n) for a, n in self.rows("nonnull_params")],
+                              [("nonnull", "1"), ("nonnull", "3")])
+        (attr, pos, tid), = self.rows("attribute_arg_types")
+        self.assertEqual((names[attr], pos, dict(self.rows("types"))[tid]), ("_Alignas", "0", "double"))
+        (attr, pos, expr), = self.rows("attribute_arg_exprs")
+        self.assertEqual((names[attr], pos), ("aligned", "0"))
+        self.assertIn([expr, "sizeof(long)", "0"], self.rows("expr_text"))
+        self.assertIn(expr, {e for e, *_ in self.rows("const_values")})
+        self.assertIn(expr, {e for e, *_ in self.rows("exprs")})
+
+    def test_attribute_macros(self):
+        self.source.write_text("""\
+#define FMT(x) __attribute__((format(__printf__, x, 2)))
+int wrap(const char *fmt, ...) FMT(1);
+int wrap(const char *fmt, ...) { return 0; }
+""")
+        self.extract(self.command())
+        (attr, _, name, _), = self.rows("attributes")
+        self.assertEqual(name, "format")
+        self.assertEqual(self.rows("attribute_arg_names"), [[attr, "0", "printf"]])
+        self.assertEqual(self.rows("attribute_arg_constants"),
+                         [[attr, "1", "Integer", "1"], [attr, "2", "Integer", "2"]])
+
+    def test_optional_attribute_arguments(self):
+        self.source.write_text("""\
+int x __attribute__((aligned));
+void f(int *p) __attribute__((nonnull));
+void *allocate(unsigned n) __attribute__((alloc_size(1)));
+void g(void) __attribute__((deprecated("old, use g2()")));
+int target;
+extern int alias __attribute__((alias("target")));
+""")
+        self.extract(self.command())
+        names = {a: name for a, _, name, _ in self.rows("attributes")}
+        self.assertFalse(self.rows("attribute_arg_exprs"))
+        self.assertFalse(self.rows("nonnull_params"))
+        self.assertCountEqual([(names[a], pos, kind, value)
+                               for a, pos, kind, value in self.rows("attribute_arg_constants")],
+                              [("alloc_size", "0", "Integer", "1"), ("alias", "0", "String", "target")])
+        self.assertEqual([text for a, _, text in self.rows("attribute_args") if names[a] == "deprecated"],
+                         ['"old, use g2()"'])
+
+    def test_attribute_values_per_command(self):
+        self.source.write_text("int x __attribute__((aligned(N)));\n")
+        self.extract(self.command("-DN=8"), self.command("-DN=16"))
+        values = {e: val for e, val, _ in self.rows("const_values")}
+        for unit, *_ in self.rows("compilations"):
+            nodes = {n for c, n in self.membership() if c == unit}
+            args = [arg for c, _, arg in self.rows("compilation_args") if c == unit]
+            (attr, pos, e), = [r for r in self.rows("attribute_arg_exprs") if r[0] in nodes]
+            self.assertIn(e, nodes)
+            self.assertEqual(values[e], "8" if "-DN=8" in args else "16")
+
+    def test_attribute_macro_locations(self):
+        self.source.write_text("""\
+#define ATTR(x) __attribute__((x))
+#define HEAD printf, 1
+int first(const char *f, ...) ATTR(format(printf, 1, 2));
+int second(const char *f, ...) __attribute__((format(HEAD, 2)));
+""")
+        self.extract(self.command())
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        attrs = {names[f]: a for a, f, _, _ in self.rows("attributes")}
+        for fn, raw in [("first", ["printf", "1", "2"]), ("second", ["HEAD", "2"])]:
+            attr = attrs[fn]
+            self.assertEqual([text for a, _, text in self.rows("attribute_args") if a == attr], raw)
+            self.assertIn([attr, "0", "printf"], self.rows("attribute_arg_names"))
+            self.assertIn([attr, "1", "Integer", "1"], self.rows("attribute_arg_constants"))
+            self.assertIn([attr, "2", "Integer", "2"], self.rows("attribute_arg_constants"))
+
+    def test_forward_alignment(self):
+        self.source.write_text("struct __attribute__((aligned(16))) S;\nstruct S { int x; };\n")
+        self.extract(self.command())
+        (attr, owner, name, _), = self.rows("attributes")
+        self.assertIn([owner, "struct S"], self.rows("types"))
+        self.assertEqual(name, "aligned")
+        (key, _, expr), = self.rows("attribute_arg_exprs")
+        self.assertEqual(attr, key)
+        self.assertIn([expr, "16", "0"], self.rows("const_values"))
+
+    def test_ignored_nonnull_argument(self):
+        self.source.write_text("void f(int *p, int i) __attribute__((nonnull(1, 2)));\n")
+        self.extract(self.command())
+        (attr, *_), = self.rows("attributes")
+        self.assertEqual(self.rows("nonnull_params"), [[attr, "1"]])
+        self.assertIn([attr, "1", "2"], self.rows("attribute_args"))
+
+    def test_prototype_parameter_attributes(self):
+        self.source.write_text("""\
+void f(int *p __attribute__((nonnull)));
+void f(int *q) { *q = 0; }
+void g(int *p __attribute__((nonnull)));
+int x __attribute__((section("a  b")));
+""")
+        self.extract(self.command())
+        params = {p for p, *_ in self.rows("func_params")}
+        self.assertEqual(len(params), 2)
+        self.assertCountEqual([v for _, v, name, _ in self.rows("attributes") if name == "nonnull"], params)
+        (_, ref, _), = self.rows("decl_refs_var")
+        self.assertIn(ref, params)
+        self.assertEqual([text for _, _, _, text in self.rows("attribute_arg_constants")], ["a  b"])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

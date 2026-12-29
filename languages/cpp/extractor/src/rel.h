@@ -37,7 +37,9 @@
   X(expr_reuse)                                                               \
   X(macro_generated_by)                                                       \
   X(expr_macro_tokens)                                                        \
-  X(directives) X(line_directives)
+  X(directives) X(line_directives)                                            \
+  X(attribute_arg_names) X(attribute_arg_constants) X(attribute_arg_types) X(attribute_arg_exprs)\
+  X(nonnull_params)
 
 enum class Rel {
 #define X(name) name,
