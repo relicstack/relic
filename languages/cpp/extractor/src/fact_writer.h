@@ -8,6 +8,7 @@
 #include "clang/Lex/Lexer.h"
 #include "llvm/ADT/SmallString.h"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -77,8 +78,12 @@ public:
     return id;
   }
 
+  // Zero for a command that fails before Clang produces an AST.
+  std::chrono::microseconds ast_cpu{}, ast_elapsed{};
+
   void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args,
                          const std::vector<std::string> &written) {
+    ast_cpu = ast_elapsed = {};
     compilation = next_id++;
     main_file = file_id(path);
     working_dir = directory;

@@ -23,7 +23,9 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SHA256.h"
+#include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -49,19 +51,38 @@ static llvm::cl::opt<bool> AllowPartial("allow-partial", llvm::cl::desc("keep fa
 // though some commands failed. Other errors abort database creation.
 static constexpr int CompilationErrors = 3;
 
+// A wall clock adjustment during a build must not change its duration.
+// Sample both clocks at phase boundaries so no interval is counted twice.
+struct CommandClock {
+  using Micros = std::chrono::microseconds;
+  static Micros process_time() {
+    timespec t{};
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return std::chrono::duration_cast<Micros>(std::chrono::seconds(t.tv_sec) + std::chrono::nanoseconds(t.tv_nsec));
+  }
+  Micros cpu = process_time();
+  Micros elapsed = std::chrono::duration_cast<Micros>(std::chrono::steady_clock::now().time_since_epoch());
+};
+
 class FactConsumer : public ASTConsumer {
 public:
-  FactConsumer(ASTContext &ctx, FactWriter &writer, PPTracer &tracer) : visitor(ctx, writer, tracer), tracer(tracer) {}
+  FactConsumer(ASTContext &ctx, FactWriter &writer, PPTracer &tracer)
+      : visitor(ctx, writer, tracer), tracer(tracer), writer(writer) {}
   void HandleTranslationUnit(ASTContext &ctx) override {
+    CommandClock start;
     // The AST can use a macro whose callback was delayed inside an argument.
     tracer.finish_expansions();
     tracer.index_macro_tokens();
     visitor.TraverseDecl(ctx.getTranslationUnitDecl());
+    CommandClock end;
+    writer.ast_cpu += end.cpu - start.cpu;
+    writer.ast_elapsed += end.elapsed - start.elapsed;
   }
 
 private:
   FactVisitor visitor;
   PPTracer &tracer;
+  FactWriter &writer;
 };
 
 class FactAction : public ASTFrontendAction {
@@ -305,6 +326,7 @@ int main(int argc, const char **argv) {
         directory = directory.parent_path();
       if (!seen.emplace(directory.string(), command.CommandLine, written).second)
         continue;
+      CommandClock start;
       writer.begin_compilation(path, directory.string(), command.CommandLine, written);
       // ClangTool aborts the process if it cannot enter the build directory.
       // Check the original path, including any symlinks, before invoking it.
@@ -324,7 +346,20 @@ int main(int argc, const char **argv) {
         tool.setDiagnosticConsumer(&diagnostics);
         success = tool.run(&factory) == 0;
       }
+      CommandClock parsed;
       writer.end_compilation(success, AllowPartial);
+      CommandClock end;
+
+      // The AST walk runs inside ClangTool. Subtract it so the three
+      // phases add up to the whole command, including a failed one.
+      auto record = [&](const char *phase, CommandClock::Micros cpu, CommandClock::Micros elapsed) {
+        // A sum of integer microseconds overflows 32-bit Souffle after
+        // about 36 minutes. Keep subsecond measurements as seconds.
+        writer.row(Rel::compilation_timings, writer.compilation_id(), phase, cpu.count() / 1e6, elapsed.count() / 1e6);
+      };
+      record("frontend", parsed.cpu - start.cpu - writer.ast_cpu, parsed.elapsed - start.elapsed - writer.ast_elapsed);
+      record("ast", writer.ast_cpu, writer.ast_elapsed);
+      record("finish", end.cpu - parsed.cpu, end.elapsed - parsed.elapsed);
       if (!success)
         rc = CompilationErrors;
     }

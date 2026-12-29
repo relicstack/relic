@@ -17,6 +17,19 @@
 .decl compilations(compilation_id:Id, file_id:Id, directory:symbol, succeeded:number)
 .input compilations
 
+// compilation_timings(compilation_id, phase, cpu_seconds, elapsed_seconds): process
+// CPU time and elapsed time in seconds. Add the three phases for
+// the cost of one command, including a failed attempt.
+//   "frontend" : command setup, parsing, preprocessor callbacks and teardown
+//   "ast"      : macro indexing and the AST walk. Both times are 0
+//                if the compiler never delivered a translation unit.
+//   "finish"   : write or discard pending rows and record diagnostics.
+//                Writing the timing rows themselves is excluded.
+// joins:
+//   compilation_id : join compilations for the main file and outcome
+.decl compilation_timings(compilation_id:Id, phase:symbol, cpu_seconds:float, elapsed_seconds:float)
+.input compilation_timings
+
 // compilation_args(compilation_id, index, argument): one argument of the
 // command Clang reads before it adjusts the flags for syntax checking.
 //   e.g. `clang -DFLAG=1 -c unit.c` -> (c1, 0, "clang"), (c1, 1, "-DFLAG=1"),

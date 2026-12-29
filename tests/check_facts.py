@@ -1604,6 +1604,19 @@ int choose(const int x, int *p) {
                              [str(self.root)] if options else [])
             self.assertEqual([name for _, name, *_ in self.rows("variables")], ["flag"])
 
+    def test_compilation_timings(self):
+        self.load_fixture("duplicate_source")
+        self.extract(self.command(), self.command(directory=self.root / "missing"), self.command("-Dx=0"))
+        first, failed, syntax = self.rows("compilations")
+        self.assertEqual([first[-1], failed[-1], syntax[-1]], ["1", "0", "0"])
+        rows = self.rows("compilation_timings")
+        self.assertCountEqual([(unit, phase) for unit, phase, *_ in rows],
+                              [(cmd[0], phase) for cmd in (first, failed, syntax)
+                               for phase in ("frontend", "ast", "finish")])
+        self.assertTrue(all(float(cpu) >= 0 and float(wall) >= 0 for _, _, cpu, wall in rows))
+        self.assertIn([failed[0], "ast", "0", "0"], rows)
+        self.assertTrue(any(float(wall) > 0 for unit, _, _, wall in rows if unit == first[0]))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -2354,7 +2367,8 @@ int skipped;
         good, bad = self.command("-DBROKEN=0"), self.command("-DBROKEN=1")
         self.extract(good)
         # When success comes first, its rows and ids must survive unchanged.
-        metadata = {"compilations", "compilation_args", "compilation_original_args", "diagnostics"}
+        metadata = {"compilations", "compilation_args", "compilation_original_args", "diagnostics",
+                    "compilation_timings"}
         baseline = {p.stem: p.read_bytes() for p in self.db.glob("*.facts")
                     if p.stem not in metadata}
         for order in [(good, bad), (bad, good)]:
@@ -2403,7 +2417,8 @@ int skipped;
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
                          {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
-                          "file_folders", "diagnostics", "extractor_builds", "project_roots"})
+                          "file_folders", "diagnostics", "extractor_builds", "project_roots",
+                          "compilation_timings"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")
