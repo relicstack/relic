@@ -186,37 +186,81 @@ class CompilationTests(unittest.TestCase):
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
-    def test_empty_macro_arguments(self):
+    def test_macro_arguments(self):
         self.load_fixture("macro_arguments")
         self.extract(self.command("-std=gnu11"))
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         uses = {node: (lines[node], name) for node, name, _, kind in self.rows("macro_uses")
                 if kind == "expansion"}
-        # A macro without parameters has no slots. An empty argument still
-        # occupies its slot, even when it contains only a comment.
-        calls = {
-            (9, "ZERO"): [],
-            (10, "IGNORE"): [""],
-            (11, "SECOND"): ["", "42"],
-            (12, "THREE"): ["1", "", "3"],
-            (13, "THREE"): ["1", "2", ""],
-            (14, "THREE"): ["", "", ""],
-            (15, "IGNORE"): [""],
-            (16, "EMPTY"): [],
-            (16, "IGNORE"): ["EMPTY"],
-            (17, "OPTIONAL"): ["1", ""],
-            (18, "OPTIONAL"): ["1", ""],
-            (19, "ONLY"): [""],
-            (20, "OPTIONAL"): ["", ""],
-        }
-        self.assertCountEqual(uses.values(), calls.keys())
-        for relation in ("macro_args_pre", "macro_args_post"):
-            if relation == "macro_args_post":
-                calls[16, "IGNORE"] = [""]
+        # Each pair gives a slot's text before and after expansion. A macro
+        # without parameters has no slots. An empty argument still has one.
+        calls = [
+            (9, "ZERO", []),
+            (10, "IGNORE", [("", "")]),
+            (11, "SECOND", [("", ""), ("42", "42")]),
+            (12, "THREE", [("1", "1"), ("", ""), ("3", "3")]),
+            (13, "THREE", [("1", "1"), ("2", "2"), ("", "")]),
+            (14, "THREE", [("", ""), ("", ""), ("", "")]),
+            (15, "IGNORE", [("", "")]),
+            (16, "EMPTY", []),
+            (16, "IGNORE", [("EMPTY", "")]),
+            (17, "OPTIONAL", [("1", "1"), ("", "")]),
+            (18, "OPTIONAL", [("1", "1"), ("", "")]),
+            (19, "ONLY", [("", "")]),
+            (20, "OPTIONAL", [("", ""), ("", "")]),
+            (32, "A", []),
+            (32, "B", [("1", "1")]),
+            (33, "OUTER", []),
+            (33, "A", []),
+            (33, "B", [("1", "1")]),
+            # REF passes the name NUM to B. PASS expands NUM before B sees it.
+            (34, "REF", []),
+            (34, "NUM", []),
+            (34, "B", [("NUM", "7")]),
+            (35, "NUM", []),
+            (35, "PASS", [("NUM", "7")]),
+            (35, "B", [("7", "7")]),
+            (36, "ADD", [("4", "4")]),
+            (36, "B", [("4 + 2", "4 + 2")]),
+            (37, "PAIR", []),
+            (37, "B", [("1", "1")]),
+            (37, "B", [("2", "2")]),
+            (38, "DROP", []),
+            (38, "IGNORE", [("", "")]),
+        ]
+        self.assertCountEqual(uses.values(), [(line, name) for line, name, _ in calls])
+        for phase, relation in enumerate(("macro_args_pre", "macro_args_post")):
             self.assertCountEqual(
                 [(uses[node], int(pos), text) for node, pos, text in self.rows(relation)],
-                [(call, pos, text) for call, args in calls.items() for pos, text in enumerate(args)],
+                [((line, name), pos, pair[phase]) for line, name, args in calls
+                 for pos, pair in enumerate(args)],
             )
+
+    def test_nested_macro_tokens(self):
+        self.source.write_text("""\
+#define B(a) (a)
+#define NEG(x) B(-x)
+#define GLUE(x, y) B(x##y)
+#define STR(x) B(#x)
+#define SWAP(x, y) B(y - x)
+#define NUM 7
+#define PASS(x) B(x)
+int negative = NEG(-1);
+int pasted = GLUE(1, 2);
+const char *string = STR(a b);
+int reversed = SWAP(3, 8);
+int direct = B(1  + /* comment */  2);
+int mixed = PASS(1 + NUM + 2);
+""")
+        self.extract(self.command())
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        uses = {node for node, name, _, kind in self.rows("macro_uses")
+                if name == "B" and kind == "expansion"}
+        self.assertCountEqual(
+            [(lines[node], text) for node, _, text in self.rows("macro_args_pre") if node in uses],
+            [(8, "- -1"), (9, "12"), (10, '"a b"'), (11, "8 - 3"),
+             (12, "1  + /* comment */  2"), (13, "1 + 7 + 2")],
+        )
 
     def test_comment_boundaries(self):
         self.load_fixture("comments")
