@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Schema 7 identifies the extractor executable and Clang version.
+- Schema 7 records the extractor build, project root, compilation times
+  and physical line counts. Queries can distinguish generated nodes,
+  follow expressions to their owners, and inspect tag declarations,
+  type scopes, alias forms, C linker symbols and attribute labels.
   Rebuild existing databases to use the new facts.
 - Schema 6 keeps compiler arguments before and after response file
   expansion. Queries can follow includes to files and parent folders,

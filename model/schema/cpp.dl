@@ -1040,7 +1040,8 @@ compilation_nodes(unit, node) :-
 //        `[[fallthrough]];`                         -> (a3, <stmt>, "fallthrough", "fallthrough")
 // joins:
 //   attr_id   : join attribute_args(attr_id, ...) for its split arguments
-//               and attribute_arg_names, attribute_arg_constants,
+//               and attribute_arg_labels for written labels. Join
+//               attribute_arg_names, attribute_arg_constants,
 //               attribute_arg_types or attribute_arg_exprs for resolved values
 //   entity_id : join functions / variables / func_params / fields / enum_constants,
 //               user_types (a type id), or stmts (a statement node) for the
@@ -1057,6 +1058,17 @@ compilation_nodes(unit, node) :-
 //   attr_id : join attributes(attr_id, ...) for the attribute
 .decl attribute_args(attr_id:Id, position:number, text:symbol)
 .input attribute_args
+
+// attribute_arg_labels(attr_id, position, label): the name before = in
+// a written availability or external_source_symbol argument.
+//   e.g. availability(macos, introduced=10.15) -> (a, 1, "introduced")
+// Join attribute_args on attr_id and position for "introduced=10.15".
+// Labels keep their written spelling. If INTRO expands to introduced,
+// INTRO=10.15 has label INTRO. A macro that supplies the entire argument
+// hides the equals sign and has no label row. For identifier values
+// such as printf in format(printf, 1, 2), see attribute_arg_names.
+.decl attribute_arg_labels(attr_id:Id, position:number, label:symbol)
+.input attribute_arg_labels
 
 // The next four relations describe arguments that the compiler resolved.
 // Join attr_id to attributes. Positions start at 0 after macro expansion.
