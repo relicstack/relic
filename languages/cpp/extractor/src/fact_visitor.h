@@ -631,6 +631,30 @@ public:
     }
   }
 
+  bool VisitUnaryExprOrTypeTraitExpr(UnaryExprOrTypeTraitExpr *expr) {
+    const char *op;
+    switch (expr->getKind()) {
+    case UETT_SizeOf:
+      op = "sizeof";
+      break;
+    case UETT_AlignOf:
+      op = "alignof";
+      break;
+    case UETT_PreferredAlignOf:
+      op = "__alignof";
+      break;
+    default:
+      return true;
+    }
+
+    // Both sizeof(int) and sizeof x have type size_t. Keep the type
+    // being measured too. For sizeof x, the operand may be an array
+    // that would decay to a pointer in an ordinary expression.
+    auto operand = expr->isArgumentType() ? 0 : node_id(expr->getArgumentExpr());
+    writer.row(Rel::type_trait_operands, node_id(expr), op, emit_type(expr->getTypeOfArgument()), operand);
+    return true;
+  }
+
   bool VisitStmt(Stmt *s) {
     if (auto use = generating_macro(s))
       writer.row(Rel::macro_generated_by, node_id(s), use);
