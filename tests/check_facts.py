@@ -53,10 +53,10 @@ class FactTests(unittest.TestCase):
                 self.assertEqual(len(row), arities[name], f"{name}.facts line {line}")
 
     def test_folders(self):
-        self.assertCountEqual(
-            [path for _, path in self.facts["folders"]],
-            [str(FIXTURES / "extractor"), str(FIXTURES / "schema")],
-        )
+        # A system header contributes its own directory, which varies by toolchain.
+        expected = {FIXTURES / "extractor", FIXTURES / "schema"}
+        expected.update(Path(path).parent for _, _, _, path, _ in self.facts["includes"] if path)
+        self.assertCountEqual([Path(path) for _, path in self.facts["folders"]], expected)
 
     def test_variadic(self):
         flags = {name: flag for _, name, _, flag in self.facts["functions"]}
@@ -1256,6 +1256,37 @@ int x __attribute__((section("a  b")));
                 lines = (sub / "facts/compilation_original_args.facts").read_text().splitlines()
                 self.assertEqual(lines[1].split("\t")[2], "@flags.rsp")
 
+    def test_empty_header_identity(self):
+        self.load_fixture("include_files")
+        header = self.root / "marker.h"
+        header.write_bytes(b"")
+        self.extract(self.command())
+        target, = [f for f, path in self.rows("files") if path == str(header)]
+        self.assertEqual([path for _, _, _, path, _ in self.rows("includes")], [str(header)] * 2)
+        self.assertFalse(any(f == target for _, f, *_ in self.rows("locations")))
+
+    def test_header_identity_after_failure(self):
+        header = self.root / "blank.h"
+        header.touch()
+        self.source.write_text('#include "blank.h"\n#ifdef BAD\n#include "missing.h"\n#endif\n')
+        self.extract(self.command("-DBAD"))
+        self.assertNotIn(str(header), dict(self.rows("files")).values())
+        self.extract(self.command("-DBAD"), self.command())
+        self.assertEqual(list(dict(self.rows("files")).values()).count(str(header)), 1)
+        self.extract(self.command("-DBAD"), allow_partial=True)
+        self.assertIn(str(header), dict(self.rows("files")).values())
+        self.assertIn("", [path for _, _, _, path, _ in self.rows("includes")])
+        self.assertNotIn("", dict(self.rows("files")).values())
+
+    def test_symlink_header_identity(self):
+        (self.root / "empty.h").touch()
+        (self.root / "link.h").symlink_to("empty.h")
+        self.source.write_text('#include "link.h"\n')
+        self.extract(self.command())
+        (_, _, _, path, _), = self.rows("includes")
+        self.assertTrue(Path(path).samefile(self.root / "empty.h"))
+        self.assertIn(path, dict(self.rows("files")).values())
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -1553,7 +1584,10 @@ void g(enum E e) { switch (e) { case V: break; } }
                                   ["a", "b"] if "-DWITH_A" in flags else ["b"])
         enum_type, = {tid for _, _, _, tid, _ in constants}
         self.assertIn([enum_type, "Enum"], self.rows("user_types"))
-        self.assertNotIn(str(header), [path for _, path in self.rows("files")])
+        # The include still identifies the external file. Its declarations
+        # must not acquire project source locations.
+        file, = [f for f, path in self.rows("files") if path == str(header)]
+        self.assertFalse(any(f == file for _, f, *_ in self.rows("locations")))
 
     def test_cpp_enum_references(self):
         self.source.write_text("""\

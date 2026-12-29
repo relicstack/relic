@@ -149,6 +149,10 @@ public:
       return;
     bool is_next = IncludeTok.getIdentifierInfo() && IncludeTok.getIdentifierInfo()->getName() == "include_next";
     emit_location(id, HashLoc);
+    // Even an empty header needs a file ID so includes can join files
+    // by path. A missing header has no target to register.
+    if (!included_path.empty())
+      writer.file_id(included_path);
     writer.row(Rel::includes, id, flatten_ws(FileName), IsAngled ? 1 : 0, included_path, is_next ? 1 : 0);
   }
 

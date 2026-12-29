@@ -999,7 +999,9 @@ compilation_nodes(unit, node) :-
 //   e.g. `#include <stdio.h>` -> (<id>, "stdio.h", 1, "/usr/include/stdio.h", 0)
 // joins:
 //   include_id    : join get_location(include_id, ...) for the #include site
-//   included_path : join files(_, included_path) for the included file
+//   included_path : join files(_, included_path) for the included file,
+//                   even if empty or outside the project. A missing header
+//                   has an empty path and no matching file ID.
 .decl includes(include_id:Id, name:symbol, is_angled:number, included_path:symbol, is_next:number)
 .input includes
 
