@@ -3,6 +3,15 @@
 // A branded id type for every node/entity.
 .type Id <: number
 
+// extractor_builds(name, sha256, frontend): the extractor that wrote
+// this database. Compare sha256 across machines even when the binary
+// has a different installation path. An unreadable binary has an empty
+// digest. Shared libraries are outside this digest. The frontend
+// column identifies the linked Clang version.
+//   e.g. ("relic-cpp-extractor", "<64 hex digits>", "clang version 22.1.8")
+.decl extractor_builds(name:symbol, sha256:symbol, frontend:symbol)
+.input extractor_builds
+
 // A source file.
 .decl files(file_id:Id, name:symbol)
 .input files

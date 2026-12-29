@@ -9,6 +9,7 @@
 #include "pp_tracer.h"
 
 #include "clang/AST/ASTConsumer.h"
+#include "clang/Basic/Version.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Frontend/FrontendAction.h"
@@ -17,7 +18,11 @@
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/JSONCompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SHA256.h"
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -249,6 +254,17 @@ int main(int argc, const char **argv) {
   // Absolute so facts land next to our startup dir even though ClangTool
   // chdir's into each compile entry's own directory while extracting.
   FactWriter writer(std::filesystem::absolute("facts").string(), ProjectRoot.getValue());
+  // Two builds can write the same schema. Identify the executable
+  // itself, even in a source archive without Git metadata.
+  std::string digest;
+  auto path = llvm::sys::fs::getMainExecutable(argv[0], &RelicCategory);
+  if (auto binary = llvm::MemoryBuffer::getFile(path, false, false)) {
+    llvm::SHA256 hash;
+    hash.update((*binary)->getBuffer());
+    digest = llvm::toHex(hash.final(), true);
+  }
+  writer.row(Rel::extractor_builds, "relic-cpp-extractor", digest, getClangFullVersion());
+
   FactActionFactory factory(writer);
 
   int rc = 0;

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 7 identifies the extractor executable and Clang version.
+  Rebuild existing databases to use the new facts.
 - Schema 6 keeps compiler arguments before and after response file
   expansion. Queries can follow includes to files and parent folders,
   locate tokens in macro expansions, and check type qualifiers and
