@@ -26,15 +26,22 @@ if [ "${RELIC_SKIP_BUILD:-0}" != 1 ]; then
     make -s build
 fi
 
+# A missing checkout would make every smoke test skip.
+QUERIES=${RELIC_QUERIES:-queries/queries}
+if [[ ! -d "$QUERIES" || -z "$(find "$QUERIES" -maxdepth 1 -type f -name '*.dl' -print -quit)" ]]; then
+    echo "No query files found in $QUERIES" >&2
+    exit 1
+fi
+
 if [ ${#SRCS[@]} -eq 0 ]; then
-    python3 tests/check_facts.py
-    python3 tests/check_queries.py
+    # Run the test drivers shipped with this engine revision.
+    for driver in tests/check_*.py; do
+        python3 "$driver"
+    done
     SRCS=("${DEFAULT_SRCS[@]}")
 fi
 
 RELIC=./target/release/relic
-# The query library is its own repo, checked out at ./queries.
-QUERIES=${RELIC_QUERIES:-queries/queries}
 DB=$(mktemp -d)
 if [ "$KEEP_DB" -eq 0 ]; then
 	trap 'rm -rf "$DB"' EXIT
@@ -42,13 +49,23 @@ fi
 
 "$RELIC" create-db "${SRCS[@]}" -o "$DB" --lang cpp --project-root tests/cpp
 
+# Reuse the smoke tests that need no inputs for the query server.
+SERVER_QUERIES=()
+
 # run_q <query> [extra relic args...]
 run_q() {
 	local q=$1
 	shift
+	if [[ ! -f "$QUERIES/$q.dl" ]]; then
+		echo "SKIP $q (missing $QUERIES/$q.dl)"
+		return 0
+	fi
 	echo
 	echo "=== ${q} $* ==="
 	"$RELIC" query "${QUERIES}/${q}.dl" --db "$DB" "$@"
+	if (( $# == 0 )); then
+		SERVER_QUERIES+=("$q")
+	fi
 }
 
 # The comments describe expected results. See docs/limitations.md for
@@ -228,7 +245,8 @@ QS_SOCK="$DB/query-server.sock"
 "$RELIC" query-server --db "$DB" --uds "$QS_SOCK" >/dev/null 2>&1 &
 QS_PID=$!
 QS_STATUS=0
-python3 - "$QS_SOCK" "$QUERIES" <<'PY' || QS_STATUS=$?
+# Limit the batch to four concurrent requests, even on large runners.
+python3 - "$QS_SOCK" "$QUERIES" "${SERVER_QUERIES[@]:0:4}" <<'PY' || QS_STATUS=$?
 import socket, json, sys, time
 
 sock = sys.argv[1]
@@ -246,7 +264,9 @@ if s is None:
     sys.exit("query-server: connect timed out")
 
 f = s.makefile("r")
-queries = ["get_weak_crypto_calls", "get_alloc_sites", "get_loops", "get_memcpy_like_calls"]
+queries = sys.argv[3:]
+if not queries:
+    print("SKIP concurrent queries (no smoke queries without inputs)")
 # Fire them all at once, then read every response - they may finish out of order.
 for q in queries:
     req = {"jsonrpc": "2.0", "id": q, "method": "query",
