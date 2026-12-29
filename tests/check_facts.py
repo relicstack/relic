@@ -316,6 +316,37 @@ int array[4];
         ])
         self.assertTrue(set(layout).isdisjoint(t for t, *_ in self.rows("array_sizes")))
 
+    def test_complex_target_alignment(self):
+        self.source.write_text("""\
+typedef _Complex double Number __attribute__((aligned(64)));
+Number aligned;
+_Complex double plain;
+_Complex long double wide;
+""")
+        self.extract(self.command("-target", "i386-linux-gnu"))
+        variables = {name: t for _, name, _, t, _ in self.rows("variables")}
+        self.assertEqual(variables["aligned"], variables["plain"])
+        self.assertCountEqual(self.rows("complex_sizes"), [
+            [variables["plain"], "16", "4"], [variables["wide"], "24", "4"],
+        ])
+
+    def test_complex_layout(self):
+        self.load_fixture("complex_layout")
+        with self.source.open("a") as source:
+            source.write("_Complex int integer; _Complex double data[2]; double real;")
+        self.extract(self.command("-target", "x86_64-linux-gnu"))
+        variables = {name: t for _, name, _, t, _ in self.rows("variables")}
+        types = dict(self.rows("types"))
+        parts = {t: base for t, kind, base in self.rows("derived_types") if kind == "Complex"}
+        layout = {t: (types[parts[t]], int(size), int(align)) for t, size, align in self.rows("complex_sizes")}
+        self.assertEqual(layout[variables["single"]], ("float", 8, 4))
+        self.assertEqual(layout[variables["pair"]], ("double", 16, 8))
+        self.assertEqual(layout[variables["wide"]], ("long double", 32, 16))
+        self.assertEqual(layout[variables["qualified"]], ("double", 16, 8))
+        self.assertEqual(layout[variables["integer"]], ("int", 8, 4))
+        self.assertIn([variables["data"], "Array", variables["pair"]], self.rows("derived_types"))
+        self.assertNotIn(variables["real"], layout)
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
