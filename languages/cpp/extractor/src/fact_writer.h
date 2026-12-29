@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -74,6 +75,12 @@ public:
     diagnostics.push_back({severity, std::move(message), std::move(path), line, column});
   }
 
+  void directive(std::filesystem::path path, unsigned line, unsigned column, std::string kind, std::string text,
+                 bool skipped, std::optional<unsigned> next_line, std::string next_file) {
+    directives.push_back(
+        {std::move(path), line, column, std::move(kind), std::move(text), skipped, next_line, std::move(next_file)});
+  }
+
   void end_compilation(bool success, bool allow_partial) {
     staging = false;
     bool keep = success || allow_partial;
@@ -108,6 +115,15 @@ public:
       row(Rel::diagnostics, compilation, i, d.severity, d.message, d.path.empty() ? 0 : file_id(d.path), d.line,
           d.column);
     }
+    // Keep written directives as command metadata. In particular,
+    // #error must survive even when its command contributes no AST.
+    for (size_t i = 0; i < directives.size(); ++i) {
+      const auto &d = directives[i];
+      row(Rel::directives, compilation, i, file_id(d.path), d.line, d.column, d.kind, d.text, d.skipped);
+      if (d.next_line)
+        row(Rel::line_directives, compilation, i, *d.next_line, d.next_file);
+    }
+    directives.clear();
     diagnostics.clear();
     // A shared header can contribute thousands of nodes to every command.
     // Store consecutive IDs as inclusive ranges. Preserve gaps for entity IDs.
@@ -229,6 +245,15 @@ private:
     return out;
   }
 
+  struct Directive {
+    std::filesystem::path path;
+    unsigned line, column;
+    std::string kind, text;
+    bool skipped;
+    std::optional<unsigned> next_line;
+    std::string next_file;
+  };
+  std::vector<Directive> directives;
   struct Message {
     const char *severity;
     std::string message;

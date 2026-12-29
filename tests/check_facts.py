@@ -1020,6 +1020,82 @@ result(k, name) :- macro_affected(e, u), exprs(e, k, _), macro_uses(u, name, _, 
         self.assertCountEqual([(r["kind"], r["name"]) for r in json.loads(output)["result"]],
                               [("IntegerLiteral", "LIMIT"), ("ConvertVectorExpr", "VEC")])
 
+    def test_directives(self):
+        self.load_fixture("directives")
+        self.extract(self.command(), self.command("-w"))
+        files = dict(self.rows("files"))
+        for unit, *_ in self.rows("compilations"):
+            rows = [r for r in self.rows("directives") if r[0] == unit]
+            self.assertEqual([(int(i), int(line), kind, text, skipped)
+                              for _, i, file, line, _, kind, text, skipped in rows], [
+                (0, 1, "warning", "check build", "0"),
+                (1, 3, "error", "inactive", "1"),
+                (2, 4, "line", '51 "hidden.c"', "1"),
+                (3, 7, "line", 'SOURCE_LINE "generated.c"', "0"),
+                (4, 8, "warning", "after mapping", "0")])
+            self.assertTrue(all(files[r[2]] == str(self.source) for r in rows))
+            self.assertIn([unit, "3", "42", "generated.c"], self.rows("line_directives"))
+        self.assertEqual(len(self.rows("line_directives")), 2)
+        self.assertEqual(len(self.rows("diagnostics")), 2)
+
+    def test_failed_header_directives(self):
+        header = self.root / "fail.h"
+        header.write_text("int partial;\n  #error don't continue\n")
+        self.source.write_text('#include "fail.h"\n')
+        for partial in (False, True):
+            self.extract(self.command(), allow_partial=partial)
+            (unit, _, file, line, col, kind, text, skip), = self.rows("directives")
+            self.assertEqual((unit, line, col, kind, text, skip),
+                             (self.rows("compilations")[0][0], "2", "3", "error", "don't continue", "0"))
+            self.assertEqual(dict(self.rows("files"))[file], str(header))
+            self.assertEqual(bool(self.rows("variables")), partial)
+
+    def test_directive_tokens(self):
+        self.source.write_text('/* #warning ignored */\nchar *s = "#error unused";\n'
+                               '#warning multi' + chr(92) + '\nline\n'
+                               '#line 28 "virtual.c"\n#warning physical\n')
+        self.extract(self.command())
+        self.assertEqual([(line, kind, text) for _, _, _, line, _, kind, text, _ in self.rows("directives")],
+                         [("3", "warning", "multiline"), ("5", "line", '28 "virtual.c"'),
+                          ("6", "warning", "physical")])
+        self.assertIn("28", [line for _, _, _, msg, _, line, _ in self.rows("diagnostics")
+                             if msg == "physical"])
+
+    def test_line_mappings(self):
+        self.source.write_text('#line 0 "zero.c"\n#line 7 "mapped.c" /* a\n#error fake\n*/\n'
+                               '#if 0\n#error x /* a\n#warning fake\n*/\n#endif\n'
+                               '#line 42 "last.c"')
+        self.extract(self.command())
+        self.assertEqual([(i, kind, skip) for _, i, _, _, _, kind, _, skip in self.rows("directives")],
+                         [("0", "line", "0"), ("1", "line", "0"), ("2", "error", "1"), ("3", "line", "0")])
+        self.assertEqual([row[1:] for row in self.rows("line_directives")],
+                         [["0", "0", "zero.c"], ["1", "7", "mapped.c"], ["3", "42", "last.c"]])
+
+    def test_directive_digraph(self):
+        self.source.write_text("%:warning alternate\n")
+        self.extract(self.command())
+        self.assertEqual([r[5:] for r in self.rows("directives")], [["warning", "alternate", "0"]])
+
+    def test_invalid_line_directive(self):
+        for prefix in ("", '#line 10 "valid.c"\n'):
+            self.source.write_text(prefix + "#line BAD\nint x;\n")
+            self.extract(self.command())
+            self.assertEqual(len(self.rows("directives")), 1 + bool(prefix))
+            self.assertEqual(len(self.rows("line_directives")), int(bool(prefix)))
+
+    def test_directives_after_elif(self):
+        for condition in ("elif 1", "elifdef ON"):
+            self.source.write_text("#define ON\n#if 0\n#" + condition +
+                                   '\n#line 42 "live.c"\n#endif\nint x;\n')
+            self.extract(self.command("-std=c23"))
+            self.assertEqual(self.rows("directives")[0][-1], "0")
+            self.assertEqual(self.rows("line_directives")[0][2:], ["42", "live.c"])
+
+    def test_pragma_mark_title(self):
+        self.source.write_text("#pragma mark /* section\n#warning visible\nint x;\n")
+        self.extract(self.command())
+        self.assertEqual([r[5:] for r in self.rows("directives")], [["warning", "visible", "0"]])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

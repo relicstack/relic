@@ -36,7 +36,8 @@
   X(func_decl_typedefs)                                                       \
   X(expr_reuse)                                                               \
   X(macro_generated_by)                                                       \
-  X(expr_macro_tokens)
+  X(expr_macro_tokens)                                                        \
+  X(directives) X(line_directives)
 
 enum class Rel {
 #define X(name) name,
