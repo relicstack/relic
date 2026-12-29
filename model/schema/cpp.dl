@@ -680,13 +680,15 @@ compilation_nodes(unit, node) :-
 // directive written in the project. kind is "ifdef" | "ifndef" | "if" | "elif" |
 // "elifdef" | "elifndef" | "else" | "endif". condition is the macro name
 // (ifdef/ifndef/elifdef/elifndef) or the expression text (if/elif), "" for else/endif.
-// taken is 1 when the branch was selected, 0 when it was evaluated and rejected, -1 when
-// the preprocessor did not evaluate it.
-//   e.g. `#ifdef FOO ... #endif` with FOO defined -> (o, "ifdef", "FOO", 0, 1), (e, "endif", "", o, -1)
+// taken is 1 for a selected branch, 0 for a rejected branch and -1 for an unevaluated
+// condition or endif.
+//   e.g. `#if 1`  -> (a, "if", "1", 0, 1)
+//        `#else`  -> (b, "else", "", a, 0)
+//        `#endif` -> (c, "endif", "", a, -1)
 // joins:
 //   cond_id  : join get_location(cond_id, ...) for the directive's site
 //   opens_id : join preproc_conds(opens_id, ...) for the #if/#ifdef/#ifndef
-//              that opened the block (0 for an opener)
+//              that opened the block (0 for the opener itself or if it has no row)
 .decl preproc_conds(cond_id:Id, kind:symbol, condition:symbol, opens_id:Id, taken:number)
 .input preproc_conds
 

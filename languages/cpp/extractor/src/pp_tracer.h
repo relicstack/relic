@@ -10,6 +10,7 @@
 #include "clang/Lex/MacroInfo.h"
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/Preprocessor.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
 #include <cstdint>
 #include <filesystem>
@@ -24,7 +25,15 @@ class PPTracer : public PPCallbacks {
   SourceManager &sm;
   const LangOptions &lang_opts;
   Preprocessor &pp;
-  std::vector<uint32_t> cond_stack;
+
+  // With --allow-partial, Clang can report #else and #endif after an invalid
+  // #ifdef without reporting the #ifdef itself. Match each directive to its
+  // opening location so it cannot change the enclosing block.
+  struct Conditional {
+    uint32_t opener = 0;
+    bool branch_selected = false;
+  };
+  llvm::DenseMap<SourceLocation, Conditional> conditionals;
 
 public:
   PPTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts, Preprocessor &pp)
@@ -122,34 +131,49 @@ public:
     writer.row(Rel::includes, id, flatten_ws(FileName), IsAngled ? 1 : 0, included_path, is_next ? 1 : 0);
   }
 
-  // One conditional directive. `opener` (#if/#ifdef/#ifndef) starts a block; otherwise it
-  // links to the current open block, and `closer` (#endif) closes it. opens_id is the
-  // block's opening directive (0 for an opener itself). `taken` is the branch outcome
-  // (1 selected, 0 rejected, -1 not evaluated). Skips non-project directives; a file's #if
-  // and #endif share an in_project result, so the stack stays balanced.
-  void emit_cond(SourceLocation loc, const char *kind, const std::string &condition, bool opener, bool closer,
-                 int taken) {
+  // opens_id links each #elif, #else and #endif to the directive that started
+  // the block. It is 0 for the opener itself or if the opener has no fact.
+  uint32_t emit_cond(SourceLocation loc, const char *kind, const std::string &condition, uint32_t opens_id, int taken) {
     if (skip_location(loc))
-      return;
-    uint32_t opens_id = opener || cond_stack.empty() ? 0 : cond_stack.back();
+      return 0;
     uint32_t id = loc_id("ppcond", loc, kind, condition, opens_id, taken);
-    if (!id)
-      return;
-    if (opener)
-      cond_stack.push_back(id);
-    else if (closer && !cond_stack.empty())
-      cond_stack.pop_back();
-    emit_location(id, loc);
-    writer.row(Rel::preproc_conds, id, kind, condition, opens_id, taken);
+    if (id) {
+      emit_location(id, loc);
+      writer.row(Rel::preproc_conds, id, kind, condition, opens_id, taken);
+    }
+    return id;
+  }
+
+  void open_cond(SourceLocation loc, const char *kind, const std::string &condition, int taken) {
+    // A #line directive can move the #else into the project even if the #if
+    // was outside it. We still need the result of that #if.
+    conditionals[loc] = {emit_cond(loc, kind, condition, 0, taken), taken == 1};
+  }
+
+  void emit_branch(SourceLocation loc, SourceLocation if_loc, const char *kind, const std::string &condition,
+                   int taken) {
+    auto &block = conditionals[if_loc];
+    if (taken == 1)
+      block.branch_selected = true;
+    emit_cond(loc, kind, condition, block.opener, taken);
+  }
+
+  // The callbacks for an evaluated #elifdef or #elifndef omit the opening
+  // location. The file lexer still has the matching #if on its stack.
+  SourceLocation current_opener() const {
+    auto *lexer = pp.getCurrentFileLexer();
+    if (!lexer || lexer->conditional_begin() == lexer->conditional_end())
+      return {};
+    return (lexer->conditional_end() - 1)->IfLoc;
   }
 
   void Ifdef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
-    emit_cond(Loc, "ifdef", macro_name(MacroNameTok), true, false, def_taken(MD, true));
+    open_cond(Loc, "ifdef", macro_name(MacroNameTok), def_taken(MD, true));
     emit_macro_ref(MacroNameTok, MD);
   }
 
   void Ifndef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
-    emit_cond(Loc, "ifndef", macro_name(MacroNameTok), true, false, def_taken(MD, false));
+    open_cond(Loc, "ifndef", macro_name(MacroNameTok), def_taken(MD, false));
     emit_macro_ref(MacroNameTok, MD);
   }
 
@@ -158,35 +182,42 @@ public:
   }
 
   void If(SourceLocation Loc, SourceRange ConditionRange, ConditionValueKind CVK) override {
-    emit_cond(Loc, "if", cond_text(ConditionRange), true, false, cond_taken(CVK));
+    open_cond(Loc, "if", cond_text(ConditionRange), cond_taken(CVK));
   }
 
-  void Elif(SourceLocation Loc, SourceRange ConditionRange, ConditionValueKind CVK, SourceLocation) override {
-    emit_cond(Loc, "elif", cond_text(ConditionRange), false, false, cond_taken(CVK));
+  void Elif(SourceLocation Loc, SourceRange ConditionRange, ConditionValueKind CVK, SourceLocation IfLoc) override {
+    emit_branch(Loc, IfLoc, "elif", cond_text(ConditionRange), cond_taken(CVK));
   }
 
   void Elifdef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
-    emit_cond(Loc, "elifdef", macro_name(MacroNameTok), false, false, def_taken(MD, true));
+    emit_branch(Loc, current_opener(), "elifdef", macro_name(MacroNameTok), def_taken(MD, true));
     emit_macro_ref(MacroNameTok, MD);
   }
 
-  void Elifdef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation) override {
-    emit_cond(Loc, "elifdef", cond_text(ConditionRange), false, false, -1);
+  void Elifdef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation IfLoc) override {
+    emit_branch(Loc, IfLoc, "elifdef", cond_text(ConditionRange), -1);
   }
 
   void Elifndef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
-    emit_cond(Loc, "elifndef", macro_name(MacroNameTok), false, false, def_taken(MD, false));
+    emit_branch(Loc, current_opener(), "elifndef", macro_name(MacroNameTok), def_taken(MD, false));
     emit_macro_ref(MacroNameTok, MD);
   }
 
-  void Elifndef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation) override {
-    emit_cond(Loc, "elifndef", cond_text(ConditionRange), false, false, -1);
+  void Elifndef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation IfLoc) override {
+    emit_branch(Loc, IfLoc, "elifndef", cond_text(ConditionRange), -1);
   }
-  // Clang has no skipped-Else callback, so Else fires only for a taken #else; a dead
-  // one produces no row. So taken is always 1 here.
-  void Else(SourceLocation Loc, SourceLocation) override { emit_cond(Loc, "else", "", false, false, 1); }
 
-  void Endif(SourceLocation Loc, SourceLocation) override { emit_cond(Loc, "endif", "", false, true, -1); }
+  // In `#if 0 ... #elif 1 ... #else`, the #elif wins. The #else callback
+  // still runs, so check the whole block before marking #else as taken.
+  void Else(SourceLocation Loc, SourceLocation IfLoc) override {
+    int taken = conditionals[IfLoc].branch_selected ? 0 : 1;
+    emit_branch(Loc, IfLoc, "else", "", taken);
+  }
+
+  void Endif(SourceLocation Loc, SourceLocation IfLoc) override {
+    emit_cond(Loc, "endif", "", conditionals.lookup(IfLoc).opener, -1);
+    conditionals.erase(IfLoc);
+  }
 
   // A macro named without expanding it (#ifdef / #ifndef / defined). Recorded as a
   // macro_uses row with kind "reference".

@@ -9,6 +9,8 @@
 - Discard facts from failed compilations by default. Keep each command's
   status and all successful results. Use [`create-db --allow-partial`](docs/writing-a-query.md#failed-compilations)
   to inspect incomplete results.
+- Fix `preproc_conds` so a reported `#else` has `taken = 0` when an earlier
+  branch in the same block was selected.
 
 ## 0.1.0
 
