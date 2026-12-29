@@ -421,6 +421,16 @@ public:
     emit_expr_text(expr_id, expr);
     emit_const_value(expr_id, expr);
 
+    // In sizeof(({ int x = n; x; })), the GNU statement expression ({ ... })
+    // has one child, the CompoundStmt for { ... }. The loop below only keeps
+    // Expr children, so it would skip the block. Link it here so a query can
+    // follow stmt_child through the declaration to n and see that sizeof
+    // does not read its value.
+    if (auto *stmt_expr = dyn_cast<StmtExpr>(expr)) {
+      writer.row(Rel::expr_child, expr_id, node_id(stmt_expr->getSubStmt()), 0, enc_func());
+      return true;
+    }
+
     // Record the parent-child edges.
     uint32_t index = 0;
     for (Stmt *ch : expr->children()) {
