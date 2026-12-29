@@ -46,7 +46,8 @@
   X(type_qualifiers)                                                          \
   X(decl_site_specifiers)                                                     \
   X(type_trait_operands)                                                      \
-  X(generic_selections) X(generic_associations)
+  X(generic_selections) X(generic_associations)                               \
+  X(extractor_builds)
 
 enum class Rel {
 #define X(name) name,

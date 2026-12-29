@@ -1,5 +1,6 @@
 """Check the C/C++ extractor's raw facts against the engine schema."""
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -38,7 +39,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 6)
+        self.assertEqual(self.metadata["schema_version"], 7)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1569,6 +1570,16 @@ int choose(const int x, int *p) {
                               [(node, value) for node, _, _, value, chosen in self.rows("generic_associations")
                                if chosen == "1"])
 
+    def test_extractor_build(self):
+        binary = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        self.load_fixture("failed_command")
+        self.extract(self.command())
+        (name, actual, frontend), = self.rows("extractor_builds")
+        self.assertEqual((name, actual), (binary.name, digest))
+        self.assertIn("clang version", frontend.lower())
+        self.assertFalse(self.rows("variables"))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -2368,7 +2379,7 @@ int skipped;
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
                          {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
-                          "file_folders", "diagnostics"})
+                          "file_folders", "diagnostics", "extractor_builds"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")
