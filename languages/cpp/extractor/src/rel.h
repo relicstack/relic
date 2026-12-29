@@ -21,7 +21,8 @@
   X(element_inits) X(macro_args_pre) X(macro_args_post) X(vla_sizes)          \
   X(attribute_args) X(builtin_functions) X(comments) X(comment_binding)        \
   X(folders) X(compilations) X(compilation_args) X(compilation_node_ranges)   \
-  X(decl_refs_enum_const)
+  X(decl_refs_enum_const)                                                     \
+  X(typeof_exprs) X(typeof_types)
 
 enum class Rel {
 #define X(name) name,

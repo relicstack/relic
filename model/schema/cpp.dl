@@ -633,6 +633,26 @@ compilation_nodes(unit, node) :-
 .decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
 .input type_uses
 
+// typeof_exprs(use_id, expr_id, is_unqual): the expression inside typeof,
+// without surrounding parentheses. An operand need not be evaluated.
+//   e.g. `__typeof__(word) copy;` -> (<typeof use>, <word>, 0)
+//   is_unqual: 1 for typeof_unqual, 0 for typeof or __typeof__
+// joins:
+//   use_id  : join type_uses(use_id, type_id, _) for the resulting type
+//   expr_id : join exprs(expr_id, ...) for the operand or
+//             decl_refs_var(expr_id, var_id, _) for a variable it names
+.decl typeof_exprs(use_id:Id, expr_id:Id, is_unqual:number)
+.input typeof_exprs
+
+// typeof_types(use_id, operand_id, is_unqual): the type inside typeof.
+//   e.g. `typeof_unqual(const int) x;` -> (<typeof use>, <const int>, 1)
+//   is_unqual: 1 for typeof_unqual, 0 for typeof or __typeof__
+// joins:
+//   use_id     : join type_uses(use_id, type_id, _) for the result (int here)
+//   operand_id : join types(operand_id, name) for the type before removing qualifiers
+.decl typeof_types(use_id:Id, operand_id:Id, is_unqual:number)
+.input typeof_types
+
 // decl_specifiers(decl_id, spec): one row per specifier written on a function or
 // variable declaration.
 //   spec: "static" | "extern" | "register" | "inline" | "noreturn" (functions) |

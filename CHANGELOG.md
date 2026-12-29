@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 4 links each `typeof` use to its expression or type operand.
+  Rebuild existing databases to query the new facts.
+- Source spans include the final byte of a token or comment.
 - Follow [nested C initializers](docs/writing-a-query.md#follow-a-nested-initializer)
   through `field_inits` and `element_inits`. In `.obj.a = 1`, the row for
   `obj` now points to an inner list whose row for `a` points to `1`.
