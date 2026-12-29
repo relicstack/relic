@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace clang;
@@ -328,6 +329,77 @@ public:
     return true;
   }
 
+  // In `typedef Count Size;`, keep Count as the immediate base even
+  // though the canonical type of both names is int. In `typedef Count *P;`
+  // the base is a pointer. In project code, Count has its own type use.
+  static const TypedefNameDecl *base_alias(const TypedefNameDecl *decl) {
+    QualType base = decl->getUnderlyingType();
+    // In `typedef Count (Size);` the parentheses wrap the name. Look
+    // through them, but stop at a pointer, array or typeof operator.
+    while (!base.isNull()) {
+      if (auto *alias = dyn_cast<TypedefType>(base))
+        return alias->getDecl();
+      if (auto *paren = dyn_cast<ParenType>(base))
+        base = paren->getInnerType();
+      else if (auto *attr = dyn_cast<AttributedType>(base))
+        base = attr->getModifiedType();
+      else if (auto *tag = dyn_cast<BTFTagAttributedType>(base))
+        base = tag->getWrappedType();
+      else if (auto *macro = dyn_cast<MacroQualifiedType>(base))
+        base = macro->getUnderlyingType();
+      else
+        break;
+    }
+    return nullptr;
+  }
+
+  uint32_t alias_id(const TypedefNameDecl *decl) {
+    if (auto it = aliases.find(decl); it != aliases.end())
+      return it->second;
+    // Two commands can select different aliases at one site, even when
+    // both aliases resolve to int. A local alias can also shadow a global.
+    auto *base = base_alias(decl);
+    uint32_t parent = base ? alias_id(base) : 0;
+    std::string site = source_site(decl->getLocation());
+    // Two typedefs in one expansion share the invocation location.
+    auto &sm = ctx.getSourceManager();
+    // A name made with ## is spelled in a temporary buffer. Its offset
+    // depends on earlier pastes, so use the written typedef token too.
+    for (auto loc : {decl->getBeginLoc(), decl->getLocation()}) {
+      while (loc.isMacroID()) {
+        auto spelling = sm.getSpellingLoc(loc);
+        if (!sm.isWrittenInScratchSpace(spelling))
+          site += "@" + source_site(spelling);
+        loc = sm.getImmediateMacroCallerLoc(loc);
+      }
+    }
+    uint32_t id = label("alias:" + site + ":" + decl->getNameAsString() + ":" +
+                        std::to_string(type_id(decl->getUnderlyingType())) + ":" + std::to_string(parent));
+    aliases.emplace(decl, id);
+    return id;
+  }
+
+  // A project declaration can use a typedef from a system header. Keep
+  // the referenced chain without inventing declaration sites in the project.
+  uint32_t emit_alias(const TypedefNameDecl *decl) {
+    auto id = alias_id(decl);
+    if (emitted_aliases.insert(id).second) {
+      auto *base = base_alias(decl);
+      writer.row(Rel::typedefs, id, decl->getNameAsString(), emit_type(decl->getUnderlyingType()),
+                 base ? emit_alias(base) : 0);
+    }
+    return id;
+  }
+
+  bool VisitTypedefNameDecl(TypedefNameDecl *decl) {
+    if (!decl->isImplicit() && !decl->isInvalidDecl()) {
+      uint32_t site = node_id(decl);
+      writer.row(Rel::typedef_decls, site, emit_alias(decl));
+      emit_location(site, decl);
+    }
+    return true;
+  }
+
   // VisitTypeLoc visits each syntactic occurrence (mention) of a type.
   bool VisitTypeLoc(TypeLoc tl) {
     // This resolves to a materialized type.
@@ -343,6 +415,9 @@ public:
     uint32_t mention_id = writer.fresh_id();
     emit_location(mention_id, &tl);
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
+
+    if (auto type = tl.getAs<TypedefTypeLoc>())
+      writer.row(Rel::typedef_uses, mention_id, emit_alias(type.getTypePtr()->getDecl()));
 
     // typeof(x) and typeof(y) can both resolve to int. Keep the operand
     // on the written use so a query can tell which declaration it names.
@@ -1625,6 +1700,8 @@ private:
 
     bool VisitTypeLoc(TypeLoc loc) override {
       if (!loc.isNull()) {
+        if (auto alias = loc.getAs<TypedefTypeLoc>())
+          sites.AddInteger(visitor.alias_id(alias.getTypePtr()->getDecl()));
         // With an unqualified operand, typeof(x) and typeof_unqual(x)
         // produce the same type. A macro can choose either at this site.
         if (auto t = loc.getAs<TypeOfExprTypeLoc>())
@@ -1733,6 +1810,8 @@ private:
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
   std::unordered_map<const void *, uint32_t> node_ids;
+  std::unordered_map<const TypedefNameDecl *, uint32_t> aliases;
+  std::unordered_set<uint32_t> emitted_aliases;
   llvm::SmallPtrSet<const FunctionDecl *, 32> emitted_functions;
   llvm::SmallPtrSet<const EnumDecl *, 8> referenced_enums;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
