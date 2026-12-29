@@ -54,7 +54,7 @@ class FactTests(unittest.TestCase):
 
     def test_folders(self):
         # A system header contributes its own directory, which varies by toolchain.
-        expected = {FIXTURES / "extractor", FIXTURES / "schema"}
+        expected = {FIXTURES, FIXTURES / "extractor", FIXTURES / "schema"}
         expected.update(Path(path).parent for _, _, _, path, _ in self.facts["includes"] if path)
         self.assertCountEqual([Path(path) for _, path in self.facts["folders"]], expected)
 
@@ -1287,6 +1287,50 @@ int x __attribute__((section("a  b")));
         self.assertTrue(Path(path).samefile(self.root / "empty.h"))
         self.assertIn(path, dict(self.rows("files")).values())
 
+    def test_project_folders(self):
+        self.load_fixture("folder_tree")
+        self.extract(self.command())
+        folders = dict(self.rows("folders"))
+        files = dict(self.rows("files"))
+        self.assertCountEqual(folders.values(), [str(self.root), str(self.root / "src"),
+                                                 str(self.root / "src/net")])
+        self.assertCountEqual([(files[f], folders[d]) for f, d in self.rows("file_folders")],
+                              [(str(self.source), str(self.root)),
+                               (str(self.root / "src/net/core.h"), str(self.root / "src/net"))])
+        self.assertCountEqual([(folders[d], folders[p]) for d, p in self.rows("folder_parents")],
+                              [(str(self.root / "src/net"), str(self.root / "src")),
+                               (str(self.root / "src"), str(self.root))])
+
+    def test_external_folders(self):
+        with tempfile.TemporaryDirectory() as external:
+            header = Path(external) / "external/net/api.h"
+            header.parent.mkdir(parents=True)
+            header.touch()
+            self.source.write_text('#include "api.h"\n')
+            self.extract(self.command("-I", str(header.parent)))
+            self.assertCountEqual(dict(self.rows("folders")).values(), [str(self.root), str(header.parent)])
+            self.assertFalse(self.rows("folder_parents"))
+
+    def test_folder_rollback(self):
+        self.load_fixture("folder_tree")
+        with self.source.open("a") as out:
+            out.write('#ifdef BAD\n#include "absent.h"\n#endif\n')
+        self.extract(self.command("-DBAD"))
+        self.assertFalse(self.rows("folder_parents"))
+        self.extract(self.command("-DBAD"), self.command())
+        self.assertEqual(len(self.rows("folder_parents")), 2)
+
+    def test_normalized_project_folders(self):
+        self.load_fixture("folder_tree")
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.source.write_text('#include "src/net/../net/core.h"\n')
+        self.relic("create-db", alias / "unit.c", "--lang", "cpp", "--project-root", alias,
+                   "-o", self.db)
+        self.assertCountEqual(dict(self.rows("folders")).values(),
+                              [str(self.root), str(self.root / "src"), str(self.root / "src/net")])
+        self.assertEqual(len(self.rows("folder_parents")), 2)
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -2083,7 +2127,8 @@ int skipped;
         self.extract(self.command())
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
-                         {"compilations", "compilation_args", "compilation_original_args", "files", "folders", "diagnostics"})
+                         {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
+                          "file_folders", "diagnostics"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")

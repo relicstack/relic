@@ -40,7 +40,8 @@
   X(directives) X(line_directives)                                            \
   X(attribute_arg_names) X(attribute_arg_constants) X(attribute_arg_types) X(attribute_arg_exprs)\
   X(nonnull_params)                                                           \
-  X(compilation_original_args)
+  X(compilation_original_args)                                                \
+  X(file_folders) X(folder_parents)
 
 enum class Rel {
 #define X(name) name,

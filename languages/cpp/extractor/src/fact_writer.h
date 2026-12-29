@@ -21,6 +21,7 @@
 using namespace clang;
 
 class FactWriter {
+  std::filesystem::path project_root;
   std::string dir;
   std::unordered_map<std::string, std::ofstream> files;
   // Shared id interner: the same key always maps to the same id across the
@@ -49,10 +50,30 @@ public:
 
   uint32_t file_id(const std::filesystem::path &path) {
     std::string filename = path.string();
-    uint32_t id = label("file:" + filename);
+    // Every location in a file has the same ancestors. Use the label
+    // table as the cache so a failed command rolls back the path too.
+    std::string key = "file:" + filename;
+    if (auto it = labels.find(key); it != labels.end())
+      return it->second;
+    uint32_t id = label(key);
     row(Rel::files, id, filename);
-    std::string folder = path.parent_path().string();
-    row(Rel::folders, label("folder:" + folder), folder);
+    auto folder = path.parent_path();
+    auto folder_id = label("folder:" + folder.string());
+    row(Rel::folders, folder_id, folder.string());
+    row(Rel::file_folders, id, folder_id);
+
+    // Keep the immediate directory of an external header. Only walk up
+    // the project tree. A sibling such as /src2 is outside /src.
+    auto relative = folder.lexically_relative(project_root);
+    if (project_root.empty() || relative.empty() || *relative.begin() == "..")
+      return id;
+    while (folder != project_root && folder.has_relative_path()) {
+      folder = folder.parent_path();
+      auto parent = label("folder:" + folder.string());
+      row(Rel::folders, parent, folder.string());
+      row(Rel::folder_parents, folder_id, parent);
+      folder_id = parent;
+    }
     return id;
   }
 
@@ -185,7 +206,12 @@ public:
   // this into relic-db.json.
   void write_id_state() { std::ofstream(dir + "/id_state.json") << "{\"next_id\": " << next_id << "}\n"; }
 
-  explicit FactWriter(std::string d) : dir(std::move(d)) {
+  FactWriter(std::string d, std::filesystem::path root) : project_root(std::move(root)), dir(std::move(d)) {
+    if (!project_root.empty()) {
+      project_root = std::filesystem::absolute(project_root).lexically_normal();
+      if (project_root.filename().empty() && project_root.has_relative_path())
+        project_root = project_root.parent_path();
+    }
     std::filesystem::create_directories(dir);
     // Pre-create every relation so a database always has the full set.
     for (const char *name : kRelName)

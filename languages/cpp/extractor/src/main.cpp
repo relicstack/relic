@@ -248,7 +248,7 @@ int main(int argc, const char **argv) {
 
   // Absolute so facts land next to our startup dir even though ClangTool
   // chdir's into each compile entry's own directory while extracting.
-  FactWriter writer(std::filesystem::absolute("facts").string());
+  FactWriter writer(std::filesystem::absolute("facts").string(), ProjectRoot.getValue());
   FactActionFactory factory(writer);
 
   int rc = 0;
