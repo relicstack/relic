@@ -12,6 +12,7 @@
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Lex/TokenConcatenation.h"
+#include "clang/Lex/VariadicMacroSupport.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
 #include <algorithm>
@@ -767,6 +768,74 @@ public:
     }
   }
 
+  // Asking Clang for an expanded argument can itself expand a macro.
+  // Visit parameters in replacement order, not declaration order. In
+  // REVERSE(x,y) defined as (y,x), y sees __COUNTER__ first.
+  void expand_arguments(const MacroInfo &mi, MacroArgs &args, size_t slot, uint32_t index) {
+    std::vector<bool> expanded(args.getNumMacroArguments());
+    auto expand = [&](unsigned a) {
+      if (expanded[a])
+        return;
+      expanded[a] = true;
+      const Token *first = args.getUnexpArgument(a);
+      unsigned len = MacroArgs::getArgLength(first);
+      if (!len)
+        return;
+
+      // A directive inside an argument list can also expand a macro.
+      // Only the argument's own tokens belong to this invocation.
+      for (unsigned i = 0; i < len; ++i)
+        argument_at[first[i].getLocation()] = index;
+      const auto &tokens = args.getPreExpArgument(a, pp);
+      for (unsigned i = 0; i < len; ++i)
+        argument_at.erase(first[i].getLocation());
+
+      std::string post;
+      for (const Token &token : tokens) {
+        if (token.is(tok::eof))
+          break;
+        if (!post.empty())
+          post += ' ';
+        post += pp.getSpelling(token);
+      }
+      pending[slot].args[a].after = flatten_ws(post);
+    };
+
+    auto body = mi.tokens();
+    VAOptDefinitionContext opt(pp);
+    for (unsigned i = 0; i < body.size(); ++i) {
+      const auto &token = body[i];
+      if (mi.isVariadic() && opt.isVAOptToken(token) && i + 1 < body.size() && body[i + 1].is(tok::l_paren)) {
+        opt.sawVAOptFollowedByOpeningParens(body[++i].getLocation());
+        continue;
+      }
+      if (opt.isInVAOpt()) {
+        if (token.is(tok::l_paren))
+          opt.sawOpeningParen(token.getLocation());
+        if (token.is(tok::r_paren) && opt.sawClosingParen())
+          continue;
+        // An empty __VA_OPT__() needs no test. Otherwise expand the
+        // variadic argument before deciding whether to substitute the body.
+        unsigned last = args.getNumMacroArguments() - 1;
+        expand(last);
+        if (pending[slot].args[last].after.empty())
+          continue;
+      }
+
+      if (!token.getIdentifierInfo())
+        continue;
+      int param = mi.getParameterNum(token.getIdentifierInfo());
+      if (param < 0)
+        continue;
+      // #x and a ## x use the original tokens. A separate occurrence
+      // of x without either operator still requests expansion.
+      if ((i && body[i - 1].isOneOf(tok::hash, tok::hashat, tok::hashhash)) ||
+          (i + 1 < body.size() && body[i + 1].is(tok::hashhash)))
+        continue;
+      expand(param);
+    }
+  }
+
   void MacroExpands(const Token &MacroNameTok, const MacroDefinition &MD, SourceRange Range,
                     const MacroArgs *Args) override {
     const MacroInfo *mi = MD.getMacroInfo();
@@ -786,28 +855,10 @@ public:
         unsigned len = MacroArgs::getArgLength(first);
         // In SECOND(, 42), slot 0 has no tokens to spell, but it still
         // needs a row before and after expansion. Slot 1 contains 42.
-        std::string text, post;
-        if (len) {
-          text = unexpanded_argument(first, len);
-
-          // A directive inside an argument list can also expand a macro.
-          // Only the argument's own tokens belong to this invocation.
-          for (unsigned i = 0; i < len; ++i)
-            argument_at[first[i].getLocation()] = index;
-          // Same argument after its own macros are expanded
-          const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);
-          for (unsigned i = 0; i < len; ++i)
-            argument_at.erase(first[i].getLocation());
-          for (const Token &tok : exp) {
-            if (tok.is(tok::eof))
-              break;
-            if (!post.empty())
-              post += ' ';
-            post += pp.getSpelling(tok);
-          }
-        }
-        pending[slot].args.push_back({a, text, flatten_ws(post)});
+        pending[slot].args.push_back({a, len ? unexpanded_argument(first, len) : "", ""});
       }
+      if (mi)
+        expand_arguments(*mi, *const_cast<MacroArgs *>(Args), slot, index);
     }
     // The parent's key includes the expanded arguments. Once they are
     // known, assign IDs in callback order so every parent precedes its children.
