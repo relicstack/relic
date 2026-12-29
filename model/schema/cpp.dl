@@ -677,6 +677,38 @@ compilation_nodes(unit, node) :-
 .decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
 .input type_uses
 
+// typedefs(alias_id, name, type_id, base_id): a type alias and its
+// canonical type. Different aliases can name the same type. Each written
+// typedef has its own ID, including repeated declarations of one name.
+//   e.g. `typedef int Count; typedef Count Size;` ->
+//        (a, "Count", <int>, 0), (b, "Size", <int>, a)
+//   base_id: the alias named directly by this alias, or 0. In
+//            `typedef Count *Ptr;` the base is a pointer, so base_id is 0.
+// joins:
+//   type_id : join types(type_id, name) for the canonical spelling
+//   base_id : join typedefs(base_id, ...) to follow the chain one step
+.decl typedefs(alias_id:Id, name:symbol, type_id:Id, base_id:Id)
+.input typedefs
+
+// typedef_decls(decl_id, alias_id): a typedef declaration in the project.
+// For external headers, only referenced aliases and their direct chains
+// are recorded. Their declaration sites and nested type uses are omitted.
+//   e.g. `typedef int Count;` -> (<declaration>, <Count>)
+// joins:
+//   decl_id  : join get_location(decl_id, ...) for the declaration span
+//   alias_id : join typedefs(alias_id, name, _, _) for the alias name
+.decl typedef_decls(decl_id:Id, alias_id:Id)
+.input typedef_decls
+
+// typedef_uses(use_id, alias_id): a use of the alias name in a type.
+//   e.g. `Size *p;` -> (<use of Size>, <Size>)
+// joins:
+//   use_id   : join type_uses(use_id, type_id, _) for the resolved type
+//              or get_location(use_id, ...) for the name in the source
+//   alias_id : join typedefs(alias_id, ...) to follow the alias chain
+.decl typedef_uses(use_id:Id, alias_id:Id)
+.input typedef_uses
+
 // typeof_exprs(use_id, expr_id, is_unqual): the expression inside typeof,
 // without surrounding parentheses. An operand need not be evaluated.
 //   e.g. `__typeof__(word) copy;` -> (<typeof use>, <word>, 0)

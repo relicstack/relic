@@ -424,6 +424,85 @@ int *c(int *p) { return __builtin_addressof(*p); }
             ("g", 1, "written"), ("f", 1, "written"), ("f", 2, "none"), ("abs", 3, "inherited"),
         ])
 
+    def test_typedef_chains(self):
+        self.load_fixture("typedef_chains")
+        self.extract()
+        names = {alias: name for alias, name, *_ in self.rows("typedefs")}
+        types = dict(self.rows("types"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        sites = {alias: lines[site] for site, alias in self.rows("typedef_decls")}
+        self.assertCountEqual([(name, types[t], sites.get(base)) for alias, name, t, base in self.rows("typedefs")], [
+            ("Count", "int", None), ("Size", "int", 1), ("Length", "int", 2),
+            ("Count", "long", None), ("Local", "long", 7),
+        ])
+        self.assertCountEqual([(lines[use], names[alias], sites[alias]) for use, alias in self.rows("typedef_uses")], [
+            (2, "Count", 1), (3, "Size", 2), (4, "Size", 2), (5, "Length", 3),
+            (8, "Count", 7), (9, "Local", 8),
+        ])
+
+    def test_typedef_base_changes(self):
+        self.source.write_text("""\
+typedef int A;
+typedef int B;
+typedef BASE Name;
+typedef Name *Ptr;
+typedef const Name Qualified;
+Name item;
+""")
+        self.extract(self.command("-DBASE=A"), self.command("-DBASE=B"))
+        aliases = {a: (name, t, base) for a, name, t, base in self.rows("typedefs")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(types[t], aliases[base][0]) for name, t, base in aliases.values()
+                               if name == "Qualified"], [("const int", "Name")] * 2)
+        self.assertEqual([(types[t], base) for name, t, base in aliases.values() if name == "Ptr"],
+                         [("int *", "0")])
+        members = set(self.membership())
+        self.assertCountEqual([(arg, aliases[aliases[a][2]][0]) for use, a in self.rows("typedef_uses")
+                               for unit, _, arg in self.rows("compilation_args")
+                               if arg.startswith("-DBASE=") and (unit, use) in members and aliases[a][0] == "Name"],
+                              [("-DBASE=A", "A"), ("-DBASE=B", "B")] * 3)
+
+    def test_external_typedef_chain(self):
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "api.h").write_text("typedef int Count; typedef Count (Size);")
+            self.source.write_text('#include "api.h"\nSize number;')
+            self.extract(self.command("-I", external))
+        aliases = {a: (name, base) for a, name, _, base in self.rows("typedefs")}
+        (_, size), = self.rows("typedef_uses")
+        self.assertEqual(aliases[size][0], "Size")
+        self.assertEqual(aliases[aliases[size][1]], ("Count", "0"))
+        self.assertEqual(self.rows("typedef_decls"), [])
+
+    def test_repeated_typedefs(self):
+        self.source.write_text("""\
+typedef int T; T first; typedef int T; T second;
+#define LOCAL typedef int A; { typedef int A; A inner; } A outer;
+void f(void) { LOCAL }
+""")
+        self.extract()
+        self.assertEqual(len({a for _, a in self.rows("typedef_decls")}), 4)
+        self.assertEqual(len({a for _, a in self.rows("typedef_uses")}), 4)
+
+    def test_pasted_and_tagged_typedefs(self):
+        self.source.write_text("""\
+#define CAT(a,b) a##b
+#ifdef EXTRA
+int CAT(ex,tra);
+#endif
+#define DEF(n) typedef int n##_t;
+DEF(foo)
+foo_t item;
+typedef int Count;
+typedef Count __attribute__((btf_type_tag("user"))) Size;
+Size another;
+""")
+        self.extract(self.command(), self.command("-DEXTRA"))
+        aliases = {name: (alias, base) for alias, name, _, base in self.rows("typedefs")}
+        self.assertEqual(len(self.rows("typedefs")), 3)
+        self.assertEqual(aliases["Size"][1], aliases["Count"][0])
+        self.assertTrue({a for _, a in self.rows("typedef_uses")}.issubset(
+            {a for _, a in self.rows("typedef_decls")}))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
