@@ -186,6 +186,38 @@ class CompilationTests(unittest.TestCase):
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
+    def test_empty_macro_arguments(self):
+        self.load_fixture("macro_arguments")
+        self.extract(self.command("-std=gnu11"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        uses = {node: (lines[node], name) for node, name, _, kind in self.rows("macro_uses")
+                if kind == "expansion"}
+        # A macro without parameters has no slots. An empty argument still
+        # occupies its slot, even when it contains only a comment.
+        calls = {
+            (9, "ZERO"): [],
+            (10, "IGNORE"): [""],
+            (11, "SECOND"): ["", "42"],
+            (12, "THREE"): ["1", "", "3"],
+            (13, "THREE"): ["1", "2", ""],
+            (14, "THREE"): ["", "", ""],
+            (15, "IGNORE"): [""],
+            (16, "EMPTY"): [],
+            (16, "IGNORE"): ["EMPTY"],
+            (17, "OPTIONAL"): ["1", ""],
+            (18, "OPTIONAL"): ["1", ""],
+            (19, "ONLY"): [""],
+            (20, "OPTIONAL"): ["", ""],
+        }
+        self.assertCountEqual(uses.values(), calls.keys())
+        for relation in ("macro_args_pre", "macro_args_post"):
+            if relation == "macro_args_post":
+                calls[16, "IGNORE"] = [""]
+            self.assertCountEqual(
+                [(uses[node], int(pos), text) for node, pos, text in self.rows(relation)],
+                [(call, pos, text) for call, args in calls.items() for pos, text in enumerate(args)],
+            )
+
     def test_comment_boundaries(self):
         self.load_fixture("comments")
         self.extract(self.command())
