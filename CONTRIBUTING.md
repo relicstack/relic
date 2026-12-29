@@ -27,6 +27,6 @@ cargo test --all
 ./scripts/test.sh
 ```
 
-After `make build`, run `python3 scripts/check_facts.py` to check the raw
-extractor facts or `python3 scripts/check_queries.py get_callers` to check
+After `make build`, run `python3 tests/check_facts.py` to check the raw
+extractor facts or `python3 tests/check_queries.py get_callers` to check
 one query against its [expected results](https://github.com/relicstack/relic-queries/tree/main/tests/cpp).
