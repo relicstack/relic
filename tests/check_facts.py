@@ -574,6 +574,65 @@ int b = M;
         self.assertCountEqual([(names[c], names[p]) for c, p in self.rows("macro_parents")],
                               [("B", "OBJ"), ("B", "M")])
 
+    def test_diagnostics_by_command(self):
+        self.load_fixture("diagnostics")
+        self.extract(self.command(), self.command("-Werror"), self.command("-w"))
+        success, error, quiet = self.rows("compilations")
+        self.assertEqual([success[-1], error[-1], quiet[-1]], ["1", "0", "1"])
+        self.assertEqual(self.rows("diagnostics"), [
+            [success[0], "0", "warning", "check build", success[1], "1", "2"],
+            [error[0], "0", "error", "check build", error[1], "1", "2"],
+        ])
+        self.assertEqual({u for u, _ in self.membership()}, {success[0], quiet[0]})
+
+    def test_diagnostic_header_after_rollback(self):
+        header = self.root / "bad.h"
+        header.write_text("int a;\nfloat a;\n")
+        self.source.write_text('#include "bad.h"\n')
+        self.extract(self.command())
+        self.assertFalse(self.rows("variables"))
+        self.assertFalse(self.rows("locations"))
+        files = dict(self.rows("files"))
+        self.assertEqual([(i, severity, files[file], line, col)
+                          for _, i, severity, _, file, line, col in self.rows("diagnostics")],
+                         [("0", "error", str(header), "2", "7"), ("1", "note", str(header), "1", "5")])
+
+    def test_diagnostic_without_position(self):
+        self.source.write_text("int value;")
+        self.extract(self.command("-fno-such-option"))
+        unit, _, _, ok = self.rows("compilations")[0]
+        # The driver reports this flag but still runs the frontend.
+        self.assertEqual(ok, "1")
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["value"])
+        self.assertTrue(any(owner == unit and severity == "error" and "-fno-such-option" in msg
+                            and (file, line, col) == ("0", "0", "0")
+                            for owner, _, severity, msg, file, line, col in self.rows("diagnostics")))
+
+    def test_command_line_diagnostics_have_no_file(self):
+        self.source.write_text("int value;")
+        self.extract(self.command("-DX=1", "-DX=2"))
+        self.assertEqual([(level, file, line, col)
+                          for _, _, level, _, file, line, col in self.rows("diagnostics")],
+                         [("warning", "0", "0", "0"), ("note", "0", "0", "0")])
+        self.assertEqual([path for _, path in self.rows("files")], [str(self.source)])
+
+    def test_diagnostic_presumed_location(self):
+        build = self.root / "build"
+        build.mkdir()
+        self.source.write_text('#line 42 "generated.c"\n#warning generated\n')
+        self.extract(self.command(directory=build))
+        (_, _, level, _, file, line, col), = self.rows("diagnostics")
+        self.assertEqual((level, dict(self.rows("files"))[file], line, col),
+                         ("warning", str(build / "generated.c"), "42", "2"))
+
+    def test_diagnostic_at_macro_argument(self):
+        self.source.write_text("#define ID(x) x\nint v = ID(\n  missing);\n")
+        self.extract(self.command())
+        (_, _, level, message, file, line, col), = self.rows("diagnostics")
+        self.assertIn("missing", message)
+        self.assertEqual((level, dict(self.rows("files"))[file], line, col),
+                         ("error", str(self.source), "3", "3"))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -1319,7 +1378,7 @@ int skipped;
         good, bad = self.command("-DBROKEN=0"), self.command("-DBROKEN=1")
         self.extract(good)
         # When success comes first, its rows and ids must survive unchanged.
-        metadata = {"compilations", "compilation_args"}
+        metadata = {"compilations", "compilation_args", "diagnostics"}
         baseline = {p.stem: p.read_bytes() for p in self.db.glob("*.facts")
                     if p.stem not in metadata}
         for order in [(good, bad), (bad, good)]:
@@ -1329,6 +1388,11 @@ int skipped;
                     commands = self.rows("compilations")
                     self.assertEqual([ok for *_, ok in commands],
                                      ["1" if cmd == good else "0" for cmd in order])
+                    bad_unit, = [unit for unit, _, _, ok in commands if ok == "0"]
+                    (owner, index, level, message, file, line, col), = self.rows("diagnostics")
+                    self.assertEqual((owner, index, level, file, line, col),
+                                     (bad_unit, "0", "fatal", commands[0][1], "4", "10"))
+                    self.assertIn("missing.h", message)
                     self.assertEqual(len({file for _, file, *_ in commands}), 1)
                     self.assertCountEqual([row[2] for row in self.rows("compilation_args")
                                            if row[1] == "1"], ["-DBROKEN=0", "-DBROKEN=1"])
@@ -1362,7 +1426,7 @@ int skipped;
         self.extract(self.command())
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
-                         {"compilations", "compilation_args", "files", "folders"})
+                         {"compilations", "compilation_args", "files", "folders", "diagnostics"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")
@@ -1370,6 +1434,9 @@ int skipped;
                      self.command("-DVALUE=2", directory=self.root / "missing"),
                      self.command("-DVALUE=3"))
         commands = self.rows("compilations")
+        (unit, _, severity, message, file, line, col), = self.rows("diagnostics")
+        self.assertEqual((unit, severity, file, line, col), (commands[1][0], "error", "0", "0", "0"))
+        self.assertIn("working directory", message)
         self.assertEqual([ok for *_, ok in commands], ["1", "0", "1"])
         self.assertCountEqual([value for _, value, _ in self.rows("const_values")],
                               ["1", "3"])
@@ -1383,6 +1450,8 @@ int skipped;
                 "--project-root", self.root, "-o", self.db]
         with self.assertRaises(subprocess.CalledProcessError) as failure:
             self.relic(*args)
+        self.assertIn("fatal error:", failure.exception.stderr)
+        self.assertIn("missing.h", failure.exception.stderr)
         self.assertIn("--allow-partial", failure.exception.stderr)
         self.assertFalse(json.loads((self.db / "relic-db.json").read_text())["allow_partial"])
         self.assertEqual([name for _, name, *_ in self.rows("variables")], ["valid"])

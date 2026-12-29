@@ -179,7 +179,7 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
         if opts.allow_partial {
             eprintln!("relic: kept partial facts from failed compilations (--allow-partial)");
         } else {
-            eprintln!("relic: discarded facts from failed compilations (use --allow-partial to keep them)");
+            eprintln!("relic: discarded source facts from failed compilations (use --allow-partial to keep them)");
             // Preserve the error status for direct extraction after saving the database.
             if direct {
                 bail!("one or more source files failed to compile");
