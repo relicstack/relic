@@ -847,6 +847,21 @@ compilation_nodes(unit, node) :-
 .decl macro_uses(use_id:Id, name:symbol, macro_id:Id, kind:symbol)
 .input macro_uses
 
+// macro_parents(use_id, parent_id): the immediate expansion that caused
+// this macro use. A top-level invocation has no parent row.
+//   e.g. `#define OUTER(x) INNER(x)` and `OUTER(NUM)` ->
+//        (<INNER>, <OUTER>), (<NUM>, <OUTER>)
+//   The first comes from the replacement list. The second comes from
+//   expanding the argument. Two calls in one list can share a location.
+//   Relic expands arguments for macro_args_post even when the replacement
+//   list ignores or stringifies them. These uses also have parent rows.
+// joins:
+//   use_id    : join macro_uses(use_id, name, _, "expansion") for the child
+//   parent_id : join macro_uses(parent_id, ...) for the parent, or
+//               macro_parents(parent_id, ...) for the next enclosing call
+.decl macro_parents(use_id:Id, parent_id:Id)
+.input macro_parents
+
 // macro_args_pre(use_id, position, text): an argument passed at a function-like macro expansion.
 // position is the 0-based parameter slot. text is the unexpanded argument,
 // flattened to one line. An empty argument has text "". A macro with no

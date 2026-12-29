@@ -26,7 +26,8 @@
   X(vector_sizes)                                                             \
   X(complex_sizes)                                                            \
   X(func_prototypes)                                                          \
-  X(typedefs) X(typedef_decls) X(typedef_uses)
+  X(typedefs) X(typedef_decls) X(typedef_uses)                                \
+  X(macro_parents)
 
 enum class Rel {
 #define X(name) name,

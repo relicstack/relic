@@ -503,6 +503,77 @@ Size another;
         self.assertTrue({a for _, a in self.rows("typedef_uses")}.issubset(
             {a for _, a in self.rows("typedef_decls")}))
 
+    def test_macro_parents(self):
+        self.load_fixture("macro_parents")
+        self.extract(self.command(), self.command("-DOTHER"))
+        uses = {node: name for node, name, _, kind in self.rows("macro_uses") if kind == "expansion"}
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        edges = self.rows("macro_parents")
+        self.assertCountEqual([(lines[parent], uses[child], uses[parent]) for child, parent in edges], [
+            (8, "NUM", "OUTER"), (8, "INNER", "OUTER"),
+            (9, "OUTER", "WRAP"), (9, "INNER", "OUTER"),
+            (10, "INNER", "PAIR"), (10, "INNER", "PAIR"),
+            (11, "INNER", "FORWARD"), (12, "INNER", "REF"), (12, "NUM", "INNER"),
+            (13, "INNER", "OUTER"), (13, "NUM", "INNER"), (13, "INNER", "OUTER"),
+        ])
+        self.assertEqual(len(dict(edges)), len(edges))
+        self.assertEqual(len(uses), 18)
+        for unit, *_ in self.rows("compilations"):
+            self.assertTrue(set(uses).issubset(node for u, node in self.membership() if u == unit))
+
+    def test_macro_parent_variants(self):
+        self.source.write_text("""\
+#define B(x) x
+#define A(x) B(0) + x
+int n = A(FLAG);
+""")
+        self.extract(self.command("-DFLAG=1"), self.command("-DFLAG=2"))
+        members = set(self.membership())
+        for unit, *_ in self.rows("compilations"):
+            edges = [(c, p) for c, p in self.rows("macro_parents") if (unit, c) in members]
+            self.assertEqual(len(edges), 2)
+            self.assertTrue(all((unit, p) in members for _, p in edges))
+
+    def test_expansion_identity_across_commands(self):
+        self.source.write_text("""\
+#define B(x) x
+#define PAIR X + B(1)
+int f(void) {
+#ifndef X
+    int X = 0;
+#endif
+    return PAIR;
+}
+#define FLAG 1
+#define NUM 7
+int a = B(
+#if FLAG
+NUM
+#endif
+);
+""")
+        self.extract(self.command(), self.command("-DX=1"))
+        names = {node: name for node, name, _, kind in self.rows("macro_uses") if kind == "expansion"}
+        self.assertCountEqual([(names[c], names[p]) for c, p in self.rows("macro_parents")],
+                              [("B", "PAIR"), ("X", "PAIR"), ("NUM", "B")])
+        self.assertIn("FLAG", names.values())
+
+    def test_delayed_macro_parent(self):
+        self.source.write_text("""\
+#define B(x) x
+#define OBJ B(1)
+int a = B(
+#if OBJ
+2
+#endif
+);
+int b = M;
+""")
+        self.extract(self.command("-DM=B(1)"), self.command("-DEXTRA", "-DM=B(1)"))
+        names = {node: name for node, name, _, _ in self.rows("macro_uses")}
+        self.assertCountEqual([(names[c], names[p]) for c, p in self.rows("macro_parents")],
+                              [("B", "OBJ"), ("B", "M")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

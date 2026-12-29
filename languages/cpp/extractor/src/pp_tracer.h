@@ -347,18 +347,86 @@ public:
     return flatten_ws(text);
   }
 
+  struct Argument {
+    unsigned index;
+    std::string before, after;
+  };
+
+  struct Expansion {
+    SourceRange range;
+    std::string name;
+    uint32_t definition, parent;
+    std::vector<Argument> args;
+    uint32_t index;
+  };
+
+  // Only keep the name and argument text until the outer callback
+  // returns. Later callbacks need just the ID of an earlier expansion.
+  // In `B( ... #if OBJ ... )`, a call in the body of OBJ can arrive
+  // before the callback for OBJ. Keep only unresolved calls until EOF.
+  std::vector<Expansion> delayed;
+  std::vector<Expansion> pending;
+  std::vector<uint32_t> expansion_ids{0}; // index 0 means no parent
+
+  llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
+  llvm::DenseMap<SourceLocation, uint32_t> argument_at;
+
+  uint32_t expansion_parent(SourceLocation loc) {
+    // Pre-expanding PASS(NUM) visits NUM before PASS has its final ID.
+    // For a call produced by a macro body, follow the expansion site
+    // instead. A substituted function name can pass through several
+    // parameter locations before reaching the macro that invoked it.
+    if (auto parent = argument_at.lookup(loc))
+      return parent;
+    while (loc.isMacroID()) {
+      loc = sm.getImmediateExpansionRange(loc).getBegin();
+      if (auto parent = expansion_at.lookup(loc))
+        return parent;
+    }
+    return 0;
+  }
+
+  void emit_expansion(Expansion &use) {
+    uint32_t parent = expansion_ids[use.parent];
+    std::ostringstream details;
+    for (const auto &arg : use.args)
+      details << arg.index << '\t' << arg.before << '\t' << arg.after << '\t';
+    // Even identical calls in `#define PAIR B(1) + B(1)` are two uses.
+    // A preceding token may expand only under -D flags. Use the offset
+    // of the written token, not the order in which callbacks arrived.
+    auto loc = use.range.getBegin();
+    for (auto token = loc; token.isMacroID(); token = sm.getImmediateExpansionRange(token).getBegin()) {
+      // Measure within the expansion. An unrelated -D option can shift
+      // the spelling of a command-line definition in the predefines buffer.
+      details << '@' << sm.getDecomposedLoc(token).second;
+    }
+    auto &id = expansion_ids[use.index];
+    id = loc_id("macrouse", loc, use.name, use.definition, "expansion", parent, details.str());
+    if (!id)
+      return;
+    emit_location(id, use.range);
+    writer.row(Rel::macro_uses, id, use.name, use.definition, "expansion");
+    if (parent)
+      writer.row(Rel::macro_parents, id, parent);
+    for (const auto &arg : use.args) {
+      writer.row(Rel::macro_args_pre, id, arg.index, arg.before);
+      writer.row(Rel::macro_args_post, id, arg.index, arg.after);
+    }
+  }
+
   void MacroExpands(const Token &MacroNameTok, const MacroDefinition &MD, SourceRange Range,
                     const MacroArgs *Args) override {
     const MacroInfo *mi = MD.getMacroInfo();
     if ((mi && mi->isBuiltinMacro()) || skip_location(MacroNameTok.getLocation()))
       return;
     uint32_t def_id = (mi && !skip_location(mi->getDefinitionLoc())) ? macro_def_id(mi->getDefinitionLoc()) : 0;
-    struct Argument {
-      unsigned index;
-      std::string before, after;
-    };
-    std::vector<Argument> args;
-    std::ostringstream details;
+    auto loc = MacroNameTok.getLocation();
+    uint32_t parent = expansion_parent(loc);
+    uint32_t index = expansion_ids.size();
+    expansion_ids.push_back(0);
+    expansion_at[loc] = index;
+    size_t slot = pending.size();
+    pending.push_back({Range, macro_name(MacroNameTok), def_id, parent, {}, index});
     if (Args) {
       for (unsigned a = 0; a < Args->getNumMacroArguments(); a++) {
         const Token *first = Args->getUnexpArgument(a);
@@ -369,8 +437,14 @@ public:
         if (len) {
           text = unexpanded_argument(first, len);
 
+          // A directive inside an argument list can also expand a macro.
+          // Only the argument's own tokens belong to this invocation.
+          for (unsigned i = 0; i < len; ++i)
+            argument_at[first[i].getLocation()] = index;
           // Same argument after its own macros are expanded
           const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);
+          for (unsigned i = 0; i < len; ++i)
+            argument_at.erase(first[i].getLocation());
           for (const Token &tok : exp) {
             if (tok.is(tok::eof))
               break;
@@ -379,20 +453,42 @@ public:
             post += pp.getSpelling(tok);
           }
         }
-        args.push_back({a, text, flatten_ws(post)});
-        details << a << '\t' << text << '\t' << args.back().after << '\t';
+        pending[slot].args.push_back({a, text, flatten_ws(post)});
       }
     }
-    auto name = macro_name(MacroNameTok);
-    uint32_t use_id = loc_id("macrouse", MacroNameTok.getLocation(), name, def_id, "expansion", details.str());
-    if (!use_id)
-      return;
-    emit_location(use_id, Range);
-    writer.row(Rel::macro_uses, use_id, name, def_id, "expansion");
-    for (const auto &arg : args) {
-      writer.row(Rel::macro_args_pre, use_id, arg.index, arg.before);
-      writer.row(Rel::macro_args_post, use_id, arg.index, arg.after);
+    // The parent's key includes the expanded arguments. Once they are
+    // known, assign IDs in callback order so every parent precedes its children.
+    if (slot == 0) {
+      for (auto &use : pending) {
+        if (use.parent ? !expansion_ids[use.parent] : use.range.getBegin().isMacroID())
+          delayed.push_back(std::move(use));
+        else
+          emit_expansion(use);
+      }
+      pending.clear();
     }
+  }
+
+  void EndOfMainFile() override {
+    // Resolve the missing argument-list callbacks before emitting their
+    // children. If a parent was outside the project it has no use ID.
+    llvm::DenseMap<uint32_t, Expansion *> waiting;
+    for (auto &use : delayed) {
+      if (!use.parent)
+        use.parent = expansion_parent(use.range.getBegin());
+      waiting[use.index] = &use;
+    }
+    for (auto &use : delayed)
+      emit_delayed(use, waiting);
+    delayed.clear();
+  }
+
+  void emit_delayed(Expansion &use, llvm::DenseMap<uint32_t, Expansion *> &waiting) {
+    if (!waiting.erase(use.index))
+      return;
+    if (auto *parent = waiting.lookup(use.parent))
+      emit_delayed(*parent, waiting);
+    emit_expansion(use);
   }
 
   // A macro #undef at a project site. macro_id links to the definition being removed
