@@ -218,6 +218,14 @@ public:
     // Pre-create every relation so a database always has the full set.
     for (const char *name : kRelName)
       file(name);
+
+    // An external header also has a folder with no parent. Record
+    // the requested root even when no command produces project nodes.
+    if (!project_root.empty()) {
+      auto id = label("folder:" + project_root.string());
+      row(Rel::folders, id, project_root.string());
+      row(Rel::project_roots, id);
+    }
   }
 
   template <class... Cols> void row(Rel rel, const Cols &...cols) {
