@@ -154,6 +154,19 @@ public:
       auto tid = type_id(param->getType());
       emit_type(param->getType());
       emit_written_type(param_id, param->getType());
+      // In void copy(int n, int a[static n]), getType() gives int *.
+      // Read the brackets at this declaration. The definition can use a
+      // different bound or spell the same parameter as a pointer.
+      if (auto *info = param->getTypeSourceInfo(); info && !param->isImplicit()) {
+        if (auto array = info->getTypeLoc().getAsAdjusted<ArrayTypeLoc>()) {
+          Expr *bound = array.getSizeExpr();
+          auto modifier = array.getTypePtr()->getSizeModifier();
+          writer.row(Rel::param_array_bounds, node_id(fd), pos, bound ? node_id(bound) : 0,
+                     modifier == ArraySizeModifier::Static ? "static"
+                     : modifier == ArraySizeModifier::Star ? "star"
+                                                           : "normal");
+        }
+      }
       writer.row(Rel::func_params, param_id, tid, func_id, pos);
       emit_location(param_id, param);
       pos++;
@@ -1700,6 +1713,13 @@ private:
 
     bool VisitTypeLoc(TypeLoc loc) override {
       if (!loc.isNull()) {
+        // Two commands can supply different bounds in int a[N] while
+        // the adjusted parameter type stays int * in both commands.
+        if (auto array = loc.getAs<ArrayTypeLoc>()) {
+          sites.AddInteger(static_cast<unsigned>(array.getTypePtr()->getSizeModifier()));
+          if (auto *bound = array.getSizeExpr())
+            hash.AddStmt(bound);
+        }
         if (auto alias = loc.getAs<TypedefTypeLoc>())
           sites.AddInteger(visitor.alias_id(alias.getTypePtr()->getDecl()));
         // With an unqualified operand, typeof(x) and typeof_unqual(x)

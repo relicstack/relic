@@ -38,7 +38,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 4)
+        self.assertEqual(self.metadata["schema_version"], 5)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -632,6 +632,54 @@ int b = M;
         self.assertIn("missing", message)
         self.assertEqual((level, dict(self.rows("files"))[file], line, col),
                          ("error", str(self.source), "3", "3"))
+
+    def test_parameter_bounds(self):
+        self.load_fixture("parameter_bounds")
+        self.extract(self.command("-std=c17"))
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        expressions = {node: text for node, text, _ in self.rows("expr_text")}
+        parameters = {(fn, index): param for param, _, fn, index in self.rows("func_params")}
+        sites = {site: fn for site, fn, _ in self.rows("func_decls")}
+        refs = {expr: var for expr, var, _ in self.rows("decl_refs_var")}
+        bounds = self.rows("param_array_bounds")
+        self.assertCountEqual([(lines[site], int(index), expressions.get(expr, ""), modifier)
+                               for site, index, expr, modifier in bounds], [
+            (1, 1, "len", "static"), (1, 2, "len", "normal"),
+            (2, 1, "n", "static"), (2, 2, "n", "normal"),
+            (3, 0, "8", "normal"), (3, 1, "", "normal"), (3, 2, "", "star"),
+            (4, 2, "n+1", "normal"),
+        ])
+        for site, index, expr, _ in bounds:
+            self.assertIn((sites[site], index), parameters)
+            if expr != "0":
+                self.assertEqual(lines[expr], lines[site])
+            if lines[site] in (1, 2):
+                self.assertEqual(refs[expr], parameters[sites[site], "0"])
+        self.assertFalse(self.rows("vla_sizes"))
+
+    def test_parameter_bound_variants(self):
+        self.source.write_text("typedef int Row[5]; void f(int n, int a[const n+N], Row b);")
+        self.extract(self.command("-DN=1"), self.command("-DN=2"))
+        self.assertEqual(len(self.rows("param_array_bounds")), 2)
+        self.assertEqual({index for _, index, *_ in self.rows("param_array_bounds")}, {"1"})
+        members = set(self.membership())
+        for unit, *_ in self.rows("compilations"):
+            (site, bound), = [(site, expr) for site, _, expr, _ in self.rows("param_array_bounds")
+                              if (unit, site) in members]
+            self.assertIn((unit, bound), members)
+
+    def test_synthesized_parameter_bounds(self):
+        self.source.write_text("""\
+typedef void Callback(int a[static 4]);
+Callback f;
+void g(int a[4]);
+__typeof__(g) h;
+""")
+        self.extract()
+        (site, _, expr, _), = self.rows("param_array_bounds")
+        self.assertIn([expr, "4", next(f for d, f, _ in self.rows("func_decls") if d == site)],
+                      self.rows("expr_text"))
+        self.assertEqual({line for node, _, line, *_ in self.rows("locations") if node == site}, {"3"})
 
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")

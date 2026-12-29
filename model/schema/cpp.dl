@@ -136,6 +136,19 @@ compilation_nodes(unit, node) :-
 .decl func_params(param_id:Id, type_id:Id, func_id:Id, index:number)
 .input func_params
 
+// param_array_bounds(decl_id, index, expr_id, modifier): the outer
+// brackets written on a function parameter, before conversion to a pointer.
+//   e.g. `void copy(int n, int a[static n]);` -> (d, 1, <n>, "static")
+//   modifier: "static" for a minimum element count, "star" for [*],
+//             "normal" for other brackets. [] and [*] have expr_id 0.
+//   A pointer or an array typedef without written brackets has no row.
+// joins:
+//   decl_id : join func_decls(decl_id, func_id, _) for this declaration
+//   index   : join func_params(_, type_id, func_id, index) for the adjusted type
+//   expr_id : join exprs for the written bound. A prototype does not evaluate it.
+.decl param_array_bounds(decl_id:Id, index:number, expr_id:Id, modifier:symbol)
+.input param_array_bounds
+
 // var_decls(decl_id, var_id, kind): one declaration site of a variable, keyed on a
 // fresh node id (decl_id) and the variable's stable id (var_id, the same id as in
 // `variables`). Each site is its own row even when they share var_id. kind is
