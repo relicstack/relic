@@ -38,6 +38,11 @@ class PPTracer : public PPCallbacks {
   };
   llvm::DenseMap<SourceLocation, Conditional> conditionals;
 
+  // In #if 1 / #elif ... / #else, the skipped range starts at #elif.
+  // The #endif callback closes the block before we see that range.
+  SourceLocation skipped_elif;
+  uint32_t skipped_opener = 0;
+
 public:
   PPTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts, Preprocessor &pp)
       : writer(w), sm(sm), lang_opts(lang_opts), pp(pp) {}
@@ -161,6 +166,13 @@ public:
     emit_cond(loc, kind, condition, block.opener, taken);
   }
 
+  // Read all skipped #elif conditions together. The callback range for
+  // the first one can include a trailing comment after the expression.
+  void remember_skipped_elif(SourceLocation loc, SourceLocation if_loc) {
+    skipped_elif = loc;
+    skipped_opener = conditionals.lookup(if_loc).opener;
+  }
+
   // The callbacks for an evaluated #elifdef or #elifndef omit the opening
   // location. The file lexer still has the matching #if on its stack.
   SourceLocation current_opener() const {
@@ -189,7 +201,10 @@ public:
   }
 
   void Elif(SourceLocation Loc, SourceRange ConditionRange, ConditionValueKind CVK, SourceLocation IfLoc) override {
-    emit_branch(Loc, IfLoc, "elif", cond_text(ConditionRange), cond_taken(CVK));
+    if (CVK == CVK_NotEvaluated)
+      remember_skipped_elif(Loc, IfLoc);
+    else
+      emit_branch(Loc, IfLoc, "elif", cond_text(ConditionRange), cond_taken(CVK));
   }
 
   void Elifdef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
@@ -197,18 +212,14 @@ public:
     emit_macro_ref(MacroNameTok, MD);
   }
 
-  void Elifdef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation IfLoc) override {
-    emit_branch(Loc, IfLoc, "elifdef", cond_text(ConditionRange), -1);
-  }
+  void Elifdef(SourceLocation Loc, SourceRange, SourceLocation IfLoc) override { remember_skipped_elif(Loc, IfLoc); }
 
   void Elifndef(SourceLocation Loc, const Token &MacroNameTok, const MacroDefinition &MD) override {
     emit_branch(Loc, current_opener(), "elifndef", macro_name(MacroNameTok), def_taken(MD, false));
     emit_macro_ref(MacroNameTok, MD);
   }
 
-  void Elifndef(SourceLocation Loc, SourceRange ConditionRange, SourceLocation IfLoc) override {
-    emit_branch(Loc, IfLoc, "elifndef", cond_text(ConditionRange), -1);
-  }
+  void Elifndef(SourceLocation Loc, SourceRange, SourceLocation IfLoc) override { remember_skipped_elif(Loc, IfLoc); }
 
   // In `#if 0 ... #elif 1 ... #else`, the #elif wins. The #else callback
   // still runs, so check the whole block before marking #else as taken.
@@ -220,6 +231,79 @@ public:
   void Endif(SourceLocation Loc, SourceLocation IfLoc) override {
     emit_cond(Loc, "endif", "", conditionals.lookup(IfLoc).opener, -1);
     conditionals.erase(IfLoc);
+  }
+
+  // Read through the end of the logical line, including any continuations.
+  // Keep the condition as written, without evaluating it or expanding macros.
+  std::string skipped_condition(Lexer &lexer, const std::string &kind) {
+    Token first;
+    lexer.LexFromRawLexer(first);
+    if (first.isOneOf(tok::eod, tok::eof))
+      return "";
+    // #ifdef and its variants name one macro, even across a line splice.
+    if (kind != "if" && kind != "elif")
+      return first.is(tok::raw_identifier) ? Lexer::getSpelling(first, sm, lang_opts) : "";
+
+    SourceRange range(first.getLocation());
+    Token tok;
+    for (;;) {
+      lexer.LexFromRawLexer(tok);
+      if (tok.isOneOf(tok::eod, tok::eof))
+        break;
+      range.setEnd(tok.getLocation());
+    }
+    return cond_text(range);
+  }
+
+  void SourceRangeSkipped(SourceRange range, SourceLocation end) override {
+    SourceLocation begin = range.getBegin();
+    if (skip_location(begin) || end.isInvalid() || !sm.isWrittenInSameFile(begin, end))
+      return;
+    auto [file, offset] = sm.getDecomposedLoc(begin);
+    auto buffer = sm.getBufferDataOrNone(file);
+    if (!buffer)
+      return;
+
+    // A range starting at an unevaluated #elif includes every remaining
+    // alternative. Other ranges already have callbacks for that level.
+    // A block entirely inside inactive code has no callbacks of its own.
+    Lexer lexer(sm.getLocForStartOfFile(file), lang_opts, buffer->begin(), buffer->begin() + offset, buffer->end());
+    std::vector<uint32_t> nested;
+    bool after_elif = false;
+    Token tok;
+    while (true) {
+      lexer.LexFromRawLexer(tok);
+      if (tok.is(tok::eof) || tok.getLocation() >= end)
+        break;
+      if (tok.isNot(tok::hash) || !tok.isAtStartOfLine())
+        continue;
+      bool first = tok.getLocation() == begin;
+      lexer.setParsingPreprocessorDirective(true);
+      lexer.LexFromRawLexer(tok);
+      SourceLocation loc = tok.getLocation();
+      if (loc >= end)
+        break;
+      if (tok.isNot(tok::raw_identifier))
+        continue;
+      if (first) {
+        after_elif = loc == skipped_elif;
+        if (!after_elif)
+          continue;
+      }
+      std::string name = Lexer::getSpelling(tok, sm, lang_opts);
+      if (name == "if" || name == "ifdef" || name == "ifndef") {
+        nested.push_back(emit_cond(loc, name.c_str(), skipped_condition(lexer, name), 0, -1));
+      } else if (name == "endif" && !nested.empty()) {
+        emit_cond(loc, "endif", "", nested.back(), -1);
+        nested.pop_back();
+      } else if (after_elif || !nested.empty()) {
+        uint32_t opener = nested.empty() ? skipped_opener : nested.back();
+        if (name == "else")
+          emit_cond(loc, "else", "", opener, nested.empty() ? 0 : -1);
+        else if (name == "elif" || name == "elifdef" || name == "elifndef")
+          emit_cond(loc, name.c_str(), skipped_condition(lexer, name), opener, -1);
+      }
+    }
   }
 
   // A macro named without expanding it (#ifdef / #ifndef / defined). Recorded as a

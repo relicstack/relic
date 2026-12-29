@@ -362,6 +362,133 @@ int mixed = PASS(1 + NUM + 2);
             ],
         )
 
+    def test_skipped_branches(self):
+        self.load_fixture("skipped_branches")
+        self.extract(self.command("-std=c23"))
+        self.assertCountEqual([name for _, name, *_ in self.rows("variables")], ["first", "enabled"])
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [
+                (1, "if", 0, 1), (3, "elif", 1, -1), (5, "else", 1, 0), (7, "endif", 1, -1),
+                (9, "if", 0, 0),
+                (10, "if", 0, -1), (11, "else", 10, -1), (12, "endif", 10, -1),
+                (13, "elif", 9, 0), (14, "elif", 9, 1), (16, "elif", 9, -1), (17, "elif", 9, -1),
+                (18, "if", 0, -1), (19, "else", 18, -1), (20, "endif", 18, -1),
+                (21, "else", 9, 0), (22, "endif", 9, -1),
+                (24, "if", 0, 1), (25, "elifdef", 24, -1), (26, "elifndef", 24, -1),
+                (27, "else", 24, 0), (28, "endif", 24, -1),
+                (30, "if", 0, 0),
+                (31, "if", 0, -1), (32, "else", 31, -1), (33, "endif", 31, -1),
+                (34, "else", 30, 1), (35, "endif", 30, -1),
+                (37, "if", 0, 1), (38, "else", 37, 0),
+                (39, "if", 0, -1), (40, "else", 39, -1), (41, "endif", 39, -1),
+                (42, "endif", 37, -1),
+            ],
+        )
+        conditions = [(kind, text) for _, kind, text, *_ in self.rows("preproc_conds")]
+        self.assertIn(("elifndef", "BAR"), conditions)
+        self.assertFalse(self.rows("macro_uses"))
+
+    def test_skipped_directive_tokens(self):
+        # Only the last #else is a directive. The others are in a comment
+        # and a continued macro definition.
+        self.source.write_text(r"""#if 1
+#elif 0 // first skipped condition
+/*
+#else
+*/
+#define BODY \
+#else
+#  elif 1 /* hi */ + 2 // later skipped condition
+#  el\
+se
+#endif
+""")
+        self.extract(self.command())
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [(1, "if", 0, 1), (2, "elif", 1, -1), (8, "elif", 1, -1),
+             (9, "else", 1, 0), (11, "endif", 1, -1)],
+        )
+        conds = self.rows("preproc_conds")
+        self.assertCountEqual([text for _, kind, text, *_ in conds if kind == "elif"],
+                              ["0", "1 /* hi */ + 2"])
+        columns = {node: int(col) for node, _, _, col, *_ in self.rows("locations")}
+        self.assertEqual([columns[node] for node, kind, *_ in conds if kind == "else"], [4])
+
+    def test_skipped_macro_names(self):
+        self.source.write_text(r"""#if 1
+#elifdef FO\
+O
+#elifndef BAR
+#endif
+#if 0
+#ifdef A
+#ifndef FO\
+O
+#elifndef D
+#else
+#endif
+#elifdef B
+#elif 1
+#else
+#endif
+#endif
+""")
+        self.extract(self.command("-std=c23"))
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [(1, "if", 0, 1), (2, "elifdef", 1, -1), (4, "elifndef", 1, -1), (5, "endif", 1, -1),
+             (6, "if", 0, 0), (7, "ifdef", 0, -1), (8, "ifndef", 0, -1),
+             (10, "elifndef", 8, -1), (11, "else", 8, -1), (12, "endif", 8, -1),
+             (13, "elifdef", 7, -1), (14, "elif", 7, -1), (15, "else", 7, -1),
+             (16, "endif", 7, -1), (17, "endif", 6, -1)],
+        )
+        self.assertCountEqual(
+            [(kind, text) for _, kind, text, *_ in self.rows("preproc_conds") if kind.endswith("def")],
+            [("elifdef", "FOO"), ("elifndef", "BAR"), ("ifdef", "A"),
+             ("ifndef", "FOO"), ("elifndef", "D"), ("elifdef", "B")],
+        )
+
+    def test_skipped_header_across_compilations(self):
+        (self.root / "switch.h").write_text("#if FLAG\n#elif 0\n#else\n#endif\n")
+        self.source.write_text('#include "switch.h"\n')
+        self.extract(self.command("-DFLAG=1"), self.command("-DFLAG=0"))
+        members = set(self.membership())
+        conds = self.rows("preproc_conds")
+        outcomes = []
+        for unit, *_ in self.rows("compilations"):
+            openers = {node: int(taken) for node, kind, _, _, taken in conds
+                       if kind == "if" and (unit, node) in members}
+            for node, kind, _, opener, taken in conds:
+                if kind == "else" and (unit, node) in members:
+                    outcomes.append((openers[opener], int(taken)))
+        self.assertCountEqual(outcomes, [(1, 0), (0, 1)])
+
+    def test_repeated_header_can_skip_a_previously_selected_block(self):
+        # The declaration after the guard makes the second include read
+        # the file again. Only the first include evaluates the inner #if.
+        (self.root / "guard.h").write_text("""\
+#ifndef G
+#define G
+#if 1
+#else
+#endif
+#endif
+int g(void);
+""")
+        self.source.write_text('#include "guard.h"\n#include "guard.h"\n')
+        self.extract(self.command())
+        rows = [row for row in self.conditional_rows() if row[0] in (3, 4)]
+        self.assertCountEqual(rows, [(3, "if", 0, 1), (4, "else", 3, 0),
+                                     (3, "if", 0, -1), (4, "else", 3, -1)])
+
+    def test_partial_unterminated_skipped_block(self):
+        self.source.write_text("#if 0\n#if 1\n")
+        self.extract(self.command(), allow_partial=True)
+        self.assertEqual([status for *_, status in self.rows("compilations")], ["0"])
+        self.assertCountEqual(self.conditional_rows(), [(1, "if", 0, 0), (2, "if", 0, -1)])
+
     def test_filtered_endif_closes_inner_block(self):
         # Only the inner #endif falls outside the project root.
         self.source.write_text(f"""\
