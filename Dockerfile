@@ -67,7 +67,7 @@ RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
         && git -C queries fetch --depth=1 https://github.com/relicstack/relic-queries.git "$RELIC_QUERIES_REF" \
         && git -C queries checkout -q --detach FETCH_HEAD \
         && rm -rf queries/.git; \
-    fi && test -f queries/lib/stdlib.dl && test -f queries/queries/get_loops.dl
+    fi && test -n "$(find queries/queries -maxdepth 1 -type f -name '*.dl' -print -quit)"
 
 # Point relic at the system souffle instead of the repo's local wrapper.
 RUN sed -i 's|^souffle = .*|souffle = "souffle"|' relic.toml

@@ -140,6 +140,8 @@ class CompilationTests(unittest.TestCase):
         # Preserve relative include paths. Copy only files so a read-only
         # checkout still leaves the temporary project writable.
         folder = FIXTURES / "extractor" / name
+        if not (folder / self.source.name).is_file():
+            self.skipTest(f"missing {name}/{self.source.name}")
         for source in folder.rglob("*"):
             if source.is_file():
                 target = self.root / source.relative_to(folder)

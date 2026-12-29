@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest import SkipTest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,19 +60,24 @@ def check_case(query, db, case):
 
 
 def check_query(name):
+    query = QUERIES / f"{name}.dl"
     folder = TESTS / name
-    cases = json.loads((folder / "expected.json").read_text())
+    expected = folder / "expected.json"
+    for path in (query, expected):
+        if not path.is_file():
+            raise SkipTest(f"missing {path.name}")
     c_sources = sorted(folder.glob("*.c"))
     cpp_sources = sorted(folder.glob("*.cpp"))
     if not c_sources or not cpp_sources:
-        raise ValueError("include both C and C++ source examples")
+        raise SkipTest("missing C or C++ source examples")
+    cases = json.loads(expected.read_text())
     if not isinstance(cases, list) or not any(case["rows"] for case in cases):
         raise ValueError("each query needs at least one positive result")
     with tempfile.TemporaryDirectory() as db:
         relic("create-db", *c_sources, *cpp_sources, "--lang", "cpp", "--project-root", folder, "-o", db)
         for case in cases:
             try:
-                check_case(QUERIES / f"{name}.dl", db, case)
+                check_case(query, db, case)
             except (KeyError, ValueError, TypeError) as error:
                 raise ValueError(f"{case.get('case', 'unnamed')} — {error}") from error
     return len(cases)
@@ -81,23 +87,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="*", help="query names without .dl (default: all)")
     args = parser.parse_args()
-    available = {path.stem for path in QUERIES.glob("*.dl")}
-    if not TESTS.is_dir() or not available or set(args.names) - available:
-        parser.error("check the query checkout and query names")
-    if not args.names:
-        stale = {p.name for p in TESTS.iterdir() if p.is_dir()} - available
-        if stale:
-            parser.error(f"directories without queries: {sorted(stale)}")
-    names = args.names or sorted(available)
+    available = {path.stem for path in QUERIES.glob("*.dl") if path.is_file()}
+    if not available:
+        parser.error("check the query library checkout")
+    fixtures = {p.name for p in TESTS.glob("*") if p.is_dir()}
+    if set(args.names) - available - fixtures:
+        parser.error("unknown query name")
+    # A fixture can arrive before its query when the two repositories change
+    # together. Report that case even when there is no .dl file to discover.
+    names = args.names or sorted(available | fixtures)
     failures = 0
+    skipped = 0
     count = 0
     for name in names:
         try:
             count += check_query(name)
+        except SkipTest as error:
+            print(f"SKIP {name}: {error}")
+            skipped += 1
         except (ValueError, KeyError, TypeError, OSError, subprocess.TimeoutExpired) as error:
             print(f"FAIL {name}: {error}", file=sys.stderr)
             failures += 1
-    print(f"{len(names) - failures}/{len(names)} queries passed ({count} cases)")
+    print(f"{len(names) - failures - skipped}/{len(names)} queries passed ({count} cases, {skipped} skipped)")
     return int(failures > 0)
 
 

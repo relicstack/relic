@@ -15,8 +15,7 @@
 !model/schema/*.dl
 !scripts/souffle.sh
 !scripts/test.sh
-!tests/check_facts.py
-!tests/check_queries.py
+!tests/check_*.py
 !tests/cpp/*.c
 !tests/cpp/*.h
 !tests/cpp/extractor/**/*.c
