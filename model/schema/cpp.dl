@@ -544,6 +544,18 @@ compilation_nodes(unit, node) :-
 .decl blockscope(block_id:Id, enclosing_block_id:Id, enc_func_id:Id)
 .input blockscope
 
+// decl_stmt_decls(stmt_id, index, decl_id): the declaration site at a
+// position in a declaration statement. Index starts at 0 and counts all
+// declarations, including tags and GNU labels without site rows.
+//   e.g. `extern int x; extern int x;` -> (s1, 0, d1), (s2, 0, d2)
+//        Both var_decls rows name x. Only d1 belongs to s1.
+// joins:
+//   stmt_id : join stmts or get_location for the whole statement
+//   decl_id : join var_decls, func_decls, typedef_decls or static_asserts
+//             for this declaration, or get_location for its own span
+.decl decl_stmt_decls(stmt_id:Id, index:number, decl_id:Id)
+.input decl_stmt_decls
+
 // decl_stmt_vars(decl_stmt_id, index, var_id, enc_func_id): a DeclStmt (`int x, y;`)
 // and the variables it declares, in source order. index is the variable's 0-based
 // position in the statement. Only variables are bound (local types/typedefs are

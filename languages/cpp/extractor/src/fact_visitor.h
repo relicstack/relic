@@ -265,13 +265,22 @@ public:
     uint32_t stmt_id = node_id(ds);
     int index = 0;
     for (Decl *d : ds->decls()) {
-      // Only record variable declarations.
+      // Two local extern declarations can name the same variable.
+      // Keep the site for each statement as well as the shared entity.
+      // Only variables contribute to decl_stmt_vars.
       if (auto *vd = dyn_cast<VarDecl>(d)) {
         uint32_t var_id = usr_id(vd);
         if (var_id)
           writer.row(Rel::decl_stmt_vars, stmt_id, index, var_id, enc_func());
         else
           llvm::errs() << "relic: no USR for variable in DeclStmt " << vd->getNameAsString() << "\n";
+      }
+      if (in_project(d->getLocation(), ctx.getSourceManager()) && !d->isImplicit()) {
+        // Use the same site IDs as the declaration visitors. Tags have
+        // a type ID but no declaration site, so keep their index free.
+        if ((isa<VarDecl, FunctionDecl>(d) && usr_id(d)) || (isa<TypedefNameDecl>(d) && !d->isInvalidDecl()) ||
+            isa<StaticAssertDecl>(d))
+          writer.row(Rel::decl_stmt_decls, stmt_id, index, node_id(d));
       }
       index++;
     }
