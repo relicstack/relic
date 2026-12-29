@@ -43,24 +43,30 @@ static constexpr int CompilationErrors = 3;
 
 class FactConsumer : public ASTConsumer {
 public:
-  FactConsumer(ASTContext &ctx, FactWriter &writer) : visitor(ctx, writer) {}
-  void HandleTranslationUnit(ASTContext &ctx) override { visitor.TraverseDecl(ctx.getTranslationUnitDecl()); }
+  FactConsumer(ASTContext &ctx, FactWriter &writer, PPTracer &tracer) : visitor(ctx, writer, tracer), tracer(tracer) {}
+  void HandleTranslationUnit(ASTContext &ctx) override {
+    // The AST can use a macro whose callback was delayed inside an argument.
+    tracer.finish_expansions();
+    visitor.TraverseDecl(ctx.getTranslationUnitDecl());
+  }
 
 private:
   FactVisitor visitor;
+  PPTracer &tracer;
 };
 
 class FactAction : public ASTFrontendAction {
 public:
   explicit FactAction(FactWriter &writer) : writer(writer) {}
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &ci, StringRef file) override {
-    return std::make_unique<FactConsumer>(ci.getASTContext(), writer);
+    auto tracer = std::make_unique<PPTracer>(writer, ci.getSourceManager(), ci.getLangOpts(), ci.getPreprocessor());
+    auto consumer = std::make_unique<FactConsumer>(ci.getASTContext(), writer, *tracer);
+    ci.getPreprocessor().addPPCallbacks(std::move(tracer));
+    return consumer;
   }
 
   // Runs before parsing
   bool BeginSourceFileAction(CompilerInstance &ci) override {
-    ci.getPreprocessor().addPPCallbacks(
-        std::make_unique<PPTracer>(writer, ci.getSourceManager(), ci.getLangOpts(), ci.getPreprocessor()));
     // addCommentHandler is non-owning, so hold the tracer here. No SetCommentRetentionState:
     // that would turn comments into parser-visible tokens and break parsing; the handler fires
     // on its own.

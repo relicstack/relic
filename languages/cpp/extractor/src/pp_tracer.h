@@ -368,6 +368,7 @@ public:
   std::vector<Expansion> pending;
   std::vector<uint32_t> expansion_ids{0}; // index 0 means no parent
 
+  llvm::DenseMap<uint32_t, unsigned> expansion_depth;
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
@@ -404,6 +405,7 @@ public:
     id = loc_id("macrouse", loc, use.name, use.definition, "expansion", parent, details.str());
     if (!id)
       return;
+    expansion_depth[id] = 1 + expansion_depth.lookup(parent);
     emit_location(id, use.range);
     writer.row(Rel::macro_uses, id, use.name, use.definition, "expansion");
     if (parent)
@@ -469,7 +471,36 @@ public:
     }
   }
 
-  void EndOfMainFile() override {
+  // In ID(NUM), a substituted token can already come from another
+  // expansion. Follow the argument back to NUM. For ID(3), the argument
+  // was written directly, so the receiving invocation is ID.
+  uint32_t expansion_id(SourceLocation loc) const {
+    if (!loc.isMacroID())
+      return 0;
+    // WRAP(ID(3)) and a WRAP(x) defined as ID(x) both pass 3 through
+    // two argument slots, in opposite orders. Keep the deeper invocation.
+    uint32_t best = 0;
+    while (loc.isMacroID()) {
+      auto call = sm.getImmediateExpansionRange(loc).getBegin();
+      while (call.isMacroID() && !expansion_at.count(call))
+        call = sm.getImmediateExpansionRange(call).getBegin();
+      if (auto index = expansion_at.lookup(call)) {
+        uint32_t id = expansion_ids[index];
+        if (!sm.isMacroArgExpansion(loc))
+          return id;
+        if (!best || expansion_depth.lookup(id) > expansion_depth.lookup(best))
+          best = id;
+      }
+      if (!sm.isMacroArgExpansion(loc))
+        break;
+      loc = sm.getImmediateSpellingLoc(loc);
+    }
+    return best;
+  }
+
+  void EndOfMainFile() override { finish_expansions(); }
+
+  void finish_expansions() {
     // Resolve the missing argument-list callbacks before emitting their
     // children. If a parent was outside the project it has no use ID.
     llvm::DenseMap<uint32_t, Expansion *> waiting;
