@@ -219,10 +219,38 @@ sensitive macro values and private paths before sharing a database.
 
 ### Failed compilations
 
-By default, Relic discards the facts from a failed compilation and keeps
-its command metadata. If `-DFLAG=1` succeeds and `-DFLAG=0` fails, the
-database still contains `first`. Relic continues with the remaining commands.
+By default, Relic discards the source nodes from a failed compilation and
+keeps the command and its diagnostics. If `-DFLAG=1` succeeds and
+`-DFLAG=0` fails, the database still contains `first`. Relic continues
+with the remaining commands.
 Use `compilations(unit, file, directory, 0)` to find failures.
+
+To see why each command failed, join its ID to `diagnostics`. This query
+includes each message's position so you can sort the errors and notes
+in the order Clang reported them. A bad flag can have no source position,
+so the query uses the main file to identify the command.
+
+```prolog
+#include "schema/cpp.dl"
+
+.decl result(unit:Id, main:symbol, position:number, severity:symbol, message:symbol)
+.output result
+
+result(unit, main, position, severity, message) :-
+    compilations(unit, source, _, 0),
+    files(source, main),
+    diagnostics(unit, position, severity, message, _, _, _).
+```
+
+Clang can report an unsupported option and still extract the file.
+To see messages from successful commands too, replace `0` with `_` in
+`compilations`.
+
+For messages that point to source code, join the file ID in `diagnostics`
+to `files`. A missing include can point into a header. A file ID of 0
+means the message has no file. The last two columns give the line and
+column, both starting at 1. Check messages and compiler arguments for
+private paths or values before sharing a database.
 
 To inspect incomplete code, add `--allow-partial` when you create the database.
 

@@ -38,7 +38,7 @@ enum Command {
         /// Extract declarations only from this directory. You must give this option.
         #[arg(long)]
         project_root: PathBuf,
-        /// Keep partial facts from failed compilations. By default, keep only their command metadata.
+        /// Keep partial source facts from failed compilations. Relic always keeps commands and diagnostics.
         #[arg(long)]
         allow_partial: bool,
     },

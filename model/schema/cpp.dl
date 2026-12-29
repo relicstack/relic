@@ -7,7 +7,7 @@
 //   e.g. `clang -DFLAG=1 -c unit.c` in /src -> (c1, <unit.c>, "/src", 1)
 //        `clang -DFLAG=0 -c unit.c` in /src -> (c2, <unit.c>, "/src", 1)
 //   succeeded: 1 if Clang completed extraction, 0 if it failed. Relic keeps
-//              the command metadata in both cases. Only --allow-partial
+//              the command metadata and diagnostics. Only --allow-partial
 //              keeps nodes from a failed compilation.
 // joins:
 //   file_id        : join files(file_id, name) for the main source path
@@ -27,6 +27,24 @@
 //                    for the file and working directory of a successful run
 .decl compilation_args(compilation_id:Id, index:number, argument:symbol)
 .input compilation_args
+
+// diagnostics(compilation_id, index, severity, message, file_id, line, column):
+// a compiler message in emission order, starting at index 0. Relic keeps
+// these rows even when it discards nodes from a failed compilation.
+// The driver and frontend can each report the same unsupported warning
+// option. Each message has its own index, even if the text is identical.
+//   e.g. `#warning check build` -> (c1, 0, "warning", "check build", <unit.c>, 1, 2)
+//   severity: "note", "remark", "warning", "error" or "fatal"
+//   message: tabs and line breaks become spaces
+//   file_id, line, column: follow #line directives. All three are 0 for
+//                          messages without a source file, e.g. a bad flag
+// joins:
+//   compilation_id : join compilations(compilation_id, _, _, succeeded)
+//                    for the command outcome
+//   file_id        : join files(file_id, name) for the diagnostic path,
+//                    which can be a header instead of the main file
+.decl diagnostics(compilation_id:Id, index:number, severity:symbol, message:symbol, file_id:Id, line:number, column:number)
+.input diagnostics
 
 // compilation_node_ranges(compilation_id, first_id, last_id): one run of
 // consecutive node ids in a compilation, from first_id through last_id inclusive.

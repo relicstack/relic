@@ -10,7 +10,9 @@
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/Frontend/CompilerInstance.h"
+#include "clang/Frontend/CompilerInvocation.h"
 #include "clang/Frontend/FrontendAction.h"
+#include "clang/Frontend/TextDiagnosticPrinter.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/Tooling.h"
@@ -72,11 +74,78 @@ private:
   std::unique_ptr<CommentTracer> comment_tracer;
 };
 
+// A command can fail before the frontend starts. Listen to the driver
+// too. The text printer still reports each diagnostic to stderr and
+// counts errors for ClangTool.
+class CompilationDiagnostics : public TextDiagnosticPrinter {
+  FactWriter &writer;
+
+public:
+  CompilationDiagnostics(FactWriter &writer, DiagnosticOptions &options)
+      : TextDiagnosticPrinter(llvm::errs(), options), writer(writer) {}
+
+  void HandleDiagnostic(DiagnosticsEngine::Level level, const Diagnostic &info) override {
+    TextDiagnosticPrinter::HandleDiagnostic(level, info);
+    const char *severity;
+    switch (level) {
+    case DiagnosticsEngine::Ignored:
+      return;
+    case DiagnosticsEngine::Note:
+      severity = "note";
+      break;
+    case DiagnosticsEngine::Remark:
+      severity = "remark";
+      break;
+    case DiagnosticsEngine::Warning:
+      severity = "warning";
+      break;
+    case DiagnosticsEngine::Error:
+      severity = "error";
+      break;
+    case DiagnosticsEngine::Fatal:
+      severity = "fatal";
+      break;
+    }
+
+    llvm::SmallString<256> message;
+    info.FormatDiagnostic(message);
+    // Resolve the path now. The command can change directory and its
+    // SourceManager is gone by the time we commit or discard its facts.
+    if (info.hasSourceManager() && info.getLocation().isValid()) {
+      auto &sm = info.getSourceManager();
+      // For ID(missing), Clang points to the argument "missing".
+      // Going straight to the expansion would point to "ID".
+      auto loc = sm.getFileLoc(info.getLocation());
+      auto pos = sm.getPresumedLoc(loc);
+      // For example, two -D options can produce a warning and a note
+      // in <command line>. Neither message has a file on disk.
+      if (pos.isValid() && !sm.isInPredefinedFile(loc) && StringRef(pos.getFilename()) != "<scratch space>" &&
+          *pos.getFilename()) {
+        llvm::SmallString<256> path(pos.getFilename());
+        sm.getFileManager().makeAbsolutePath(path);
+        writer.diagnostic(severity, flatten_ws(message), std::filesystem::path(std::string(path)).lexically_normal(),
+                          pos.getLine(), pos.getColumn());
+        return;
+      }
+    }
+    writer.diagnostic(severity, flatten_ws(message));
+  }
+};
+
 // Custom factory so each per-file action gets the shared writer injected.
 class FactActionFactory : public FrontendActionFactory {
 public:
   explicit FactActionFactory(FactWriter &writer) : writer(writer) {}
   std::unique_ptr<FrontendAction> create() override { return std::make_unique<FactAction>(writer); }
+
+  // The driver can report an unsupported option and still run the
+  // frontend. Clang checks the frontend printer's error count to decide
+  // whether extraction succeeded. Keep the two counts separate.
+  bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
+                     std::shared_ptr<PCHContainerOperations> pch, DiagnosticConsumer *) override {
+    CompilationDiagnostics diagnostics(writer, invocation->getDiagnosticOpts());
+    return FrontendActionFactory::runInvocation(invocation, files, std::move(pch), &diagnostics);
+  }
 
 private:
   FactWriter &writer;
@@ -132,10 +201,17 @@ int main(int argc, const char **argv) {
       bool success = false;
       std::error_code error;
       if (!std::filesystem::is_directory(command.Directory, error) || ::access(command.Directory.c_str(), X_OK) != 0) {
+        writer.diagnostic("error", "cannot enter working directory");
         llvm::errs() << "relic: cannot enter working directory '" << command.Directory << "' for " << path << "\n";
       } else {
         SingleCommand db(command);
+        std::vector<const char *> argv;
+        for (const auto &arg : command.CommandLine)
+          argv.push_back(arg.c_str());
+        auto options = CreateAndPopulateDiagOpts(argv);
+        CompilationDiagnostics diagnostics(writer, *options);
         ClangTool tool(db, {path});
+        tool.setDiagnosticConsumer(&diagnostics);
         success = tool.run(&factory) == 0;
       }
       writer.end_compilation(success, AllowPartial);

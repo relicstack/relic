@@ -69,6 +69,11 @@ public:
     staging = true;
   }
 
+  void diagnostic(const char *severity, std::string message, std::filesystem::path path = {}, unsigned line = 0,
+                  unsigned column = 0) {
+    diagnostics.push_back({severity, std::move(message), std::move(path), line, column});
+  }
+
   void end_compilation(bool success, bool allow_partial) {
     staging = false;
     bool keep = success || allow_partial;
@@ -96,6 +101,14 @@ public:
     new_decls.clear();
     new_labels.clear();
     row(Rel::compilations, compilation, main_file, fact_text(working_dir), success);
+    // A discarded header can still be the source of the error. Intern
+    // its path after rollback so the diagnostic never points to a lost ID.
+    for (size_t i = 0; i < diagnostics.size(); ++i) {
+      const auto &d = diagnostics[i];
+      row(Rel::diagnostics, compilation, i, d.severity, d.message, d.path.empty() ? 0 : file_id(d.path), d.line,
+          d.column);
+    }
+    diagnostics.clear();
     // A shared header can contribute thousands of nodes to every command.
     // Store consecutive IDs as inclusive ranges. Preserve gaps for entity IDs.
     auto &out = file("compilation_node_ranges");
@@ -216,6 +229,13 @@ private:
     return out;
   }
 
+  struct Message {
+    const char *severity;
+    std::string message;
+    std::filesystem::path path;
+    unsigned line, column;
+  };
+  std::vector<Message> diagnostics;
   uint32_t compilation = 0;
   uint32_t main_file = 0;
   std::string working_dir;

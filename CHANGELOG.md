@@ -2,8 +2,12 @@
 
 ## Unreleased
 
-- Schema 4 links each `typeof` use to its expression or type operand.
+- Schema 4 adds [compilation diagnostics](docs/writing-a-query.md#failed-compilations),
+  macro expansion parents, typedef chains, `typeof` operands, function
+  prototypes and layout information for vectors and complex numbers.
   Rebuild existing databases to query the new facts.
+- Record return types for fixed-signature builtins and functions referenced
+  from headers outside the project.
 - Source spans include the final byte of a token or comment.
 - Follow [nested C initializers](docs/writing-a-query.md#follow-a-nested-initializer)
   through `field_inits` and `element_inits`. In `.obj.a = 1`, the row for
@@ -15,8 +19,8 @@
   [compilation facts](docs/writing-a-query.md#compare-compilations) for command
   arguments, working directories, extraction status and node membership.
   Rebuild existing databases to query these facts.
-- Discard facts from failed compilations by default. Keep each command's
-  status and all successful results. Use [`create-db --allow-partial`](docs/writing-a-query.md#failed-compilations)
+- Discard source nodes from failed compilations by default. Keep each
+  command's status, diagnostics and all successful results. Use [`create-db --allow-partial`](docs/writing-a-query.md#failed-compilations)
   to inspect incomplete results.
 - Fix `preproc_conds` so a reported `#else` has `taken = 0` when an earlier
   branch in the same block was selected.
