@@ -1700,6 +1700,50 @@ WORD n;
         self.assertCountEqual([(name, forms[a]) for a, name, *_ in self.rows("typedefs")],
                               [("Count", "typedef"), ("Size", "using")])
 
+    def test_line_counts(self):
+        self.load_fixture("line_counts")
+        self.extract(self.command())
+        sizes = {node: (int(total), int(code), int(comments))
+                 for node, total, code, comments in self.rows("line_counts")}
+        (file, _), = self.rows("files")
+        (fn, *_), = self.rows("func_decls")
+        (var, *_), = self.rows("var_decls")
+        self.assertEqual(sizes[file], (10, 5, 5))
+        self.assertEqual(sizes[fn], (5, 3, 3))
+        self.assertEqual(sizes[var], (1, 1, 0))
+        self.assertEqual([sizes[node] for node, *_ in self.rows("enum_constants")], [(1, 1, 0)] * 2)
+
+    def test_physical_line_counts(self):
+        self.source.write_bytes(b'#include "empty.h"\r\n#line 300 "mapped.c"\r\n'
+                                b'char *s = "/*literal*/";\r\n#if 0\r\nint hidden;\r\n#endif\r\n'
+                                b'/* first\r\n\r\nlast */\r\nint n; // no newline')
+        (self.root / "empty.h").write_bytes(b"")
+        self.extract(self.command())
+        files = dict(self.rows("files"))
+        self.assertCountEqual([(Path(files[node]).name, total, code, comments)
+                               for node, total, code, comments in self.rows("line_counts") if node in files],
+                              [("empty.h", "0", "0", "0"), ("unit.c", "10", "7", "4")])
+
+    def test_line_count_tokens(self):
+        (self.root / "sub").mkdir()
+        (self.root / "sub/a.h").write_text("int a;\n")
+        self.source.write_bytes(b'#include <sub//a.h>\n#warning text /* message\nint n = 12\\\n34;\n')
+        self.extract(self.command("-I", str(self.root)))
+        files = dict(self.rows("files"))
+        sizes = {node: (total, code, comments) for node, total, code, comments in self.rows("line_counts")}
+        source, = [f for f, path in files.items() if path == str(self.source)]
+        self.assertEqual(sizes[source], ("4", "4", "0"))
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        self.assertEqual([sizes[d] for d, v, _ in self.rows("var_decls") if names[v] == "n"],
+                         [("2", "2", "0")])
+
+    def test_line_count_skipped_diagnostic_and_header_test(self):
+        self.source.write_text("#if 0\n#error text /* first\nsecond */\n#endif\n"
+                               "int n;\n#if __has_include(<sys//types.h>)\n#endif\n")
+        self.extract(self.command())
+        (file, _), = self.rows("files")
+        self.assertIn([file, "7", "6", "2"], self.rows("line_counts"))
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

@@ -318,13 +318,7 @@ private:
   std::unordered_map<std::string, Declaration> extracted_decls;
 };
 
-// intern the file and write a `locations` row for `id` spanning begin..end.
-inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
-                          CharSourceRange range) {
-  PresumedLoc b = sm.getPresumedLoc(range.getBegin());
-  if (b.isInvalid())
-    return;
-
+inline SourceLocation last_character(SourceManager &sm, const LangOptions &lang, CharSourceRange range) {
   // Token ranges end at the first byte of the final token (the 1 in 123).
   // Character ranges, such as comments, end just past the last byte.
   // For a macro, measure the invocation in the file that contains the use.
@@ -339,6 +333,17 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptio
       end = end.getLocWithOffset(-1);
     }
   }
+  return end;
+}
+
+// intern the file and write a `locations` row for `id` spanning begin..end.
+inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
+                          CharSourceRange range) {
+  PresumedLoc b = sm.getPresumedLoc(range.getBegin());
+  if (b.isInvalid())
+    return;
+
+  SourceLocation end = last_character(sm, lang, range);
   PresumedLoc e = sm.getPresumedLoc(end);
   // Absolute + normalized so a file has one identity regardless of how it was spelled.
   auto absolute = [&](const char *name) {

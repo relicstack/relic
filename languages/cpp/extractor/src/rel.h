@@ -51,7 +51,8 @@
   X(project_roots)                                                            \
   X(compilation_timings)                                                      \
   X(tag_decls) X(type_decl_scopes)                                            \
-  X(typedef_forms)
+  X(typedef_forms)                                                            \
+  X(line_counts)
 
 enum class Rel {
 #define X(name) name,

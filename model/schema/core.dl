@@ -21,6 +21,18 @@
 .decl project_roots(folder_id:Id)
 .input project_roots
 
+// line_counts(id, total, code, comments): physical lines in a file or
+// in the inclusive line span of a declaration. Blank lines count toward
+// total. Inactive branches and preprocessor directives count as source.
+//   e.g. `int x; /* units */` -> (<x declaration>, 1, 1, 1)
+//   A comment anywhere on a line counts, even after the final token.
+// joins:
+//   id : join files for a whole file, func_decls or var_decls for a
+//        declaration site, or enum_constants for an enumerator.
+//        Declarations spanning multiple files have no row.
+.decl line_counts(id:Id, total:number, code:number, comments:number)
+.input line_counts
+
 // A source file.
 .decl files(file_id:Id, name:symbol)
 .input files
