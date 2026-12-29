@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Extract each distinct compile command for a source file. Schema 2 adds
+  [compilation facts](docs/writing-a-query.md#compare-compilations) for command
+  arguments, working directories, extraction status and node membership.
+  Rebuild existing databases to query these facts.
+- Discard facts from failed compilations by default. Keep each command's
+  status and all successful results. Use [`create-db --allow-partial`](docs/writing-a-query.md#failed-compilations)
+  to inspect incomplete results.
+
 ## 0.1.0
 
 First public preview for C on Linux. Use the [Docker quickstart](README.md#quickstart-with-docker)

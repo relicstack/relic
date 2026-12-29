@@ -38,6 +38,9 @@ enum Command {
         /// Extract declarations only from this directory. You must give this option.
         #[arg(long)]
         project_root: PathBuf,
+        /// Keep partial facts from failed compilations. By default, keep only their command metadata.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Run a query on a database.
     Query {
@@ -100,6 +103,7 @@ fn main() -> anyhow::Result<()> {
             compile_commands,
             build,
             project_root,
+            allow_partial,
         } => relic_core::create_db(
             &cfg,
             &relic_core::CreateDbOpts {
@@ -110,6 +114,7 @@ fn main() -> anyhow::Result<()> {
                 compile_commands: compile_commands.as_deref(),
                 build: build.as_deref(),
                 project_root: Some(&project_root),
+                allow_partial,
             },
         )?,
         Command::Query {

@@ -99,6 +99,75 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Compare compilations
+
+Suppose a build compiles this file twice, with `-DFLAG=1` and `-DFLAG=0`.
+
+```c
+#if FLAG
+int first;
+#else
+int second;
+#endif
+```
+
+In schema 2, each distinct combination of source path, working directory
+and ordered arguments gets a compilation ID. Identical commands count once.
+For a compilation database, `relic-db.json` lists each source path once.
+Rebuild older databases to get the new facts.
+
+Use the same `unit` for the argument and the declaration site.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(flag:symbol, name:symbol)
+.output result
+
+result(flag, name) :-
+    compilations(unit, _, _, 1),
+    compilation_args(unit, _, flag),
+    match("-DFLAG=.*", flag),
+    compilation_nodes(unit, decl),
+    var_decls(decl, var, _),
+    variables(var, name, "Global", _, _).
+```
+
+The two rows are `-DFLAG=1  first` and `-DFLAG=0  second`. The final `1`
+in `compilations` selects commands that Clang processed successfully.
+
+Function and variable IDs can refer to the same entity across files.
+Use `compilation_nodes` with declaration IDs, statement IDs, expression
+IDs or preprocessor event IDs to restrict a join. An unchanged declaration
+can belong to multiple compilations. Relic stores consecutive IDs together
+in `compilation_node_ranges` and expands them when a query uses
+`compilation_nodes`.
+
+The database stores arguments supplied by Clang tooling. Check them for
+sensitive macro values and private paths before sharing a database.
+
+### Failed compilations
+
+By default, Relic discards the facts from a failed compilation and keeps
+its command metadata. If `-DFLAG=1` succeeds and `-DFLAG=0` fails, the
+database still contains `first`. Relic continues with the remaining commands.
+Use `compilations(unit, file, directory, 0)` to find failures.
+
+To inspect incomplete code, add `--allow-partial` when you create the database.
+
+```sh
+./target/release/relic create-db --compile-commands . --lang cpp --project-root . -o db --allow-partial
+```
+
+This keeps any facts Clang produced before the failure. The command still
+has `succeeded = 0`. Queries that omit the success check can include those
+facts. The `allow_partial` field in `relic-db.json` records this choice.
+
+With direct source files, a compilation failure returns a nonzero exit
+status after Relic writes the database, unless you use `--allow-partial`.
+With `--compile-commands` or `--build`, Relic warns about failed commands
+and finishes the database in either mode.
+
 ## When the result looks wrong
 
 - **No rows.** Check the exact input name, then inspect `calls` and

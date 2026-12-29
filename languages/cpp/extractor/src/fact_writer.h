@@ -14,6 +14,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 using namespace clang;
 
@@ -38,25 +39,112 @@ public:
     if (it != labels.end())
       return it->second;
     uint32_t new_id = next_id++;
-    labels[key] = new_id;
+    auto entry = labels.emplace(key, new_id).first;
+    if (staging)
+      new_labels.push_back(&entry->first);
     return new_id;
   }
 
-  // A fresh id for a one-off node (expression, statement, declaration site).
-  // Shares the counter with label(), so the two id kinds never collide.
-  uint32_t fresh_id() { return next_id++; }
+  uint32_t file_id(const std::filesystem::path &path) {
+    std::string filename = path.string();
+    uint32_t id = label("file:" + filename);
+    row(Rel::files, id, filename);
+    std::string folder = path.parent_path().string();
+    row(Rel::folders, label("folder:" + folder), folder);
+    return id;
+  }
 
-  // True the first time a given source file is extracted this run, false on any
-  // repeat. Lets the driver extract a file exactly once even if it is compiled
-  // twice (listed twice on the command line, or under several compile-database
-  // entries).
-  bool first_time_extracting(const std::string &main_file) { return extracted_mains.insert(main_file).second; }
+  void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args) {
+    compilation = next_id++;
+    main_file = file_id(path);
+    working_dir = directory;
+    events.clear();
+    nodes.clear();
+    for (size_t i = 0; i < args.size(); ++i)
+      row(Rel::compilation_args, compilation, i, fact_text(args[i]));
 
-  // True the first time a given declaration is extracted this run. A header is
-  // parsed once per file that includes it, and a second walk of the same
-  // declaration would re-mint every node id inside it. See decl_key for what
-  // makes two walks "the same".
-  bool first_time_extracting_decl(const std::string &key) { return extracted_decls.insert(key).second; }
+    // Keep the command, main file and arguments even on failure. Stage all
+    // subsequent rows until Clang returns, including preprocessor events.
+    staging = true;
+  }
+
+  void end_compilation(bool success, bool allow_partial) {
+    staging = false;
+    bool keep = success || allow_partial;
+    for (size_t i = 0; i < pending.size(); ++i) {
+      if (pending[i].empty())
+        continue;
+      if (keep) {
+        auto &out = file(kRelName[i]);
+        for (auto *line : pending[i])
+          out << *line << '\n';
+      } else {
+        for (auto *line : pending[i])
+          seen[i].erase(*line);
+      }
+      pending[i].clear();
+    }
+    if (!keep) {
+      // A later command must re-emit declarations first seen in this one.
+      for (auto *key : new_decls)
+        extracted_decls.erase(*key);
+      for (auto *key : new_labels)
+        labels.erase(*key);
+      nodes.clear();
+    }
+    new_decls.clear();
+    new_labels.clear();
+    row(Rel::compilations, compilation, main_file, fact_text(working_dir), success);
+    // A shared header can contribute thousands of nodes to every command.
+    // Store consecutive IDs as inclusive ranges. Preserve gaps for entity IDs.
+    auto &out = file("compilation_node_ranges");
+    for (size_t i = 0; i < nodes.size();) {
+      uint32_t first = nodes[i++], last = first;
+      while (i < nodes.size() && nodes[i] == last + 1)
+        last = nodes[i++];
+      out << compilation << '\t' << first << '\t' << last << '\n';
+    }
+  }
+
+  // Entity and type labels stay global. Each occurrence belongs to the
+  // command that produced it, even when two commands use the same path.
+  uint32_t fresh_id() {
+    uint32_t id = next_id++;
+    nodes.push_back(id);
+    return id;
+  }
+
+  // Reuse an identical event across commands, recording its membership once.
+  uint32_t event_id(const std::string &key) {
+    auto id = label(key);
+    if (events.insert(id).second)
+      nodes.push_back(id);
+    return id;
+  }
+
+  // Reuse a declaration subtree without losing its membership in later commands.
+  // Nested declarations contribute their nodes to the enclosing range too.
+  size_t node_count() const { return nodes.size(); }
+
+  bool reuse_decl(const std::string &key) {
+    auto [it, inserted] = extracted_decls.try_emplace(key);
+    if (inserted) {
+      new_decls.push_back(&it->first);
+      return false;
+    }
+    auto &decl = it->second;
+    if (decl.last_compilation != compilation) {
+      nodes.insert(nodes.end(), decl.ids.begin(), decl.ids.end());
+      decl.last_compilation = compilation;
+    }
+    return true;
+  }
+
+  void finish_decl(const std::string &key, size_t start) {
+    auto &decl = extracted_decls.at(key);
+    decl.last_compilation = compilation;
+    decl.ids.assign(nodes.begin() + start, nodes.end());
+  }
 
   // Dump the id high-water mark so a future incremental extraction can
   // continue from here instead of colliding with existing ids. The CLI folds
@@ -83,18 +171,60 @@ public:
     (write_one(cols), ...);
     std::string line = oss.str();
 
-    if (!seen[static_cast<size_t>(rel)].insert(line).second)
+    size_t index = static_cast<size_t>(rel);
+    auto [it, inserted] = seen[index].insert(std::move(line));
+    if (!inserted)
       return;
-    file(kRelName[static_cast<int>(rel)]) << line << '\n';
+    if (staging)
+      pending[index].push_back(&*it);
+    else
+      file(kRelName[index]) << *it << '\n';
   }
 
 private:
   // Rows already written, per relation, so duplicates are dropped.
   std::array<std::unordered_set<std::string>, static_cast<size_t>(Rel::count)> seen;
-  // Canonical paths of source files already extracted, for once-per-file dedup.
-  std::unordered_set<std::string> extracted_mains;
-  // Keys of declarations already extracted, for once-per-declaration dedup.
-  std::unordered_set<std::string> extracted_decls;
+  // Unordered containers preserve element addresses across rehashes. Only
+  // log new entries, so discarding a command cannot erase earlier facts.
+  bool staging = false;
+  std::array<std::vector<const std::string *>, static_cast<size_t>(Rel::count)> pending;
+  std::vector<const std::string *> new_labels;
+  std::vector<const std::string *> new_decls;
+
+  // Escape separators without combining different argv entries or lines.
+  static std::string fact_text(const std::string &text) {
+    std::string out;
+    for (char c : text) {
+      switch (c) {
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        out += c;
+      }
+    }
+    return out;
+  }
+
+  uint32_t compilation = 0;
+  uint32_t main_file = 0;
+  std::string working_dir;
+  std::unordered_set<uint32_t> events;
+  std::vector<uint32_t> nodes;
+  struct Declaration {
+    uint32_t last_compilation = 0;
+    std::vector<uint32_t> ids;
+  };
+  std::unordered_map<std::string, Declaration> extracted_decls;
 };
 
 // intern the file and write a `locations` row for `id` spanning begin..end.
@@ -108,18 +238,14 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, uint32_t id, So
   llvm::SmallString<256> path(b.getFilename());
   sm.getFileManager().makeAbsolutePath(path);
   auto normalized = std::filesystem::path(std::string(path)).lexically_normal();
-  std::string filename = normalized.string();
-  uint32_t file_id = writer.label("file:" + filename);
-  writer.row(Rel::files, file_id, filename);
-  std::string folder = normalized.parent_path().string();
-  writer.row(Rel::folders, writer.label("folder:" + folder), folder);
+  uint32_t file_id = writer.file_id(normalized);
   writer.row(Rel::locations, id, file_id, b.getLine(), b.getColumn(), e.isValid() ? e.getLine() : b.getLine(),
              e.isValid() ? e.getColumn() : b.getColumn());
 }
 
-// A stable id keyed on a source location (absolute path + line + col), so the same spot in a
-// header collapses to one id across translation units. 0 when the location has no file.
-inline uint32_t loc_key_id(FactWriter &writer, SourceManager &sm, const char *kind, SourceLocation loc) {
+// Key an event on its location and configuration-dependent fields.
+inline uint32_t loc_key_id(FactWriter &writer, SourceManager &sm, const char *kind, SourceLocation loc,
+                           const std::string &details = {}) {
   PresumedLoc pl = sm.getPresumedLoc(loc);
   if (pl.isInvalid())
     return 0;
@@ -127,5 +253,5 @@ inline uint32_t loc_key_id(FactWriter &writer, SourceManager &sm, const char *ki
   sm.getFileManager().makeAbsolutePath(path);
   std::string where = std::filesystem::path(std::string(path)).lexically_normal().string() + ":" +
                       std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
-  return writer.label(std::string(kind) + ":" + where);
+  return writer.event_id(std::string(kind) + ":" + where + "\t" + details);
 }
