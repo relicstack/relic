@@ -27,8 +27,8 @@ if [ "${RELIC_SKIP_BUILD:-0}" != 1 ]; then
 fi
 
 if [ ${#SRCS[@]} -eq 0 ]; then
-    python3 scripts/check_facts.py
-    python3 scripts/check_queries.py
+    python3 tests/check_facts.py
+    python3 tests/check_queries.py
     SRCS=("${DEFAULT_SRCS[@]}")
 fi
 

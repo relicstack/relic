@@ -1,0 +1,21 @@
+// Compile unit.c with -DFLAG=1 and -DFLAG=0. Each result should pair
+// the flag with the global declaration selected by that command.
+#include "schema/cpp.dl"
+
+.decl result(flag:symbol, name:symbol, taken:number, fallback:number)
+.output result
+
+result(flag, name, taken, fallback) :-
+    compilations(unit, _, _, 1),
+    // Both commands put -DFLAG at index 1, just after the compiler name.
+    compilation_args(unit, 1, flag),
+    // Use the declaration site because a variable can have several declarations.
+    compilation_nodes(unit, decl),
+    var_decls(decl, var, _),
+    variables(var, name, "Global", _, _),
+    // Keep both directives in this compilation. The #else row points
+    // back to its #if through opens_id, the fourth column.
+    compilation_nodes(unit, cond),
+    preproc_conds(cond, "if", "FLAG", _, taken),
+    compilation_nodes(unit, other),
+    preproc_conds(other, "else", "", cond, fallback).

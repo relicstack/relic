@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,8 @@ FIXTURES = ROOT / "tests/cpp"
 class FactTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Compile the top-level examples together. CompilationTests runs the
+        # subdirectories separately because some cases must fail to compile.
         sources = sorted(
             source
             for folder in ("extractor", "schema")
@@ -133,6 +136,16 @@ class CompilationTests(unittest.TestCase):
         self.db = self.root / "db"
         self.source = self.root / "unit.c"
 
+    def load_fixture(self, name):
+        # Preserve relative include paths. Copy only files so a read-only
+        # checkout still leaves the temporary project writable.
+        folder = FIXTURES / "extractor" / name
+        for source in folder.rglob("*"):
+            if source.is_file():
+                target = self.root / source.relative_to(folder)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+
     def relic(self, *args):
         return subprocess.run(
             [ROOT / "target/release/relic", *args], cwd=ROOT, timeout=60,
@@ -172,27 +185,7 @@ class CompilationTests(unittest.TestCase):
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
     def test_nested_conditionals(self):
-        self.source.write_text("""\
-#if 1
-#if 0
-#elif 0
-#else
-int inner;
-#endif
-#else
-int skipped;
-#endif
-#if 0
-#elif 0
-#elif 1
-int middle;
-#else
-int fallback;
-#endif
-#if 1
-#elif 1
-#endif
-""")
+        self.load_fixture("nested_conditionals")
         self.extract(self.command())
         self.assertCountEqual([name for _, name, *_ in self.rows("variables")], ["inner", "middle"])
         self.assertCountEqual(
@@ -227,16 +220,7 @@ int skipped;
 
     def test_partial_invalid_nested_ifdef(self):
         # Clang skips the invalid #ifdef but still enters its #else.
-        self.source.write_text("""\
-#if 1
-#ifdef 3
-#else
-int selected;
-#endif
-#else
-int skipped;
-#endif
-""")
+        self.load_fixture("invalid_ifdef")
         self.extract(self.command(), allow_partial=True)
         self.assertEqual([status for *_, status in self.rows("compilations")], ["0"])
         self.assertEqual([name for _, name, *_ in self.rows("variables")], ["selected"])
@@ -247,27 +231,7 @@ int skipped;
         )
 
     def test_macro_conditionals(self):
-        self.source.write_text("""\
-#define FEATURE 0
-#ifdef FEATURE
-int defined;
-#else
-int missing;
-#endif
-#ifndef FEATURE
-int absent;
-#else
-int present;
-#endif
-#if 0
-#elifndef FEATURE
-int disabled;
-#elifdef FEATURE
-int enabled;
-#else
-int fallback;
-#endif
-""")
+        self.load_fixture("macro_conditionals")
         self.extract(self.command("-std=c23"))
         self.assertCountEqual([name for _, name, *_ in self.rows("variables")],
                               ["defined", "present", "enabled"])
@@ -282,13 +246,7 @@ int fallback;
         )
 
     def test_flag_variants(self):
-        self.source.write_text("""\
-#if FLAG
-int first;
-#else
-int second;
-#endif
-""")
+        self.load_fixture("flag_variants")
         enabled = self.command("-DFLAG=1")
         self.extract(enabled, enabled, self.command("-DFLAG=0"))
         commands = self.rows("compilations")
@@ -299,21 +257,6 @@ int second;
                               if kind == "if"}), 2)
 
         query = self.root / "variants.dl"
-        query.write_text("""\
-#include "schema/cpp.dl"
-.decl result(flag:symbol, name:symbol, taken:number, fallback:number)
-.output result
-result(flag, name, taken, fallback) :-
-    compilations(unit, _, _, 1),
-    compilation_args(unit, 1, flag),
-    compilation_nodes(unit, decl),
-    var_decls(decl, var, _),
-    variables(var, name, "Global", _, _),
-    compilation_nodes(unit, cond),
-    preproc_conds(cond, "if", "FLAG", _, taken),
-    compilation_nodes(unit, other),
-    preproc_conds(other, "else", "", cond, fallback).
-""")
         output = self.relic("query", query, "--db", self.db, "--format", "json")
         self.assertCountEqual(json.loads(output)["result"], [
             dict(flag="-DFLAG=1", name="first", taken=1, fallback=0),
@@ -321,12 +264,7 @@ result(flag, name, taken, fallback) :-
         ])
 
     def test_shared_and_variant_declarations(self):
-        (self.root / "api.h").write_text("""\
-/// A shared definition.
-static inline int stable(void) { return 7; }
-static inline int variant(void) { return FLAG; }
-""")
-        self.source.write_text('#include "api.h"\nint f(void) { return FLAG; }\nint common;\n')
+        self.load_fixture("shared_declarations")
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         functions = {fid: name for fid, name, *_ in self.rows("functions")}
         self.assertCountEqual(functions.values(), ["stable", "variant", "f"])
@@ -348,20 +286,7 @@ static inline int variant(void) { return FLAG; }
             )
 
     def test_failed_variant_isolated_in_either_order(self):
-        (self.root / "shared.h").write_text("""\
-#define INIT 42
-static inline int shared(void) { return INIT; }
-""")
-        (self.root / "broken.h").write_text("#define FAILED 1\nint partial = FAILED;\n")
-        self.source.write_text("""\
-#include "shared.h"
-#if BROKEN
-#include "broken.h"
-#include "missing.h"
-#else
-int valid = INIT;
-#endif
-""")
+        self.load_fixture("failed_variant")
         good, bad = self.command("-DBROKEN=0"), self.command("-DBROKEN=1")
         self.extract(good)
         # When success comes first, its rows and ids must survive unchanged.
@@ -404,14 +329,14 @@ int valid = INIT;
                                              expected, name)
 
     def test_failed_command_only(self):
-        self.source.write_text('#define X 3\nint partial = X;\n#include "missing.h"\n')
+        self.load_fixture("failed_command")
         self.extract(self.command())
         self.assertEqual(self.rows("compilations")[0][-1], "0")
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if p.stat().st_size},
                          {"compilations", "compilation_args", "files", "folders"})
 
     def test_missing_working_directory_between_successes(self):
-        self.source.write_text("int shared;\nint x = VALUE;\n")
+        self.load_fixture("missing_directory")
         self.extract(self.command("-DVALUE=1"),
                      self.command("-DVALUE=2", directory=self.root / "missing"),
                      self.command("-DVALUE=3"))
@@ -423,9 +348,8 @@ int valid = INIT;
                          {commands[0][0], commands[2][0]})
 
     def test_direct_sources_continue_after_failure(self):
-        self.source.write_text('int partial;\n#include "missing.h"\n')
+        self.load_fixture("direct_sources")
         other = self.root / "other.c"
-        other.write_text("int valid;\n")
         args = ["create-db", self.source, other, "--lang", "cpp",
                 "--project-root", self.root, "-o", self.db]
         with self.assertRaises(subprocess.CalledProcessError) as failure:
@@ -440,12 +364,9 @@ int valid = INIT;
         self.assertEqual([ok for *_, ok in self.rows("compilations")], ["0", "1"])
 
     def test_working_directory_and_failed_command(self):
-        self.source.write_text('#include "config.h"\n')
+        self.load_fixture("working_directories")
+        (self.root / "missing").mkdir()
         dirs = [self.root / name for name in ("left", "missing", "right")]
-        for directory in dirs:
-            directory.mkdir()
-            if directory.name != "missing":
-                (directory / "config.h").write_text(f"int {directory.name};\n")
         self.extract(*(self.command("-I.", directory=directory) for directory in dirs))
         self.assertCountEqual(
             [(Path(directory).name, ok) for _, _, directory, ok in self.rows("compilations")],
@@ -454,18 +375,7 @@ int valid = INIT;
         self.assertCountEqual([name for _, name, *_ in self.rows("variables")], ["left", "right"])
 
     def test_header_dependencies_and_preprocessor_events(self):
-        (self.root / "shared.h").write_text("""\
-#define ID(x) (x)
-#define BASE 7
-enum { K = FLAG };
-typedef WORD word;
-static const int c = FLAG;
-static inline int value(void) { return K; }
-static inline int size(void) { return sizeof(word); }
-static inline int constant(void) { return c; }
-static inline int expanded(void) { return ID(FLAG) + BASE; }
-""")
-        self.source.write_text('#include "shared.h"\n')
+        self.load_fixture("header_dependencies")
         self.extract(self.command("-DFLAG=0", "-DWORD=char"),
                      self.command("-DFLAG=1", "-DWORD=int"))
         names = {fid: name for fid, name, *_ in self.rows("functions")}
@@ -488,40 +398,29 @@ static inline int expanded(void) { return ID(FLAG) + BASE; }
             )
 
     def test_equal_branches_keep_source_lines(self):
-        self.source.write_text("""\
-int f(void) {
-#if FLAG
-    return 3;
-#else
-    return 3;
-#endif
-}
-""")
+        self.load_fixture("equal_branches")
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         lines = {node: line for node, _, line, *_ in self.rows("locations")}
         self.assertCountEqual([lines[expr] for expr, _ in self.rows("returns")], ["3", "5"])
 
     def test_compiled_and_included_source(self):
-        self.source.write_text('int g(void); int f(void) { return g(); }\n')
+        self.load_fixture("included_source")
         wrapper = self.root / "wrapper.c"
-        wrapper.write_text('#include "unit.c"\n')
         self.relic("create-db", wrapper, self.source, "--lang", "cpp",
                    "--project-root", self.root, "-o", self.db)
         (call, *_), = self.rows("calls")
         self.assertEqual(sum(node == call for _, node in self.membership()), 2)
 
     def test_equivalent_commands_share_occurrences(self):
-        self.source.write_text('int g(void); int f(void) { return g(); }\n')
+        self.load_fixture("equivalent_commands")
         self.extract(self.command("-fPIC"), self.command("-fno-pic"))
         self.assertEqual(len(self.rows("compilations")), 2)
         (call, *_), = self.rows("calls")
         self.assertEqual(sum(node == call for _, node in self.membership()), 2)
 
     def test_header_resolves_file_local_callees(self):
-        (self.root / "api.h").write_text('static inline int f(void) { return cb(); }\n')
+        self.load_fixture("local_callees")
         other = self.root / "other.c"
-        for source in [self.source, other]:
-            source.write_text('static int cb(void) { return 1; }\n#include "api.h"\n')
         self.relic("create-db", self.source, other, "--lang", "cpp",
                    "--project-root", self.root, "-o", self.db)
         self.assertEqual(len({target for _, _, target, _ in self.rows("calls")}), 2)
@@ -532,13 +431,7 @@ int f(void) {
                                 for decl, fid, _ in self.rows("func_decls")))
 
     def test_noreturn_changes_control_flow(self):
-        self.source.write_text("""\
-#if FLAG
-_Noreturn
-#endif
-void die(void);
-int f(int x) { if (x) die(); return 1; }
-""")
+        self.load_fixture("noreturn")
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         calls = {call for call, *_ in self.rows("calls")}
         self.assertEqual(len(calls), 2)
@@ -553,18 +446,7 @@ int f(int x) { if (x) die(); return 1; }
                 self.assertEqual(pred in nodes, succ in nodes)
 
     def test_variant_field_order_and_sites(self):
-        self.source.write_text("""\
-struct S {
-#if FLAG
-    int a, b;
-    int x;
-#else
-    int b, a;
-    int x;
-#endif
-};
-struct S s = {1};
-""")
+        self.load_fixture("field_order")
         self.extract(self.command("-DFLAG=0"), self.command("-DFLAG=1"))
         names = {field: name for field, name, *_ in self.rows("fields")}
         self.assertCountEqual([line for field, _, line, *_ in self.rows("locations")
@@ -577,7 +459,7 @@ struct S s = {1};
                               if agg in nodes], ["a" if arg == "-DFLAG=1" else "b"])
 
     def test_duplicate_direct_source(self):
-        self.source.write_text("int x;\n")
+        self.load_fixture("duplicate_source")
         self.extract()
         self.assertEqual(len(self.rows("compilations")), 1)
         self.assertEqual(len(self.rows("var_decls")), 1)
