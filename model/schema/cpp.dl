@@ -124,7 +124,8 @@ compilation_nodes(unit, node) :-
     node = as(range(lo, hi + 1), Id).
 
 // functions(func_id, name, kind, is_variadic): a function entity, keyed by a
-// stable id (its USR).
+// stable id. For internal linkage the key includes the physical source
+// path so static helpers in left/io.c and right/io.c stay separate.
 //   e.g. `int main() {...}` -> (id, "main", "Function", 0)
 //   kind: Function | Method | Constructor | Destructor
 //   is_variadic: 1 for a variadic function, 0 otherwise
@@ -204,7 +205,8 @@ compilation_nodes(unit, node) :-
 .input func_prototypes
 
 // func_params(param_id, type_id, func_id, index): a parameter of `func_id`, at position
-// `index`, of type `type_id`.
+// `index`, of type `type_id`. Each function and index share one parameter
+// ID across files, even when two prototypes use different names.
 //   e.g. `void run(char *cmd)` -> cmd is (id, <id of "char *">, run, 0)
 // joins:
 //   param_id : join get_location(param_id, ...) for its source spans or

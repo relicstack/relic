@@ -118,28 +118,6 @@ inline const char *stmt_kind(const Stmt *s) {
   return s->getStmtClassName();
 }
 
-// Return the same Decl for a parameter no matter which declaration or definition
-// of its function it appears in. This will lead to consistent USRs for parameters
-// across translation units, and consistent node ids for parameters across
-// declarations of the same function.
-inline const Decl *canonical_param(const ParmVarDecl *p) {
-  // Not every parameter belongs to a function: `void (*fp)(int x);` declares
-  // one inside a type, with no function to canonicalize against.
-  const auto *fd = dyn_cast_or_null<FunctionDecl>(p->getDeclContext());
-  if (!fd)
-    return p;
-  // The first declaration is the one that minted the USR, so it is the canonical
-  // one. This returns the same whether decl asks or def asks.
-  const FunctionDecl *first = fd->getCanonicalDecl();
-  // Get the parameter index.
-  unsigned i = p->getFunctionScopeIndex();
-  // Account for C allowing fewer parameters in a declaration than the
-  // definition has.
-  if (!first || i >= first->getNumParams())
-    return p;
-  return first->getParamDecl(i);
-}
-
 // Operator-specific kind name for a binary operator, so exprs distinguishes
 // `a + b` from `a - b` (Clang keeps them as one BinaryOperator class, split
 // only by opcode). Covers plain, compound-assign, and `=`.

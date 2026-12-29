@@ -68,8 +68,11 @@ from a single counter that starts at 1.
   for declarations, `type:` for types, `file:` for files and `folder:` for
   directories.
 - [FactVisitor](../../languages/cpp/extractor/src/fact_visitor.h) matches
-  parameters by position on the canonical function declaration. If an
-  unnamed parameter has no USR, `param:` combines the function ID and index.
+  parameters by function ID and position. The prototype `int twice(int);`
+  and the definition `int twice(int n) { ... }` share a parameter ID even
+  when they occur in separate files. Use `param_decls` for each written name.
+  For static functions, the key includes the physical file of the definition
+  so helpers in `left/io.c` and `right/io.c` keep separate IDs.
 - `fresh_id()` allocates a new number. The visitor remembers the number for
   each syntax node, so a second visit to the same node gets the same ID.
   Two occurrences of `n` still have distinct expression IDs.
