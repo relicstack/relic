@@ -307,15 +307,16 @@ compilation_nodes(unit, node) :-
 .decl exprs(expr_id:Id, kind:symbol, enc_func_id:Id)
 .input exprs
 
-// expr_child(parent_id, child_id, index, enc_func_id): expression `parent` has `child` as its
-// immediate sub-expression at operand position `index` (0-based, in AST order -
-// e.g. the left operand of a binary op is 0, the right is 1).
+// expr_child(parent_id, child_id, index, enc_func_id): an expression's immediate
+// child at position `index` (0-based, in AST order).
 //   e.g. `a - b` -> (<a-b>, <a>, 0), (<a-b>, <b>, 1)
+//        `({ x; })` -> (<StmtExpr>, <CompoundStmt>, 0) in GNU C
 // joins:
 //   parent_id   : join exprs(parent_id, ...) / get_location for the parent
 //                 expression
-//   child_id    : join exprs(child_id, ...) / get_location / expr_text for the
-//                 child expression
+//   child_id    : join exprs(child_id, ...) for a child expression, or
+//                 stmts(child_id, "CompoundStmt", ...) for a StmtExpr body.
+//                 Follow stmt_child from the block to its statements.
 //   enc_func_id : join functions(enc_func_id, ...) for the enclosing function
 .decl expr_child(parent_id:Id, child_id:Id, index:number, enc_func_id:Id)
 .input expr_child

@@ -186,6 +186,23 @@ class CompilationTests(unittest.TestCase):
         return [(lines[node], kind, lines[opener], int(taken))
                 for node, kind, _, opener, taken in self.rows("preproc_conds")]
 
+    def test_statement_expression_bodies(self):
+        self.load_fixture("statement_expression")
+        self.extract(self.command("-std=gnu11"))
+        expressions = {node: fn for node, kind, fn in self.rows("exprs") if kind == "StmtExpr"}
+        blocks = {node: fn for node, kind, fn in self.rows("stmts") if kind == "CompoundStmt"}
+        starts = {node: (int(line), int(col)) for node, _, line, col, *_ in self.rows("locations")}
+        self.assertEqual(len(expressions), 5)
+        edges = [row for row in self.rows("expr_child") if row[0] in expressions]
+        self.assertCountEqual([row[0] for row in edges], list(expressions))
+        for expr, block, index, fn in edges:
+            self.assertEqual(index, "0")
+            self.assertEqual(fn, expressions[expr])
+            self.assertEqual(fn, blocks[block])
+            # In each fixture expression the opening brace immediately follows '('.
+            line, col = starts[expr]
+            self.assertEqual(starts[block], (line, col + 1))
+
     def test_nested_conditionals(self):
         self.load_fixture("nested_conditionals")
         self.extract(self.command())
