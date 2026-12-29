@@ -7,10 +7,28 @@
 .decl files(file_id:Id, name:symbol)
 .input files
 
-// The absolute parent directory of a file in files. Files in the same
-// directory contribute one shared folder row.
+// Absolute directory paths. Files in the same directory share a folder
+// ID. Include the ancestors up to the project root. For external files
+// keep only the immediate directory.
 .decl folders(folder_id:Id, name:symbol)
 .input folders
+
+// file_folders(file_id, folder_id): the directory containing a file.
+//   e.g. `src/net/core.c` -> (<core.c>, <net>)
+// joins:
+//   file_id   : join files for the file path
+//   folder_id : join folders for the directory path or folder_parents
+//               to move one level up
+.decl file_folders(file_id:Id, folder_id:Id)
+.input file_folders
+
+// folder_parents(folder_id, parent_id): one step toward the project root.
+//   e.g. `src/net/core.c` -> (<net>, <src>), (<src>, <project root>)
+//   The project root has no parent row.
+// joins:
+//   folder_id, parent_id : join folders for both paths
+.decl folder_parents(folder_id:Id, parent_id:Id)
+.input folder_parents
 
 // The location of an element: a span from (beginLine, beginColumn) to
 // (endLine, endColumn) within `file`. Lines and byte columns start at 1.
