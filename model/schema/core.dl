@@ -13,6 +13,8 @@
 .input folders
 
 // The location of an element: a span from (beginLine, beginColumn) to
-// (endLine, endColumn) within `file`.
+// (endLine, endColumn) within `file`. Lines and byte columns start at 1.
+// Both ends are inclusive. In `int x = 123;` the literal spans columns 9
+// through 11. Macro expansions use the invocation in the source file.
 .decl locations(node_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
 .input locations

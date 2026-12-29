@@ -223,6 +223,28 @@ class CompilationTests(unittest.TestCase):
         self.assertCountEqual([(index, pos, flag, text[value]) for _, value, index, pos, flag in self.rows("element_inits")
                                if pos == "1"], [("4", "1", "0", "8"), ("4", "1", "0", "9")])
 
+    def test_inclusive_source_spans(self):
+        self.load_fixture("source_spans")
+        self.extract()
+        spans = {node: tuple(map(int, coords)) for node, _, *coords in self.rows("locations")}
+        self.assertCountEqual([spans[node] for node, kind, _ in self.rows("exprs")
+                               if kind in {"IntegerLiteral", "StringLiteral"}], [
+            (4, 9, 4, 11), (5, 9, 5, 14), (6, 9, 6, 15), (7, 14, 8, 2), (9, 11, 9, 16),
+        ])
+        self.assertCountEqual([spans[node] for node, *_ in self.rows("comments")],
+                              [(4, 14, 4, 18), (5, 17, 5, 22), (10, 1, 11, 11)])
+        self.assertCountEqual([spans[node] for node, *_ in self.rows("macros")],
+                              [(1, 1, 1, 18), (2, 1, 2, 17), (3, 1, 3, 13)])
+
+    def test_line_directive_spans(self):
+        for name, end in [("unit.c", (3, 1)), ("other.c", (1, 1))]:
+            with self.subTest(name=name):
+                self.source.write_text('int f(void) {\n#line 2 "' + name + '"\n  return 1;\n}\n')
+                self.extract(self.command())
+                func, = [node for node, *_ in self.rows("functions")]
+                self.assertEqual([tuple(map(int, coords)) for node, _, *coords in self.rows("locations")
+                                  if node == func], [(1, 1, *end)])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
@@ -248,7 +270,7 @@ class CompilationTests(unittest.TestCase):
         grid, = [roots[vid] for vid, name, *_ in self.rows("variables") if name == "grid"]
         row, = [child for parent, child, *_ in self.rows("element_inits") if parent == grid]
         self.assertEqual(spans[grid], (6, 18, 6, 36))  # { [1][0] = 10, 11 }
-        self.assertEqual(spans[row], (6, 23, 6, 29))   # [0] = 10, ending at the start of 10
+        self.assertEqual(spans[row], (6, 23, 6, 30))   # [0] = 10, through the last digit
         for agg, expected in [(root, [("obj", "0", "1"), ("items", "1", "1"), ("tail", "2", "0")]),
                               (obj, [("a", "0", "1"), ("b", "1", "0")])]:
             self.assertCountEqual([(fields[fid], pos, flag) for parent, _, fid, pos, flag in rows
