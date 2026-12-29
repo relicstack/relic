@@ -17,6 +17,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <set>
@@ -188,6 +189,8 @@ public:
     // distinguishable even though they share one func_id.
     uint32_t decl_id = node_id(fd);
     writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    if (auto *alias = function_alias(fd))
+      writer.row(Rel::func_decl_typedefs, decl_id, emit_alias(alias));
     // In C17, `int f(void); int f();` gives the second declaration
     // the first one's prototype. Its empty parentheses alone say nothing
     // about the number of parameters.
@@ -361,6 +364,56 @@ public:
     emit_location(assert_id, sad);
 
     return true;
+  }
+
+  // Handler run; uses a typedef for the whole function. In Count run(int),
+  // only the return type is a typedef. Stop at the function signature.
+  const TypedefNameDecl *function_alias(const FunctionDecl *fd) {
+    auto *info = fd->getTypeSourceInfo();
+    if (!info)
+      return nullptr;
+    auto loc = info->getTypeLoc();
+    if (auto alias = loc.getAsAdjusted<TypedefTypeLoc>())
+      return alias.getTypePtr()->getDecl();
+
+    // In Task stop __attribute__((noreturn)), Clang can replace the
+    // typedef with a function type located entirely on the Task token.
+    // Recover it only for a single file-scope name with a matching
+    // signature. A lookup outside a block cannot resolve local shadowing.
+    auto signature = loc.getAsAdjusted<FunctionTypeLoc>();
+    if (ctx.getLangOpts().CPlusPlus || !fd->getLexicalDeclContext()->isTranslationUnit() || !signature ||
+        signature.getBeginLoc().isInvalid() || signature.getBeginLoc() != signature.getEndLoc())
+      return nullptr;
+    auto &sm = ctx.getSourceManager();
+    Token token;
+    if (Lexer::getRawToken(sm.getSpellingLoc(signature.getBeginLoc()), token, sm, ctx.getLangOpts()) ||
+        !token.is(tok::raw_identifier))
+      return nullptr;
+    // The function can inherit a prototype from an earlier declaration.
+    // Compare the written signature without the added calling attributes.
+    const auto *fn = signature.getTypePtr();
+    auto *name = &ctx.Idents.get(token.getRawIdentifier());
+    for (auto *decl : ctx.getTranslationUnitDecl()->lookup(name)) {
+      auto *alias = dyn_cast<TypedefNameDecl>(decl);
+      // Lookup returns the last declaration, even if a repeated typedef
+      // comes after this function. Find the one visible at its name.
+      while (alias && !sm.isBeforeInTranslationUnit(alias->getLocation(), fd->getLocation()))
+        alias = alias->getPreviousDecl();
+      if (!alias)
+        continue;
+      auto *base = alias->getUnderlyingType()->getAs<FunctionType>();
+      if (!base || !ctx.hasSameType(base->getReturnType(), fn->getReturnType()))
+        continue;
+      auto *a = dyn_cast<FunctionProtoType>(base);
+      auto *b = dyn_cast<FunctionProtoType>(fn);
+      if (!a || !b)
+        return a == b ? alias : nullptr;
+      if (a->isVariadic() == b->isVariadic() && a->getNumParams() == b->getNumParams() &&
+          std::equal(a->param_type_begin(), a->param_type_end(), b->param_type_begin(),
+                     [&](QualType x, QualType y) { return ctx.hasSameType(x, y); }))
+        return alias;
+    }
+    return nullptr;
   }
 
   // In `typedef Count Size;`, keep Count as the immediate base even
@@ -1686,6 +1739,9 @@ private:
 
     bool VisitDecl(const Decl *decl) override {
       add_span(decl->getSourceRange());
+      if (auto *fd = dyn_cast<FunctionDecl>(decl))
+        if (auto *alias = visitor.function_alias(fd))
+          sites.AddInteger(visitor.alias_id(alias));
       // A macro can rename a prototype parameter without changing its type.
       if (auto *param = dyn_cast<ParmVarDecl>(decl))
         sites.AddString(param->getName());

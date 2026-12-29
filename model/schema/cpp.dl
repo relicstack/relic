@@ -110,6 +110,20 @@ compilation_nodes(unit, node) :-
 .decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
 .input func_decls
 
+// func_decl_typedefs(decl_id, alias_id): the typedef used to declare a
+// function. A typedef for just the return type or a parameter has no row.
+//   e.g. `typedef int Handler(int); Handler run;` -> (<run>, <Handler>)
+//   A later definition written as `int run(int x) { return x; }` has
+//   its own declaration ID and does not inherit this binding.
+//   When a function attribute replaces the written alias in the AST,
+//   lookup is limited to file scope to avoid guessing which local name applies.
+// joins:
+//   decl_id  : join func_decls(decl_id, func_id, _) for the function
+//   alias_id : join typedefs(alias_id, name, _, base_id) for the name
+//              at this site and the next alias in the chain
+.decl func_decl_typedefs(decl_id:Id, alias_id:Id)
+.input func_decl_typedefs
+
 // func_prototypes(decl_id, kind): the prototype available at a function
 // declaration or definition. In C17, `int f();` leaves the parameters
 // unspecified. In C23 and C++, it declares a function with no parameters.
