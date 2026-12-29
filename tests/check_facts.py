@@ -1948,6 +1948,22 @@ int data __attribute__((section("key=value")));
         self.assertEqual((pos, label), ("1", "introduced"))
         self.assertIn([attr, pos, "introduced /* since */ = 10.10"], self.rows("attribute_args"))
 
+    def test_expression_owners_in_range_loop(self):
+        self.source.write_text("""\
+int total(int (&values)[3]) {
+    int sum = 0;
+    for (int x : values)
+        sum += x;
+    return sum;
+}
+""")
+        self.extract(self.command("-x", "c++", "-std=c++17"))
+        names = {v: n for v, n, *_ in self.rows("variables")}
+        sites = {s: names[v] for s, v, _ in self.rows("var_decls")}
+        roots = self.rows("expr_owners")
+        self.assertEqual([sites[d] for _, d, role in roots if role == "Initializer"], ["sum"])
+        self.assertTrue({e for e, _, _ in roots} <= {e for e, *_ in self.rows("exprs")})
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

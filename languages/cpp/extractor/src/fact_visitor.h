@@ -368,7 +368,10 @@ public:
       Expr *root = vrd->getInit();
       if (auto *list = dyn_cast<InitListExpr>(root); list && list->getSyntacticForm())
         root = list->getSyntacticForm();
-      expression_owner(decl_id, root, "Initializer");
+      // In for (int x : values), Clang visits values and skips the
+      // implicit initializer of x. It has no exprs row to join here.
+      if (!vrd->isCXXForRangeDecl())
+        expression_owner(decl_id, root, "Initializer");
       Expr *init = vrd->getInit()->IgnoreImpCasts();
       // Use the written list ID shared by field_inits and element_inits.
       init = written_initializer(init, vrd->getType());
