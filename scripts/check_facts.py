@@ -163,6 +163,124 @@ class CompilationTests(unittest.TestCase):
             for node in range(int(first), int(last) + 1):
                 yield unit, str(node)
 
+    def conditional_rows(self):
+        # Use source lines to show which #if each directive belongs to.
+        # An opening line of 0 means there is no opening fact to join.
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        lines["0"] = 0
+        return [(lines[node], kind, lines[opener], int(taken))
+                for node, kind, _, opener, taken in self.rows("preproc_conds")]
+
+    def test_nested_conditionals(self):
+        self.source.write_text("""\
+#if 1
+#if 0
+#elif 0
+#else
+int inner;
+#endif
+#else
+int skipped;
+#endif
+#if 0
+#elif 0
+#elif 1
+int middle;
+#else
+int fallback;
+#endif
+#if 1
+#elif 1
+#endif
+""")
+        self.extract(self.command())
+        self.assertCountEqual([name for _, name, *_ in self.rows("variables")], ["inner", "middle"])
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [
+                (1, "if", 0, 1),
+                (2, "if", 0, 0), (3, "elif", 2, 0), (4, "else", 2, 1), (6, "endif", 2, -1),
+                (7, "else", 1, 0), (9, "endif", 1, -1),
+                (10, "if", 0, 0), (11, "elif", 10, 0), (12, "elif", 10, 1),
+                (14, "else", 10, 0), (16, "endif", 10, -1),
+                (17, "if", 0, 1), (18, "elif", 17, -1), (19, "endif", 17, -1),
+            ],
+        )
+
+    def test_filtered_endif_closes_inner_block(self):
+        # Only the inner #endif falls outside the project root.
+        self.source.write_text(f"""\
+#if 1
+#if 1
+#line 1 "{self.root.parent}/generated.c"
+#endif
+#line 6 "{self.source}"
+#else
+int skipped;
+#endif
+""")
+        self.extract(self.command())
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [(1, "if", 0, 1), (2, "if", 0, 1), (6, "else", 1, 0), (8, "endif", 1, -1)],
+        )
+
+    def test_partial_invalid_nested_ifdef(self):
+        # Clang skips the invalid #ifdef but still enters its #else.
+        self.source.write_text("""\
+#if 1
+#ifdef 3
+#else
+int selected;
+#endif
+#else
+int skipped;
+#endif
+""")
+        self.extract(self.command(), allow_partial=True)
+        self.assertEqual([status for *_, status in self.rows("compilations")], ["0"])
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["selected"])
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [(1, "if", 0, 1), (3, "else", 0, 1), (5, "endif", 0, -1),
+             (6, "else", 1, 0), (8, "endif", 1, -1)],
+        )
+
+    def test_macro_conditionals(self):
+        self.source.write_text("""\
+#define FEATURE 0
+#ifdef FEATURE
+int defined;
+#else
+int missing;
+#endif
+#ifndef FEATURE
+int absent;
+#else
+int present;
+#endif
+#if 0
+#elifndef FEATURE
+int disabled;
+#elifdef FEATURE
+int enabled;
+#else
+int fallback;
+#endif
+""")
+        self.extract(self.command("-std=c23"))
+        self.assertCountEqual([name for _, name, *_ in self.rows("variables")],
+                              ["defined", "present", "enabled"])
+        self.assertCountEqual(
+            self.conditional_rows(),
+            [
+                (2, "ifdef", 0, 1), (4, "else", 2, 0), (6, "endif", 2, -1),
+                (7, "ifndef", 0, 0), (9, "else", 7, 1), (11, "endif", 7, -1),
+                (12, "if", 0, 0), (13, "elifndef", 12, 0), (15, "elifdef", 12, 1),
+                (17, "else", 12, 0), (19, "endif", 12, -1),
+            ],
+        )
+
     def test_flag_variants(self):
         self.source.write_text("""\
 #if FLAG
@@ -183,21 +301,23 @@ int second;
         query = self.root / "variants.dl"
         query.write_text("""\
 #include "schema/cpp.dl"
-.decl result(flag:symbol, name:symbol, taken:number)
+.decl result(flag:symbol, name:symbol, taken:number, fallback:number)
 .output result
-result(flag, name, taken) :-
+result(flag, name, taken, fallback) :-
     compilations(unit, _, _, 1),
     compilation_args(unit, 1, flag),
     compilation_nodes(unit, decl),
     var_decls(decl, var, _),
     variables(var, name, "Global", _, _),
     compilation_nodes(unit, cond),
-    preproc_conds(cond, "if", "FLAG", _, taken).
+    preproc_conds(cond, "if", "FLAG", _, taken),
+    compilation_nodes(unit, other),
+    preproc_conds(other, "else", "", cond, fallback).
 """)
         output = self.relic("query", query, "--db", self.db, "--format", "json")
         self.assertCountEqual(json.loads(output)["result"], [
-            dict(flag="-DFLAG=1", name="first", taken=1),
-            dict(flag="-DFLAG=0", name="second", taken=0),
+            dict(flag="-DFLAG=1", name="first", taken=1, fallback=0),
+            dict(flag="-DFLAG=0", name="second", taken=0, fallback=1),
         ])
 
     def test_shared_and_variant_declarations(self):
