@@ -952,6 +952,74 @@ int read(struct S *p) {return GET(p, NAME);}
                                if kind == "MemberExpr" or (kind == "ImplicitCastExpr" and f == "0")],
                               [("MemberExpr", "GET"), ("ImplicitCastExpr", "ADD")])
 
+    def test_macro_effects(self):
+        self.load_fixture("macro_effects")
+        self.extract()
+        query = self.root / "effects.dl"
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["var"], r["name"], r["uses"]) for r in json.loads(output)["result"]],
+                              [("add", "LIMIT", 1), ("both", "LIMIT", 2),
+                               ("nested", "COUNT", 1), ("nested", "LIMIT", 1),
+                               ("op", "PLUS", 1), ("size", "WORD", 1),
+                               ("cast", "WORD", 1), ("inside", "LIMIT", 1),
+                               ("cast_sum", "WORD", 1), ("size_sum", "WORD", 1)])
+
+    def test_macro_effects_do_not_reach_siblings(self):
+        self.source.write_text("#define LIMIT 8\nint a = (1 + 2) * (3 + LIMIT);\n")
+        self.extract()
+        query = self.root / "affected.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(text:symbol)
+.output result
+result(t) :- macro_affected(e, _), expr_text(e, t, _).
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([row["text"] for row in json.loads(output)["result"]],
+                              ["LIMIT", "3 + LIMIT", "(3 + LIMIT)", "(1 + 2) * (3 + LIMIT)"])
+
+    def test_macro_effects_inside_types(self):
+        self.load_fixture("macro_effects")
+        self.source.write_text("""\
+#define N 8
+#define Q const
+#define WORD int
+int a = sizeof(int[N]);
+int b = (Q int)3;
+int c = (WORD){3};
+int d = __builtin_types_compatible_p(WORD, int);
+int e = _Generic(1, WORD: 1, default: 0);
+int f = sizeof(int (*)(WORD));
+int unaffected = sizeof(int);
+""")
+        self.extract()
+        output = self.relic("query", self.root / "effects.dl", "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["var"], r["name"]) for r in json.loads(output)["result"]],
+                              [("a", "N"), ("b", "Q"), ("c", "WORD"), ("d", "WORD"),
+                               ("e", "WORD"), ("f", "WORD")])
+
+    def test_macro_effects_in_block_and_vector(self):
+        self.source.write_text("""\
+#define LIMIT 8
+int f(void) { return 1 + (int)({ int x = LIMIT; x; }); }
+typedef int I4 __attribute__((vector_size(16)));
+typedef float F4 __attribute__((vector_size(16)));
+#define VEC F4
+F4 g(I4 v) { return __builtin_convertvector(v, VEC); }
+int h(void) { return sizeof(({ int x = LIMIT; x; })); }
+""")
+        self.extract()
+        query = self.root / "affected.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(kind:symbol, name:symbol)
+.output result
+result(k, name) :- macro_affected(e, u), exprs(e, k, _), macro_uses(u, name, _, _).
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["kind"], r["name"]) for r in json.loads(output)["result"]],
+                              [("IntegerLiteral", "LIMIT"), ("ConvertVectorExpr", "VEC")])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

@@ -1007,6 +1007,31 @@ compilation_nodes(unit, node) :-
 .decl macro_generated_by(node_id:Id, use_id:Id)
 .input macro_generated_by
 
+// expr_macro_tokens(expr_id, use_id): expansions at the ends of an
+// expression or inside casts, compound literals, type traits, offsetof,
+// va_arg, vector conversions and _Generic. A type has no expr_child edge, so sizeof(T)
+// needs a direct link to the invocation of T.
+// joins:
+//   expr_id : join exprs for the expression
+//   use_id  : join macro_uses for the invocation
+.decl expr_macro_tokens(expr_id:Id, use_id:Id)
+.input expr_macro_tokens
+
+// macro_affected(expr_id, use_id): an expression containing a macro
+// expansion, directly or through its operands. Follow expression children
+// only. A statement expression's block has its own statements.
+//   e.g. `1 + LIMIT` -> (<LIMIT>, <use>), (<addition>, <use>)
+//   The literal 1 is unaffected. If LIMIT expands through a nested macro,
+//   the affected expressions also link to the enclosing invocation.
+// joins:
+//   expr_id : join exprs or get_location for the affected expression
+//   use_id  : join macro_uses(use_id, name, _, "expansion")
+.decl macro_affected(expr_id:Id, use_id:Id)
+macro_affected(e, u) :- expr_macro_tokens(e, u).
+macro_affected(e, u) :- macro_generated_by(e, u), exprs(e, _, _).
+macro_affected(e, u) :- expr_child(e, child, _, _), macro_affected(child, u).
+macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
+
 // macro_generated(node_id, name): an expression or statement whose tokens were produced
 // by a macro expansion. name identifies the macro at the first token.
 // Use macro_generated_by to distinguish invocations and operator tokens.

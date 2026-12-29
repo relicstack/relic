@@ -1,0 +1,11 @@
+#include "schema/cpp.dl"
+
+// Count invocations per initializer, including repeated uses on one line.
+.decl affected(var:symbol, name:symbol, use:Id)
+affected(var, name, use) :-
+    variables(v, var, "Global", _, _), var_inits(v, e, _),
+    macro_affected(e, use), macro_uses(use, name, _, "expansion").
+.decl result(var:symbol, name:symbol, uses:number)
+.output result
+result(var, name, n) :-
+    affected(var, name, _), n = count : { affected(var, name, _) }.
