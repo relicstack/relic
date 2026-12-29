@@ -776,6 +776,32 @@ int old(n) int n; { return n; }
                                if arg.startswith("-DNAME=") and (unit, site) in members],
                               [("-DNAME=one", "one"), ("-DNAME=two", "two")])
 
+    def test_statement_declarations(self):
+        self.load_fixture("statement_declarations")
+        self.extract()
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        sites = self.rows("decl_stmt_decls")
+        self.assertCountEqual([(lines[s], int(i), lines[d]) for s, i, d in sites],
+                              [(3, 0, 3), (4, 0, 4), (5, 0, 5), (5, 1, 5),
+                               (6, 0, 6), (7, 0, 7), (8, 0, 8)])
+        self.assertEqual(len({d for _, _, d in sites}), 7)
+        variables = {d: v for d, v, _ in self.rows("var_decls")}
+        self.assertEqual(len({variables[d] for _, _, d in sites if lines[d] in (3, 4, 6)}), 1)
+        self.assertCountEqual([(s, i, variables[d]) for s, i, d in sites if d in variables],
+                              [(s, i, v) for s, i, v, _ in self.rows("decl_stmt_vars")])
+        self.assertEqual({d for _, _, d in sites if lines[d] == 7}, set(dict(self.rows("typedef_decls"))))
+        self.assertTrue(any(lines[d] == 8 for d, _, _ in self.rows("func_decls")))
+
+    def test_statement_tag_index(self):
+        self.source.write_text("void f(void) { struct S { int x; } a, b; _Static_assert(1, \"ok\"); }")
+        self.extract()
+        variables = {d for d, *_ in self.rows("var_decls")}
+        sites = self.rows("decl_stmt_decls")
+        self.assertCountEqual([i for _, i, d in sites if d in variables], ["1", "2"])
+        self.assertEqual([i for _, i, d in sites if d not in variables], ["0"])
+        self.assertEqual({d for _, _, d in sites if d not in variables},
+                         {d for d, *_ in self.rows("static_asserts")})
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())

@@ -31,7 +31,8 @@
   X(diagnostics)                                                              \
   X(param_array_bounds)                                                       \
   X(array_dimensions)                                                         \
-  X(param_decls)
+  X(param_decls)                                                              \
+  X(decl_stmt_decls)
 
 enum class Rel {
 #define X(name) name,
