@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 5 records the written bounds of array parameters, including
+  `static` and `[*]`. Rebuild existing databases to use these facts.
 - Schema 4 adds [compilation diagnostics](docs/writing-a-query.md#failed-compilations),
   macro expansion parents, typedef chains, `typeof` operands, function
   prototypes and layout information for vectors and complex numbers.
