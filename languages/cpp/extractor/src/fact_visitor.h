@@ -224,6 +224,7 @@ public:
 
     // Record the declaration site
     uint32_t decl_id = node_id(vrd);
+    emit_dimensions(decl_id, vrd->getTypeSourceInfo());
     writer.row(Rel::var_decls, decl_id, id, var_def_kind(vrd));
     emit_location(decl_id, vrd);
 
@@ -407,6 +408,7 @@ public:
   bool VisitTypedefNameDecl(TypedefNameDecl *decl) {
     if (!decl->isImplicit() && !decl->isInvalidDecl()) {
       uint32_t site = node_id(decl);
+      emit_dimensions(site, decl->getTypeSourceInfo());
       writer.row(Rel::typedef_decls, site, emit_alias(decl));
       emit_location(site, decl);
     }
@@ -1029,6 +1031,34 @@ private:
     if ((!local || ed->getInstantiatedFromMemberEnum()) && referenced_enums.insert(ed).second) {
       if (uint32_t tid = emit_type(ctx.getCanonicalTagType(ed)))
         emit_enum_constants(ed, tid, local);
+    }
+  }
+
+  // Follow the declarator from its name outwards. In int (*rows[n])[m],
+  // [n] sizes the array and [m] sizes each pointed-to row. A typedef
+  // ends the walk: its bounds belong to the typedef declaration.
+  void emit_dimensions(uint32_t site, TypeSourceInfo *info) {
+    if (!info)
+      return;
+    unsigned dimension = 0, pointers = 0;
+    for (TypeLoc loc = info->getTypeLoc(); loc; loc = next_decl_type(loc)) {
+      if (loc.getAs<FunctionTypeLoc>())
+        break;
+      if (loc.getAs<PointerTypeLoc>())
+        ++pointers;
+      if (auto array = loc.getAs<ArrayTypeLoc>()) {
+        Expr *bound = array.getSizeExpr();
+        // In int a[3][m], even the outer array has variable byte size.
+        // Test the bound itself to tell 3 apart from m.
+        const char *kind;
+        if (!bound)
+          kind = array.getTypePtr()->getSizeModifier() == ArraySizeModifier::Star ? "star" : "unspecified";
+        else if (bound->isValueDependent() || bound->isTypeDependent())
+          kind = "dependent";
+        else
+          kind = array.getAs<ConstantArrayTypeLoc>() || bound->isIntegerConstantExpr(ctx) ? "constant" : "variable";
+        writer.row(Rel::array_dimensions, site, dimension++, pointers, bound ? node_id(bound) : 0, kind);
+      }
     }
   }
 

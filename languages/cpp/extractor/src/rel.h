@@ -29,7 +29,8 @@
   X(typedefs) X(typedef_decls) X(typedef_uses)                                \
   X(macro_parents)                                                            \
   X(diagnostics)                                                              \
-  X(param_array_bounds)
+  X(param_array_bounds)                                                       \
+  X(array_dimensions)
 
 enum class Rel {
 #define X(name) name,
