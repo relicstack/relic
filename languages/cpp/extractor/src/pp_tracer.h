@@ -10,8 +10,10 @@
 #include "clang/Lex/MacroInfo.h"
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/Preprocessor.h"
+#include "clang/Lex/TokenConcatenation.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallString.h"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <sstream>
@@ -25,6 +27,7 @@ class PPTracer : public PPCallbacks {
   SourceManager &sm;
   const LangOptions &lang_opts;
   Preprocessor &pp;
+  TokenConcatenation concat{pp};
 
   // With --allow-partial, Clang can report #else and #endif after an invalid
   // #ifdef without reporting the #ifdef itself. Match each directive to its
@@ -234,6 +237,33 @@ public:
     writer.row(Rel::macro_uses, use_id, macro_name(tok), def_id, "reference");
   }
 
+  std::string unexpanded_argument(const Token *first, unsigned len) {
+    // Keep comments and spacing when the caller wrote the whole argument.
+    // In PASS(NUM) with PASS(x) defined as B(x), the source still says
+    // NUM even though B receives the value of NUM.
+    if (std::all_of(first, first + len, [](const Token &t) { return t.getLocation().isFileID(); })) {
+      SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
+      auto text = Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts);
+      if (!text.empty())
+        return flatten_ws(text);
+    }
+
+    // A nested argument can mix tokens from the caller and the macro body.
+    // Substituting -1 into B(-x) needs a space between the minus signs
+    // so they cannot become a decrement operator.
+    std::string text;
+    Token missing;
+    missing.startToken();
+    for (unsigned i = 0; i < len; ++i) {
+      const Token &tok = first[i];
+      if (i && (tok.hasLeadingSpace() || tok.isAtStartOfLine() ||
+                concat.AvoidConcat(i > 1 ? first[i - 2] : missing, first[i - 1], tok)))
+        text += ' ';
+      text += pp.getSpelling(tok);
+    }
+    return flatten_ws(text);
+  }
+
   void MacroExpands(const Token &MacroNameTok, const MacroDefinition &MD, SourceRange Range,
                     const MacroArgs *Args) override {
     const MacroInfo *mi = MD.getMacroInfo();
@@ -254,8 +284,7 @@ public:
         // needs a row before and after expansion. Slot 1 contains 42.
         std::string text, post;
         if (len) {
-          SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
-          text = flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
+          text = unexpanded_argument(first, len);
 
           // Same argument after its own macros are expanded
           const std::vector<Token> &exp = const_cast<MacroArgs *>(Args)->getPreExpArgument(a, pp);

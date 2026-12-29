@@ -717,6 +717,9 @@ compilation_nodes(unit, node) :-
 // position is the 0-based parameter slot. text is the unexpanded argument,
 // flattened to one line. An empty argument has text "". A macro with no
 // parameters has no rows. The variadic parameter has one slot, even when omitted.
+// For a nested call, text shows the tokens the inner macro receives after
+// the outer macro substitutes its parameters. With `#define PASS(x) B(x)`
+// and `#define NUM 7`, PASS(NUM) gives PASS "NUM" and B "7".
 //   e.g. `MIN(a, b + 1)` -> (<use>, 0, "a"), (<use>, 1, "b + 1")
 //        `SECOND(, 42)` -> (<use>, 0, ""), (<use>, 1, "42")
 // joins:

@@ -18,3 +18,21 @@ int omitted = OPTIONAL(1);
 int explicit_empty = OPTIONAL(1,);
 int variadic = ONLY();
 int both = OPTIONAL(,);
+
+#define B(a) (a)
+#define A B(1)
+#define OUTER A
+#define NUM 7
+#define REF B(NUM)
+#define PASS(x) B(x)
+#define ADD(x) B(x + 2)
+#define PAIR B(1) + B(2)
+#define DROP IGNORE()
+
+int nested = A;
+int deep = OUTER;
+int reference = REF;
+int forwarded = PASS(NUM);
+int mixed = ADD(4);
+int pair = PAIR;
+int blank = DROP;
