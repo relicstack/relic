@@ -450,6 +450,20 @@ compilation_nodes(unit, node) :-
 .decl modifies(target_id:Id, source_id:Id, kind:symbol, enc_func_id:Id)
 .input modifies
 
+// generated_nodes(node_id, kind): a node added while interpreting the source.
+// In double f(int x) { return x; }, the conversion to double has the same
+// location as x. Only the conversion gets a row. A macro expansion by
+// itself does not make an expression implicit. See macro_generated_by.
+//
+//   node_id : join exprs for a conversion, constant wrapper, reused value,
+//             implicit value, literal, member access or initializer, fields for an
+//             anonymous member, or functions for an implicit declaration
+//   kind    : Conversion, Constant, Reuse, Value, Literal, Member,
+//             Initializer, Field or Function. A function can also have
+//             written func_decls sites.
+.decl generated_nodes(node_id:Id, kind:symbol)
+.input generated_nodes
+
 // exprs(expr_id, kind, enc_func_id): the kind of an expression node. One row per expression.
 // Binary/unary operators fold in the operator, so the operator is queryable
 // without parsing text.

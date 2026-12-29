@@ -152,6 +152,8 @@ public:
     if (!emitted_functions.insert(fd).second)
       return;
     writer.row(Rel::functions, func_id, fd->getNameAsString(), func_kind(fd), fd->isVariadic() ? 1 : 0);
+    if (fd->isImplicit())
+      writer.row(Rel::generated_nodes, func_id, "Function");
     if (unsigned builtin = fd->getBuiltinID()) {
       writer.row(Rel::builtin_functions, func_id);
       // __builtin_elementwise_abs has a placeholder void result. Its
@@ -425,6 +427,9 @@ public:
         llvm::errs() << "relic: no USR for field " << field->getNameAsString() << "\n";
         continue;
       }
+
+      if (field->isImplicit())
+        writer.row(Rel::generated_nodes, fid, "Field");
 
       // If this field is a bitfield, record its width (`: N`) in bits.
       if (field->isBitField()) {
@@ -822,6 +827,27 @@ public:
       kind = expr->getStmtClassName();
 
     uint32_t expr_id = node_id(expr);
+    // A cast written as (double)x can contain a second, implicit
+    // conversion that reads x. Mark only the node Clang supplied.
+    if (isa<ImplicitCastExpr>(expr))
+      writer.row(Rel::generated_nodes, expr_id, "Conversion");
+    else if (isa<ConstantExpr>(expr))
+      writer.row(Rel::generated_nodes, expr_id, "Constant");
+    else if (isa<OpaqueValueExpr>(expr))
+      writer.row(Rel::generated_nodes, expr_id, "Reuse");
+    else if (isa<ImplicitValueInitExpr>(expr))
+      writer.row(Rel::generated_nodes, expr_id, "Value");
+    else if (auto *literal = dyn_cast<CompoundLiteralExpr>(expr); literal && literal->getLParenLoc().isInvalid()) {
+      // Passing p to a transparent union parameter can insert (U){p}.
+      // A written compound literal has an opening parenthesis.
+      writer.row(Rel::generated_nodes, expr_id, "Literal");
+      if (auto *list = dyn_cast<InitListExpr>(literal->getInitializer()))
+        writer.row(Rel::generated_nodes, node_id(list), "Initializer");
+    }
+    // In return __func__, the identifier is written but its string is not.
+    if (auto *predefined = dyn_cast<PredefinedExpr>(expr))
+      if (auto *value = predefined->getFunctionName())
+        writer.row(Rel::generated_nodes, node_id(value), "Literal");
     macro_tokens(expr, [&](uint32_t use) { writer.row(Rel::expr_macro_tokens, expr_id, use); });
     auto expr_type = type_id(expr->getType());
     emit_type(expr->getType());
@@ -978,6 +1004,10 @@ public:
 
   bool VisitMemberExpr(MemberExpr *me) {
     ValueDecl *vd = me->getMemberDecl();
+    // In w->n the path can pass through an unnamed union field.
+    // Only the intermediate member access is implicit.
+    if (auto *field = dyn_cast<FieldDecl>(vd); field && field->isAnonymousStructOrUnion())
+      writer.row(Rel::generated_nodes, node_id(me), "Member");
     // Given `struct S { enum { value = 5 }; }; S s;`, both `S::value` and
     // `s.value` name the same constant. Only `S::value` goes through
     // VisitDeclRefExpr. Record `s.value` here so a query for uses of
@@ -1195,6 +1225,7 @@ private:
   // is the value of obj in the first row and the parent of a in the second.
   uint32_t inner_list(QualType type, SourceLocation begin, SourceLocation end) {
     uint32_t id = writer.fresh_id();
+    writer.row(Rel::generated_nodes, id, "Initializer");
     writer.row(Rel::exprs, id, "InitListExpr", enc_func());
     writer.row(Rel::expr_types, id, emit_type(type), "prvalue", enc_func());
     ::emit_location(writer, ctx.getSourceManager(), ctx.getLangOpts(), id, CharSourceRange::getTokenRange(begin, end));
