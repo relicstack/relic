@@ -1509,6 +1509,55 @@ int measure(int n) {
             ("alignof", "int[n]", False), ("alignof", "int[n]", True),
         ])
 
+    def test_generic_selections(self):
+        self.load_fixture("generic_selections")
+        self.extract(self.command())
+        names = dict(self.rows("types"))
+        names["0"] = "default"
+        texts = {node: text for node, text, _ in self.rows("expr_text")}
+        exprs = {node for node, *_ in self.rows("exprs")}
+        for node, control, _, chosen in self.rows("generic_selections"):
+            self.assertTrue({node, control, chosen} <= exprs)
+        for node, _, _, value, _ in self.rows("generic_associations"):
+            self.assertIn(value, exprs)
+        controls = {node: texts[c] for node, c, *_ in self.rows("generic_selections")}
+        self.assertCountEqual([(controls[node], names[t], texts[value])
+                               for node, _, t, value in self.rows("generic_selections")],
+                              [("x", "int", "2"), ("y", "double", "4"), ("z", "char", "7"),
+                               ("a", "int *", "8")])
+        self.assertCountEqual([(controls[node], pos, names[t], texts[value], selected)
+                               for node, pos, t, value, selected in self.rows("generic_associations")], [
+            ("x", "0", "default", "1", "0"), ("x", "1", "int", "2", "1"),
+            ("y", "0", "int", "3", "0"), ("y", "1", "double", "4", "1"),
+            ("y", "2", "default", "5", "0"),
+            ("z", "0", "int", "6", "0"), ("z", "1", "default", "7", "1"),
+            ("a", "0", "int *", "8", "1"), ("a", "1", "default", "9", "0"),
+        ])
+
+    def test_generic_conversions_and_nesting(self):
+        self.source.write_text("""\
+typedef int Word;
+int choose(const int x, int *p) {
+    int a[2];
+    return _Generic(x, Word: 1, default: 0)
+         + _Generic(a, int *: 2, default: 0)
+         + _Generic(const int, const int: 3, default: 0)
+         + _Generic(p, default: _Generic(x, int: 4));
+}
+""")
+        self.extract(self.command())
+        names = dict(self.rows("types"))
+        texts = {node: text for node, text, _ in self.rows("expr_text")}
+        texts["0"] = None
+        selections = self.rows("generic_selections")
+        self.assertCountEqual([(texts[c], names[t], texts[value]) for _, c, t, value in selections], [
+            ("x", "int", "1"), ("a", "int *", "2"), (None, "const int", "3"),
+            ("p", "int *", "_Generic(x, int: 4)"), ("x", "int", "4"),
+        ])
+        self.assertCountEqual([(node, value) for node, _, _, value in selections],
+                              [(node, value) for node, _, _, value, chosen in self.rows("generic_associations")
+                               if chosen == "1"])
+
     def test_nested_initializers(self):
         self.load_fixture("nested_initializers")
         self.extract(self.command())
