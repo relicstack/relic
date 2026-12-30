@@ -99,6 +99,37 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Find a call inside a macro argument
+
+Suppose a macro checks two calls on different lines.
+
+```c
+#define CHECK(x) sink(x)
+CHECK(check(a) ||
+      check(b));
+```
+
+Use `get_location` to highlight the whole `CHECK` invocation. Use
+`written_locations` to point to each `check` call inside the argument.
+The call to `sink` comes from the macro body, so its location stays at
+`CHECK`. Both relations use inclusive end positions.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(call_id:Id, name:symbol, file:symbol, line:number, col:number)
+.output result
+
+result(call_id, name, file, line, col) :-
+    calls(call_id, _, target, _), functions(target, name, _, _),
+    written_locations(call_id, f, line, col, _, _), files(f, file).
+```
+
+Use `macro_arg_locations` alone to select only expressions with a
+written argument range. Keep the expression ID when counting calls.
+If a macro uses its argument twice, both calls can point to the same
+source text.
+
 ## Return string literals
 
 A C string can contain tabs and newlines. Use Soufflé's JSON file output

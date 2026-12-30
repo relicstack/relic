@@ -816,6 +816,96 @@ public:
     return tracer.expansion_id(expr ? expr->getExprLoc() : stmt->getBeginLoc());
   }
 
+  // Find the part of a macro argument that contains the expression.
+  // A macro can combine two arguments to make a new expression.
+  // In that case, the caller did not write the expression in either argument.
+  //
+  // For example, the ADD macro adds two values.
+  //
+  //   #define ADD(a, b) a + b
+  //   int total = ADD(x, y);
+  //
+  // Clang sees x + y. The caller wrote x and y, but the macro supplied
+  // the plus sign. Each variable has a source range in its own argument.
+  // For the sum, argument_spelling returns an invalid range.
+  SourceRange argument_spelling(SourceRange range) const {
+    auto &sm = ctx.getSourceManager();
+
+    // The first and last tokens can come from different macros.
+    // The two loops trace each token back to the same macro argument.
+    //
+    //   #define NAME check
+    //   #define LOG(n, ...) sink(n, ##__VA_ARGS__)
+    //   LOG(n, NAME(n));
+    //
+    // With ##, Clang can substitute the arguments of LOG before Clang
+    // expands NAME. The function name check comes from NAME. The closing
+    // parenthesis of check(n) comes from the second argument of LOG.
+    // Trace check back to NAME to find the full range of NAME(n).
+    for (auto begin = range.getBegin(); begin.isMacroID();) {
+      SourceLocation first;
+      if (sm.isMacroArgExpansion(begin, &first)) {
+        for (auto end = range.getEnd(); end.isMacroID();) {
+          SourceLocation last;
+          // A macro can use one parameter twice, as in #define TWICE(x) x + x.
+          // The two uses of x have different locations in the definition.
+          // Compare the locations to exclude the sum from the range of x.
+          if (sm.isMacroArgExpansion(end, &last) && first == last)
+            return {sm.getImmediateSpellingLoc(begin), sm.getImmediateSpellingLoc(end)};
+
+          // Clang tests the position immediately after the last token.
+          // The end of the source range points to the start of that token.
+          auto length = Lexer::MeasureTokenLength(sm.getSpellingLoc(end), sm, ctx.getLangOpts());
+          if (!length || !sm.isAtEndOfImmediateMacroExpansion(end.getLocWithOffset(length), &end))
+            break;
+        }
+      }
+      if (!sm.isAtStartOfImmediateMacroExpansion(begin, &begin))
+        break;
+    }
+    return {};
+  }
+
+  // Record the position of each expression inside a macro argument.
+  // A query can then distinguish two calls in the same argument.
+  //
+  // For example, CHECK passes the result of a test to sink.
+  //
+  //   #define CHECK(test) sink(test)
+  //   CHECK(f(x) || f(y));
+  //
+  // For both calls to f, locations gives the full range of CHECK.
+  // For each call, emit_macro_arg_location writes a row to macro_arg_locations.
+  // One row points to f(x). The other points to f(y). A query can now
+  // highlight each call separately.
+  void emit_macro_arg_location(uint32_t id, const Expr *expr) {
+    auto &sm = ctx.getSourceManager();
+    auto range = argument_spelling(expr->getSourceRange());
+    if (range.isInvalid())
+      return;
+
+    // A macro can pass its argument to another macro. For example,
+    // #define FORWARD(x) CHECK(x) passes x to CHECK. Continue past
+    // CHECK to find the argument that the caller supplied to FORWARD.
+    for (auto next = argument_spelling(range); next.isValid(); next = argument_spelling(range))
+      range = next;
+
+    // A macro name can represent a complete expansion. For example,
+    // if LIMIT expands to 20, the source text in CHECK(n == LIMIT) is
+    // n == LIMIT. Clang cannot give a separate range for part of LIMIT.
+    auto &lang = ctx.getLangOpts();
+    auto written = Lexer::makeFileCharRange(CharSourceRange::getTokenRange(range), sm, lang);
+
+    // In the CHECK example, the macro definition supplies the call to sink.
+    // Clang can give sink the full range of CHECK. Do not record a row
+    // for sink in macro_arg_locations. The argument contains no call to sink.
+    auto invocation = sm.getExpansionLoc(expr->getBeginLoc());
+    if (written.isInvalid() || !sm.isWrittenInSameFile(invocation, written.getBegin()) ||
+        sm.getFileOffset(written.getBegin()) <= sm.getFileOffset(invocation))
+      return;
+    ::emit_location(writer, sm, lang, id, written, Rel::macro_arg_locations);
+  }
+
   // sizeof(T) and (T)x have no child expression for T. Include
   // tokens from the written type as well as the expression boundaries.
   template <typename Record> void macro_tokens(const Expr *expr, Record record) const {
@@ -1003,6 +1093,7 @@ public:
     writer.row(Rel::exprs, expr_id, kind, enc_func());
     writer.row(Rel::expr_types, expr_id, expr_type, value_cat(expr), enc_func());
     emit_location(expr_id, expr);
+    emit_macro_arg_location(expr_id, expr);
     emit_expr_text(expr_id, expr);
     emit_const_value(expr_id, expr);
 

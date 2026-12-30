@@ -42,7 +42,7 @@
   X(nonnull_params)                                                           \
   X(compilation_original_args)                                                \
   X(file_folders) X(folder_parents)                                           \
-  X(macro_token_spellings)                                                    \
+  X(macro_token_spellings) X(macro_arg_locations)                             \
   X(type_qualifiers)                                                          \
   X(decl_site_specifiers)                                                     \
   X(type_trait_operands)                                                      \
