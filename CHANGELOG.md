@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 26 records which structure and union definitions meet the
+  compiler rules for plain old data and standard layout.
 - Schema 25 records the size, alignment and fields of each record definition.
   Join `record_layouts` and `record_fields` on the declaration ID to select
   one layout when build options change the same type.

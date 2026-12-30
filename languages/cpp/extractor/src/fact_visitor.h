@@ -838,9 +838,11 @@ public:
     // Keep the measurements and field IDs on the definition so a query
     // can choose the layout for one command through `compilation_nodes`.
     auto site = has_record_layout(rd) ? node_id(rd) : 0;
-    if (site)
+    if (site) {
       writer.row(Rel::record_layouts, site, ctx.getTypeSizeInChars(rt).getQuantity(),
                  ctx.getTypeAlignInChars(rt).getQuantity());
+      writer.row(Rel::record_traits, site, int(rt.isPODType(ctx)), int(rt->isStandardLayoutType()));
+    }
 
     // Keep each field in declaration order. Record the type and location
     // of each field separately.
@@ -3362,9 +3364,15 @@ private:
         // still starts at byte zero. The alignment of `S` can change even
         // when all field positions stay the same.
         if (auto *rd = dyn_cast<RecordDecl>(tag); rd && visitor.has_record_layout(rd)) {
-          auto type = visitor.ctx.getCanonicalTagType(rd);
+          QualType type = visitor.ctx.getCanonicalTagType(rd);
           sites.AddInteger(visitor.ctx.getTypeSizeInChars(type).getQuantity());
           sites.AddInteger(visitor.ctx.getTypeAlignInChars(type).getQuantity());
+          // The language standard can change the properties of a record
+          // without changing its size. For example, `class S { int n; };`
+          // is plain old data in C++11. In C++98 the private field
+          // excludes `S`. Give the two definitions different IDs.
+          sites.AddBoolean(type.isPODType(visitor.ctx));
+          sites.AddBoolean(type->isStandardLayoutType());
         }
         auto it = visitor.decl_index.scopes.find(tag);
         sites.AddString(it == visitor.decl_index.scopes.end() ? type_scope(tag) : it->second);
