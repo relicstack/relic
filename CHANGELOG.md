@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 14 records the [type of each variable declaration](docs/writing-a-query.md#find-the-type-of-a-variable-declaration)
+  in `var_decl_types`. Rebuild existing databases to use the new relation.
 - Schema 13 records [field names and their source ranges](docs/writing-a-query.md#locate-a-field-name)
   in `field_accesses`. Use `get_location` for the whole access.
   Rebuild existing databases to use the new relation.

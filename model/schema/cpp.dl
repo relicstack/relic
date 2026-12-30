@@ -259,30 +259,57 @@ compilation_nodes(unit, node) :-
 .decl param_array_bounds(decl_id:Id, index:number, expr_id:Id, modifier:symbol)
 .input param_array_bounds
 
-// var_decls(decl_id, var_id, kind): one declaration site of a variable, keyed on a
-// fresh node id (decl_id) and the variable's stable id (var_id, the same id as in
-// `variables`). Each site is its own row even when they share var_id. kind is
-// "definition", "tentative" (a file-scope `int x;` with no initializer), or
-// "declaration" (`extern int x;`).
-//   e.g. `extern int x; int x = 5;` -> (d1, x, "declaration"), (d2, x, "definition")
+// `var_decls(decl_id, var_id, kind)`: one declaration site of a variable.
+// Each site has a new `decl_id`. All declarations of the same variable
+// share the stable `var_id` from `variables`.
+//   e.g. `extern int x; int x = 5;` -> `(d1, x, "declaration")`, `(d2, x, "definition")`
+//   `kind`: `"definition"`, `"tentative"` (a file-scope `int x;` with no
+//           initializer), or `"declaration"` (`extern int x;`).
 // joins:
-//   decl_id : join get_location(decl_id, ...) for this declaration site's
-//             source span
-//   var_id  : join variables(var_id, ...) for the variable
+//   `decl_id` : join `get_location(decl_id, ...)` for the source span or
+//               `var_decl_types(decl_id, type_id, declared_type_id)` for
+//               the resolved and declared types at this site
+//   `var_id`  : join `variables(var_id, ...)` for the variable
 .decl var_decls(decl_id:Id, var_id:Id, kind:symbol)
 .input var_decls
 
-// variables(var_id, name, kind, type_id, func_id): a variable declaration, keyed by
-// a stable id (its USR).
-//   e.g. `char *p;` inside f() -> (id, "p", "Local", <id of "char *">, <f's id>)
-//   kind: Parameter | Local | Global
-//   func_id: the enclosing function for a local/parameter; 0 for a global.
+// `var_decl_types(decl_id, type_id, declared_type_id)`: the resolved and
+// declared types of one variable declaration. Use `decl_id` because two
+// declarations of the same variable can have different types.
+//   e.g. `extern int a[]; int a[] = {1, 2};` -> `(d1, <int[]>, <int[]>)`,
+//                                               `(d2, <int[2]>, <int[]>)`
+//   Both declarations leave the brackets empty. The initializer gives
+//   the array a length of two at the second declaration.
+//   e.g. `void f(int p[3]) {}` -> `(d, <int *>, <int[3]>)` for `p`
+//   The parameter list declares an array. The function receives a pointer.
+//   `type_id`: the type after the compiler resolves the array length or
+//              converts a parameter to a pointer.
+//   `declared_type_id`: the type before these changes. Both columns use
+//                       the resolved type for `auto`, for a `mode` attribute
+//                       that sets the width, or if no declarator is available.
+//   A type ID of `0` means the extractor could not identify the type.
 // joins:
-//   var_id  : join get_location(var_id, ...) for its source span, var_decls(_,
-//             var_id, _) for its declaration sites
-//   type_id : join types(type_id, name) for its spelling
-//   func_id : join functions(func_id, name, kind, _) for the enclosing function (0
-//             for a global)
+//   `decl_id`          : join `var_decls(decl_id, var_id, kind)` for the variable
+//                        and `get_location(decl_id, ...)` for the declaration
+//   `type_id`          : join `types(type_id, name)` for the resolved type name
+//   `declared_type_id` : join `types(declared_type_id, name)` for the declared
+//                        type name. Both names use the canonical type.
+.decl var_decl_types(decl_id:Id, type_id:Id, declared_type_id:Id)
+.input var_decl_types
+
+// `variables(var_id, name, kind, type_id, func_id)`: a variable with a
+// stable ID from its USR. Use `var_decl_types` to select the type of one
+// declaration when the same variable has several types.
+//   e.g. `char *p;` inside `f()` -> `(id, "p", "Local", <id of "char *">, <f's id>)`
+//   `kind`: `Parameter` | `Local` | `Global`
+//   `func_id`: the enclosing function for a local variable or parameter,
+//              or `0` for a global variable.
+// joins:
+//   `var_id`  : join `get_location(var_id, ...)` for the source span or
+//               `var_decls(_, var_id, _)` for the declaration sites
+//   `type_id` : join `types(type_id, name)` for the type name
+//   `func_id` : join `functions(func_id, name, kind, _)` for the enclosing
+//               function when `func_id` is not `0`
 .decl variables(var_id:Id, name:symbol, kind:symbol, type_id:Id, func_id:Id)
 .input variables
 
