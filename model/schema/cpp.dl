@@ -817,6 +817,17 @@ compilation_nodes(unit, node) :-
 .decl expr_child(parent_id:Id, child_id:Id, index:number, enc_func_id:Id)
 .input expr_child
 
+// `stmt_expr_values(expr_id, value_id)`: the expression that supplies the
+// value of a GNU statement expression. A block with type `void` has no row.
+//   e.g. `int f(int x) { return ({ x++; x + 1; }); }` -> `(<({ x++; x + 1; })>, <x + 1>)`
+//   The block increments `x` before it computes `x + 1`. Only the addition
+//   supplies the result. Use `expr_child` and `stmt_child` for both operations.
+// joins:
+//   `expr_id`  : join `exprs` for the `StmtExpr` or `expr_child` for its block
+//   `value_id` : join `exprs` for the result expression and `expr_types` for its type
+.decl stmt_expr_values(expr_id:Id, value_id:Id)
+.input stmt_expr_values
+
 // stmts(stmt_id, kind, enc_func_id): the kind of a statement node, one row per statement. The
 // kind is Clang's statement class name, except `if constexpr`/`if consteval`/
 // `if !consteval` get distinct kinds (ConstexprIfStmt/ConstevalIfStmt/

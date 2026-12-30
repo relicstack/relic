@@ -1469,7 +1469,16 @@ public:
     // so a query can follow `stmt_child` through the declaration to `n`.
     // The query can then see that `sizeof` does not read the value of `n`.
     if (auto *stmt_expr = dyn_cast<StmtExpr>(expr)) {
-      writer.row(Rel::expr_child, expr_id, node_id(stmt_expr->getSubStmt()), 0, enc_func());
+      auto *block = stmt_expr->getSubStmt();
+      writer.row(Rel::expr_child, expr_id, node_id(block), 0, enc_func());
+      // The last statement supplies the value of a GNU statement
+      // expression. In `({ label: x + 1; })`, follow the label to
+      // `x + 1`. A final empty statement in `({ x + 1; ; })` makes
+      // the block result `void`, so the addition supplies no value.
+      if (!stmt_expr->getType()->isVoidType())
+        if (auto *last = dyn_cast_or_null<ValueStmt>(block->body_back()))
+          if (auto *value = last->getExprStmt())
+            writer.row(Rel::stmt_expr_values, expr_id, node_id(value));
       return true;
     }
 
