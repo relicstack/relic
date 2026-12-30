@@ -1673,7 +1673,7 @@ public:
     ValueDecl *vd = me->getMemberDecl();
     // A member access such as `w->n` can pass through an unnamed `union`.
     // Only the access to the unnamed field is implicit. The caller wrote `n`.
-    if (auto *field = dyn_cast<FieldDecl>(vd); field && field->isAnonymousStructOrUnion())
+    if (auto *field = dyn_cast<FieldDecl>(vd); field && field->isImplicit() && !field->getIdentifier())
       writer.row(Rel::generated_nodes, node_id(me), "Member");
     // C++ permits two ways to refer to the same `enum` constant. For example,
     // a class can contain an unnamed `enum`.
@@ -2508,7 +2508,11 @@ private:
       // Use the declaration position to identify an unnamed field. For
       // example, in `struct S { union { int a, b; }; };` the path to `.b` passes
       // through the unnamed `union` field.
-      if (const auto *field = dyn_cast<FieldDecl>(d); field && field->isAnonymousStructOrUnion())
+      // An unnamed bit-field such as `unsigned : 0;` also has no USR.
+      // Keep its index because a macro can put several fields at one
+      // source position. The type of an implicit field can have a name
+      // with `-fms-extensions`, even when the field has none.
+      if (const auto *field = dyn_cast<FieldDecl>(d); field && !field->getIdentifier())
         return label("anonymous-field:" + std::to_string(usr_id(field->getParent())) + ":" +
                      source_site(field->getLocation()) + ":" + std::to_string(field->getFieldIndex()));
       return 0;

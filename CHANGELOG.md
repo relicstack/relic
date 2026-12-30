@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep unnamed bit-fields in the record layout. Follow accesses through
+  anonymous members even when the member type has a name.
 - Schema 23 records the language that Clang selected for each command.
   Use `compilation_languages` when compiler options override the file extension.
 - Schema 22 separates the form of a tag declaration from its scope.

@@ -1916,6 +1916,35 @@ struct Again { struct Repeated { int n; } x; _Atomic struct Repeated; };
                            if directory == str(self.root)]
                 self.assertEqual(self.rows("compilation_languages"), [[parsed, "C++"]])
 
+    def test_padding_fields(self):
+        self.source.write_text("""\
+#define GAP unsigned : WIDTH, : 0
+struct S { unsigned head : 3; GAP; unsigned next : 4; };
+struct S pair = {1, 2};
+""")
+        self.extract(self.command("-DWIDTH=5"), self.command("-DWIDTH=6"))
+        fields = {f: (name, int(pos)) for f, name, _, _, pos, *_ in self.rows("fields")}
+        widths = {f: int(width) for f, width, _ in self.rows("bit_fields")}
+        self.assertCountEqual(
+            [(*field, widths[f]) for f, field in fields.items()],
+            [("head", 0, 3), ("", 1, 5), ("", 1, 6), ("", 2, 0), ("next", 3, 4)],
+        )
+        self.assertEqual({fields[f] for _, _, f, _, _ in self.rows("field_inits")},
+                         {("head", 0), ("next", 3)})
+
+    def test_implicit_field_with_named_type(self):
+        self.source.write_text("""\
+struct Outer { struct Inner { int n; }; };
+int value(struct Outer *p) { return p->n; }
+""")
+        self.extract(self.command("-fms-extensions"))
+        fields = {f: name for f, name, *_ in self.rows("fields")}
+        generated = set(map(tuple, self.rows("generated_nodes")))
+        self.assertCountEqual(fields.values(), ["", "n"])
+        self.assertCountEqual([(fields[f], (f, "Field") in generated, (expr, "Member") in generated)
+                               for expr, f, _ in self.rows("member_refs")],
+                              [("", True, True), ("n", False, False)])
+
     def test_offset_fields(self):
         self.source.write_text("""\
 struct Cell { int id; };
