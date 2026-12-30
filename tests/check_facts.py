@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 22)
+        self.assertEqual(self.metadata["schema_version"], 23)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1883,6 +1883,38 @@ struct Again { struct Repeated { int n; } x; _Atomic struct Repeated; };
              (("Direct", "1"), "Standalone"), (("Repeated", "1"), "Embedded"),
              (("Repeated", "0"), "Standalone")],
         )
+
+    def test_compilation_languages(self):
+        self.source.write_text("int n;\n")
+        cxx = self.command()
+        cxx["arguments"][0] = "clang++"
+        commands = [
+            (self.command(), "C"),
+            (self.command("-x", "c++"), "C++"),
+            (cxx, "C++"),
+            (self.command("-x", "c++", "-x", "c"), "C"),
+            (self.command("-x", "c++-header"), "C++"),
+        ]
+        self.extract(*(command for command, _ in commands))
+        args = {}
+        for unit, index, value in self.rows("compilation_original_args"):
+            args.setdefault(unit, {})[int(index)] = value
+        self.assertTrue(all(success == "1" for *_, success in self.rows("compilations")))
+        self.assertCountEqual(
+            [([args[unit][i] for i in sorted(args[unit])], language)
+             for unit, language in self.rows("compilation_languages")],
+            [(command["arguments"], language) for command, language in commands],
+        )
+
+    def test_language_after_error(self):
+        self.source.write_text("int n = ;\n")
+        for partial in [False, True]:
+            with self.subTest(partial=partial):
+                self.extract(self.command("-x", "c++"), self.command(directory=self.root / "missing"),
+                             allow_partial=partial)
+                parsed, = [unit for unit, _, directory, _ in self.rows("compilations")
+                           if directory == str(self.root)]
+                self.assertEqual(self.rows("compilation_languages"), [[parsed, "C++"]])
 
     def test_offset_fields(self):
         self.source.write_text("""\
@@ -4756,7 +4788,7 @@ int skipped;
         self.extract(good)
         # When success comes first, its rows and ids must survive unchanged.
         metadata = {"compilations", "compilation_args", "compilation_original_args", "diagnostics",
-                    "compilation_timings"}
+                    "compilation_timings", "compilation_languages"}
         baseline = {p.stem: p.read_bytes() for p in self.db.glob("*.facts")
                     if p.stem not in metadata}
         for order in [(good, bad), (bad, good)]:
@@ -4766,6 +4798,8 @@ int skipped;
                     commands = self.rows("compilations")
                     self.assertEqual([ok for *_, ok in commands],
                                      ["1" if cmd == good else "0" for cmd in order])
+                    self.assertCountEqual(self.rows("compilation_languages"),
+                                          [[unit, "C"] for unit, *_ in commands])
                     bad_unit, = [unit for unit, _, _, ok in commands if ok == "0"]
                     (owner, index, level, message, file, line, col), = self.rows("diagnostics")
                     self.assertEqual((owner, index, level, file, line, col),
@@ -4802,11 +4836,13 @@ int skipped;
     def test_failed_command_only(self):
         self.load_fixture("failed_command")
         self.extract(self.command())
-        self.assertEqual(self.rows("compilations")[0][-1], "0")
+        (unit, _, _, success), = self.rows("compilations")
+        self.assertEqual(success, "0")
+        self.assertEqual(self.rows("compilation_languages"), [[unit, "C"]])
         self.assertEqual({p.stem for p in self.db.glob("*.facts") if read_facts(p)},
                          {"compilations", "compilation_args", "compilation_original_args", "files", "folders",
                           "file_folders", "diagnostics", "extractor_builds", "project_roots",
-                          "compilation_timings"})
+                          "compilation_timings", "compilation_languages"})
 
     def test_missing_working_directory_between_successes(self):
         self.load_fixture("missing_directory")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 23 records the language that Clang selected for each command.
+  Use `compilation_languages` when compiler options override the file extension.
 - Schema 22 separates the form of a tag declaration from its scope.
   Use `tag_decl_forms` to find standalone and embedded declarations.
 - Schema 21 links each function declaration to its return type alias

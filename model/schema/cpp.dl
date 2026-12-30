@@ -17,6 +17,20 @@
 .decl compilations(compilation_id:Id, file_id:Id, directory:symbol, succeeded:number)
 .input compilations
 
+// `compilation_languages(compilation_id, language)`: the language that
+// Clang selected for the main file. A command can override the extension.
+//   e.g. `clang -x c++ -c unit.c` for `int n;` -> `(c, "C++")`
+//   `language`: Clang's name for the input language, such as `C` or `C++`.
+//               A C header has language `C`. An included header does not
+//               have a separate command unless the build also compiles it.
+//   A syntax error keeps the language. A command that fails before
+//   Clang selects the input has no row.
+// joins:
+//   `compilation_id` : join `compilations` for the file and outcome or
+//                      `compilation_args` for the command arguments.
+.decl compilation_languages(compilation_id:Id, language:symbol)
+.input compilation_languages
+
 // compilation_timings(compilation_id, phase, cpu_seconds, elapsed_seconds): process
 // CPU time and elapsed time in seconds. Add the three phases for
 // the cost of one command, including a failed attempt.
