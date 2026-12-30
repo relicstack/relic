@@ -1936,6 +1936,72 @@ int read(struct S *p) {return GET(p, NAME);}
                                ("cast", "WORD", 1), ("inside", "LIMIT", 1),
                                ("cast_sum", "WORD", 1), ("size_sum", "WORD", 1)])
 
+    def test_macro_paste_inputs(self):
+        self.load_fixture("macro_effects")
+        self.source.write_text("""\
+#define N 7
+#define M 4
+#define VAL_7 3
+#define VAL_N 4
+#define JOIN(x, y) x##y
+#define CAT(x, y) JOIN(x, y)
+#define BOTH(x, y) 1##x + 2##y
+#define PAIR(x, y) BOTH(x, y)
+int expanded = 1 + CAT(VAL_, N);
+int direct = JOIN(VAL_, N);
+int paired = PAIR(N, M);
+int nested = CAT(3, CAT(N, M));
+typedef int T7;
+int width = sizeof(CAT(T, N));
+""")
+        self.extract()
+        output = self.relic("query", self.root / "effects.dl", "--db", self.db, "--format", "json")
+        uses = {(r["var"], r["name"]) for r in json.loads(output)["result"]}
+        self.assertEqual({name for var, name in uses if var == "expanded"}, {"N", "CAT", "JOIN", "VAL_7"})
+        self.assertEqual({name for var, name in uses if var == "direct"}, {"JOIN", "VAL_N"})
+        self.assertIn(("width", "N"), uses)
+        self.assertIn(("nested", "M"), uses)
+        self.assertIn(("nested", "N"), uses)
+
+        # The two pastes in `PAIR(N, M)` produce `17` and `24`. Only the
+        # first number depends on `N`. Only the second depends on `M`.
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        values = {e: v for e, v, _ in self.rows("const_values")}
+        links = {(values.get(e), names[u]) for e, u in self.rows("expr_macro_tokens")
+                 if values.get(e) in ("17", "24") and names[u] in ("N", "M")}
+        self.assertEqual(links, {("17", "N"), ("24", "M")})
+
+    def test_pasted_operators_and_optional_arguments(self):
+        self.load_fixture("macro_effects")
+        self.source.write_text("""\
+#define JOIN(a, b) a##b
+#define CAT(a, b) JOIN(a, b)
+#define LT <
+#define GT >
+int shift = 1 CAT(LT, LT) 2;
+struct S { int field; };
+int read(struct S *p) { return p CAT(-, GT) field; }
+#define N 7
+#define LEFT(x, ...) __VA_OPT__(__VA_ARGS__)##x
+#define RIGHT(x, ...) x##__VA_OPT__(__VA_ARGS__)
+int left = LEFT(1, N);
+int right = RIGHT(2, N);
+int omitted = RIGHT(3);
+#define WIDE(x) L ## #x
+#define TEXT(x) WIDE(x)
+int width = sizeof(TEXT(1 + N + 2));
+#define OPTIONAL(x, ...) L ## #__VA_OPT__(x)
+int optional = sizeof(OPTIONAL(1 + N + 2, yes));
+""")
+        self.extract(self.command("-std=c23"))
+        output = self.relic("query", self.root / "effects.dl", "--db", self.db, "--format", "json")
+        uses = {(r["var"], r["name"]): r["uses"] for r in json.loads(output)["result"]}
+        self.assertEqual(uses["shift", "LT"], 2)
+        self.assertEqual({v for v, n in uses if n == "N"}, {"left", "right", "width", "optional"})
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        members = {e for e, k, _ in self.rows("exprs") if k == "MemberExpr"}
+        self.assertIn("GT", {names[u] for e, u in self.rows("expr_macro_tokens") if e in members})
+
     def test_macro_effects_do_not_reach_siblings(self):
         self.source.write_text("#define LIMIT 8\nint a = (1 + 2) * (3 + LIMIT);\n")
         self.extract()
