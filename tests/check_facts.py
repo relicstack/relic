@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 26)
+        self.assertEqual(self.metadata["schema_version"], 27)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -2110,6 +2110,52 @@ template <class T> struct Wrapper { T value; };
              for u in modes if (u, d) in members],
             [("-std=c++98", "0", "1"), ("-std=c++11", "1", "1")],
         )
+
+    def test_header_entry_order(self):
+        (self.root / "a.h").write_text('#pragma once\n#include "b.h"\n')
+        (self.root / "b.h").write_text('extern int item;\n')
+        (self.root / "forced.h").write_text('extern int forced;\n')
+        self.source.write_text('#include "a.h"\n' * 2 + '#include "b.h"\n')
+        commands = [self.command(), self.command("-include", "forced.h")]
+        for order in [commands, commands[::-1]]:
+            self.extract(*order)
+            files = dict(self.rows("files"))
+            forced = {u for u, _, arg in self.rows("compilation_args") if arg == "-include"}
+            self.assertCountEqual(
+                [(u in forced, int(i), Path(files[f]).name) for u, i, f in self.rows("header_entries")],
+                [(False, 0, "a.h"), (False, 1, "b.h"), (False, 2, "b.h"),
+                 (True, 0, "forced.h"), (True, 1, "a.h"), (True, 2, "b.h"), (True, 3, "b.h")],
+            )
+            self.assertEqual(sum(name == "a.h" for _, name, *_ in self.rows("includes")), 2)
+
+    def test_header_entry_rollback(self):
+        (self.root / "a.h").write_text("")
+        self.source.write_text('#include "a.h"\n#ifdef FAIL\n#error stop\n#endif\n')
+        good, bad = self.command(), self.command("-DFAIL")
+        for partial in [False, True]:
+            self.extract(good, bad, allow_partial=partial)
+            status = {u: ok for u, _, _, ok in self.rows("compilations")}
+            files = dict(self.rows("files"))
+            self.assertCountEqual(
+                [(status[u], i, Path(files[f]).name) for u, i, f in self.rows("header_entries")],
+                [("1", "0", "a.h")] + ([("0", "0", "a.h")] if partial else []),
+            )
+
+    def test_header_entry_main_file(self):
+        self.source.write_text('#ifndef ONCE\n#define ONCE\n#include "unit.c"\n#endif\n')
+        self.extract(self.command())
+        [(unit, main, _, _)] = self.rows("compilations")
+        self.assertEqual(self.rows("header_entries"), [[unit, "0", main]])
+
+    def test_header_entry_project_boundary(self):
+        with tempfile.TemporaryDirectory() as external:
+            Path(external, "external.h").write_text('#include "local.h"\n')
+            (self.root / "local.h").write_text('#define VALUE 5\n')
+            self.source.write_text('#include <external.h>\nint n = VALUE;\n')
+            self.extract(self.command("-I", external, "-I", str(self.root)))
+            files = dict(self.rows("files"))
+            self.assertEqual([(i, Path(files[f]).name) for _, i, f in self.rows("header_entries")],
+                             [("0", "local.h")])
 
     def test_offset_fields(self):
         self.source.write_text("""\
