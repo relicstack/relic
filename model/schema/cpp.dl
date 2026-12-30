@@ -1535,13 +1535,18 @@ written_locations(id, file, line, col, last, end_col) :-
 .decl macro_generated_by(node_id:Id, use_id:Id)
 .input macro_generated_by
 
-// expr_macro_tokens(expr_id, use_id): expansions at the ends of an
-// expression or inside casts, compound literals, type traits, offsetof,
-// va_arg, vector conversions and _Generic. A type has no expr_child edge, so sizeof(T)
-// needs a direct link to the invocation of T.
+// `expr_macro_tokens(expr_id, use_id)` links an expression to the macros
+// that supplied its first or last token. Include macros that supplied a
+// pasted token or operator. For example, define `N` as `7`, `JOIN(a,b)` as
+// `a##b` and `CAT(a,b)` as `JOIN(a,b)`. The call below produces `17`.
+//   e.g. `int x = CAT(1, N);` -> `(<17>, <N>)`
+// A type has no `expr_child` edge. In `sizeof(T)`, the expression needs
+// a direct link to the invocation of `T`. Include type names in casts,
+// compound literals, type traits, `offsetof`, `va_arg`, vector conversions
+// and `_Generic`.
 // joins:
-//   expr_id : join exprs for the expression
-//   use_id  : join macro_uses for the invocation
+//   `expr_id` : join `exprs` for the expression
+//   `use_id`  : join `macro_uses` for the invocation
 .decl expr_macro_tokens(expr_id:Id, use_id:Id)
 .input expr_macro_tokens
 

@@ -16,7 +16,9 @@
 #include "clang/Lex/TokenConcatenation.h"
 #include "clang/Lex/VariadicMacroSupport.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -751,6 +753,16 @@ public:
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
+  // Keep the tokens that can supply one side of `##`. For example, define
+  // `JOIN(a,b)` as `a##b` and `N` as `7`. If another macro expands `N` before
+  // it calls `JOIN(value_,7)`, the new name `value_7` also depends on `N`.
+  // A single call can join several pairs. Keep the parameter position in
+  // the definition so each new token gets only its own inputs.
+  struct PasteOperand {
+    SourceLocation parameter, first, last;
+  };
+  llvm::DenseMap<uint32_t, std::vector<PasteOperand>> paste_operands;
+
   uint32_t expansion_parent(SourceLocation loc) {
     // Find the parent of a nested macro expansion. When Clang expands
     // the argument in `PASS(NUM)`, `NUM` can arrive before `PASS` has an ID.
@@ -836,10 +848,13 @@ public:
     };
 
     auto body = mi.tokens();
+    bool has_paste = llvm::any_of(body, [](const Token &token) { return token.is(tok::hashhash); });
+    bool stringify_optional = false;
     VAOptDefinitionContext opt(pp);
     for (unsigned i = 0; i < body.size(); ++i) {
       const auto &token = body[i];
       if (mi.isVariadic() && opt.isVAOptToken(token) && i + 1 < body.size() && body[i + 1].is(tok::l_paren)) {
+        stringify_optional = i && body[i - 1].isOneOf(tok::hash, tok::hashat);
         opt.sawVAOptFollowedByOpeningParens(body[++i].getLocation());
         continue;
       }
@@ -864,10 +879,33 @@ public:
         continue;
       // Use the original tokens for `#x` and `a ## x`. If the definition also
       // uses `x` without either operator, expand `x` for the separate use.
-      if ((i && body[i - 1].isOneOf(tok::hash, tok::hashat, tok::hashhash)) ||
-          (i + 1 < body.size() && body[i + 1].is(tok::hashhash)))
+      bool stringify = i && body[i - 1].isOneOf(tok::hash, tok::hashat);
+      bool paste = (i && body[i - 1].is(tok::hashhash)) || (i + 1 < body.size() && body[i + 1].is(tok::hashhash));
+      const auto *first = args.getUnexpArgument(param);
+      if (!paste && !stringify) {
+        expand(param);
+        if (!opt.isInVAOpt() || !has_paste)
+          continue;
+        // The parentheses of `__VA_OPT__` can separate a parameter from
+        // `##`. For example, `1 ## __VA_OPT__(__VA_ARGS__)` expands the
+        // argument before it joins the first token to `1`.
+        first = args.getPreExpArgument(param, pp).data();
+      }
+      if (!has_paste)
         continue;
-      expand(param);
+      auto len = MacroArgs::getArgLength(first);
+      auto &operands = paste_operands[index];
+      if (stringify || (opt.isInVAOpt() && stringify_optional)) {
+        // A paste can add a prefix to a string. In `L ## #x`, every
+        // token in the argument contributes to the wide string.
+        for (unsigned j = 0; j < len; ++j) {
+          auto loc = first[j].getLocation();
+          if (loc.isMacroID())
+            operands.push_back({token.getLocation(), loc, loc});
+        }
+      } else if (len) {
+        operands.push_back({token.getLocation(), first->getLocation(), first[len - 1].getLocation()});
+      }
     }
   }
 
@@ -947,6 +985,55 @@ public:
     return best;
   }
 
+  // Find the expansions that supplied a pasted token. The result can be
+  // another macro name. Follow that name back to the paste even if the
+  // parser sees only the value of the last macro.
+  template <typename Record> void paste_inputs(SourceLocation loc, Record record) const {
+    if (!loc.isMacroID() || paste_operands.empty())
+      return;
+
+    llvm::SmallVector<SourceLocation, 4> todo{loc};
+    llvm::SmallDenseSet<SourceLocation, 8> visited;
+    while (!todo.empty()) {
+      auto token = todo.pop_back_val();
+      while (token.isMacroID() && visited.insert(token).second) {
+        auto spelling = sm.getImmediateSpellingLoc(token);
+        if (sm.isMacroArgExpansion(token)) {
+          token = spelling;
+          continue;
+        }
+        auto range = sm.getImmediateExpansionRange(token);
+        token = range.getBegin();
+        if (!token.isMacroID() || !sm.isWrittenInScratchSpace(spelling))
+          continue;
+        auto call = sm.getImmediateExpansionRange(token).getBegin();
+        auto it = paste_operands.find(expansion_at.lookup(call));
+        if (it == paste_operands.end())
+          continue;
+
+        // Only the last token on the left and the first token on the
+        // right take part in the paste. For example, if `A` expands to
+        // `1 + 2`, a paste with `3` on the right gives `1 + 23`.
+        auto begin = sm.getSpellingLoc(token);
+        auto end = sm.getSpellingLoc(range.getEnd());
+        // A long definition can contain many pastes. The operands are
+        // in source order. Start at the first parameter in this paste.
+        const auto &operands = it->second;
+        auto at =
+            std::lower_bound(operands.begin(), operands.end(), begin, [&](const PasteOperand &op, SourceLocation pos) {
+              return sm.isBeforeInTranslationUnit(op.parameter, pos);
+            });
+        for (; at != operands.end() && !sm.isBeforeInTranslationUnit(end, at->parameter); ++at) {
+          auto source = at->parameter == begin ? at->last : at->first;
+          if (auto use = expansion_id(source))
+            record(use);
+          if (source.isMacroID())
+            todo.push_back(source);
+        }
+      }
+    }
+  }
+
   // Save the order of the expanded tokens before sorting by position.
   // For example, if `ADD(x)` expands to `x + 1`, the caller supplies `n` in
   // `ADD(n)` and the definition supplies `+`. If `DUP(x)` uses `x` twice, the
@@ -994,9 +1081,11 @@ public:
       return;
     auto before = [&](SourceLocation a, SourceLocation b) { return sm.isBeforeInTranslationUnit(a, b); };
     auto it = std::lower_bound(macro_tokens.begin(), macro_tokens.end(), range.getBegin(), before);
-    for (; it != macro_tokens.end() && !before(range.getEnd(), *it); ++it)
+    for (; it != macro_tokens.end() && !before(range.getEnd(), *it); ++it) {
       if (auto use = expansion_id(*it))
         record(use);
+      paste_inputs(*it, record);
+    }
   }
 
   void EndOfMainFile() override {
