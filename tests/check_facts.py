@@ -1971,6 +1971,39 @@ int width = sizeof(CAT(T, N));
                  if values.get(e) in ("17", "24") and names[u] in ("N", "M")}
         self.assertEqual(links, {("17", "N"), ("24", "M")})
 
+    def test_stringified_macro_arguments(self):
+        self.load_fixture("macro_effects")
+        self.source.write_text("""\
+#define STR(x) #x
+#define TEXT(x) STR(x)
+#define N 7
+#define M 4
+#define FIRST(x, y) #x
+#define SELECT(x, y) FIRST(x, y)
+#define OPTIONAL(x, ...) #__VA_OPT__(x)
+const char *expanded = TEXT(1 + N + 2);
+const char *direct = STR(1 + N + 2);
+const char *adjacent = "[" TEXT(N) "]";
+const char *twice = TEXT(N + N);
+const char *selected = SELECT(N, M);
+const char *nested = TEXT(TEXT(N));
+const char *present = OPTIONAL(1 + N + 2, yes);
+const char *absent = OPTIONAL(1 + N + 2);
+#define QUESTION ?
+#define COLON :
+int condition = 1 QUESTION 2 COLON 3;
+""")
+        self.extract(self.command("-std=c23"))
+        output = self.relic("query", self.root / "effects.dl", "--db", self.db, "--format", "json")
+        uses = {(r["var"], r["name"]): r["uses"] for r in json.loads(output)["result"]}
+        # `STR(N)` copies the letter `N`. Only `TEXT(N)` expands it to `7`.
+        self.assertEqual({v: n for (v, name), n in uses.items() if name == "N"},
+                         {"expanded": 1, "adjacent": 1, "twice": 2, "selected": 1, "nested": 1, "present": 1})
+        self.assertNotIn(("selected", "M"), uses)
+        self.assertIn(("direct", "STR"), uses)
+        self.assertEqual(uses["nested", "STR"], 2)
+        self.assertEqual({name for v, name in uses if v == "condition"}, {"QUESTION", "COLON"})
+
     def test_pasted_operators_and_optional_arguments(self):
         self.load_fixture("macro_effects")
         self.source.write_text("""\
@@ -1997,6 +2030,7 @@ int optional = sizeof(OPTIONAL(1 + N + 2, yes));
         output = self.relic("query", self.root / "effects.dl", "--db", self.db, "--format", "json")
         uses = {(r["var"], r["name"]): r["uses"] for r in json.loads(output)["result"]}
         self.assertEqual(uses["shift", "LT"], 2)
+        self.assertEqual(uses["shift", "JOIN"], 1)
         self.assertEqual({v for v, n in uses if n == "N"}, {"left", "right", "width", "optional"})
         names = {u: n for u, n, *_ in self.rows("macro_uses")}
         members = {e for e, k, _ in self.rows("exprs") if k == "MemberExpr"}

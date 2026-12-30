@@ -753,15 +753,16 @@ public:
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
-  // Keep the tokens that can supply one side of `##`. For example, define
+  // When a macro uses `#` or `##`, the result has a new spelling. Keep
+  // the input tokens before the preprocessor replaces them. For example, define
   // `JOIN(a,b)` as `a##b` and `N` as `7`. If another macro expands `N` before
   // it calls `JOIN(value_,7)`, the new name `value_7` also depends on `N`.
   // A single call can join several pairs. Keep the parameter position in
   // the definition so each new token gets only its own inputs.
-  struct PasteOperand {
+  struct TokenInput {
     SourceLocation parameter, first, last;
   };
-  llvm::DenseMap<uint32_t, std::vector<PasteOperand>> paste_operands;
+  llvm::DenseMap<uint32_t, std::vector<TokenInput>> token_inputs;
 
   uint32_t expansion_parent(SourceLocation loc) {
     // Find the parent of a nested macro expansion. When Clang expands
@@ -848,7 +849,6 @@ public:
     };
 
     auto body = mi.tokens();
-    bool has_paste = llvm::any_of(body, [](const Token &token) { return token.is(tok::hashhash); });
     bool stringify_optional = false;
     VAOptDefinitionContext opt(pp);
     for (unsigned i = 0; i < body.size(); ++i) {
@@ -884,20 +884,21 @@ public:
       const auto *first = args.getUnexpArgument(param);
       if (!paste && !stringify) {
         expand(param);
-        if (!opt.isInVAOpt() || !has_paste)
+        if (!opt.isInVAOpt())
           continue;
         // The parentheses of `__VA_OPT__` can separate a parameter from
         // `##`. For example, `1 ## __VA_OPT__(__VA_ARGS__)` expands the
         // argument before it joins the first token to `1`.
         first = args.getPreExpArgument(param, pp).data();
       }
-      if (!has_paste)
-        continue;
       auto len = MacroArgs::getArgLength(first);
-      auto &operands = paste_operands[index];
+      auto &operands = token_inputs[index];
       if (stringify || (opt.isInVAOpt() && stringify_optional)) {
-        // A paste can add a prefix to a string. In `L ## #x`, every
-        // token in the argument contributes to the wide string.
+        // Every token in the argument contributes to the string. For
+        // example, define `STR(x)` as `#x`, `TEXT(x)` as `STR(x)` and `N` as `7`.
+        // In `TEXT(1 + N + 2)`, the middle token comes from `N`. In
+        // `STR(1 + N + 2)`, the preprocessor copies the name `N` as text.
+        // A paste can also add a prefix to the string, as in `L ## #x`.
         for (unsigned j = 0; j < len; ++j) {
           auto loc = first[j].getLocation();
           if (loc.isMacroID())
@@ -985,13 +986,26 @@ public:
     return best;
   }
 
-  // Find the expansions that supplied a pasted token. The result can be
+  // An expression and each enclosing expression can start at the same
+  // token. Trace that token once after all expansions have an ID.
+  mutable llvm::DenseMap<SourceLocation, llvm::SmallVector<uint32_t, 2>> inputs_by_token;
+
+  // Find the expansions that supplied a string or a pasted token. The result can be
   // another macro name. Follow that name back to the paste even if the
   // parser sees only the value of the last macro.
-  template <typename Record> void paste_inputs(SourceLocation loc, Record record) const {
-    if (!loc.isMacroID() || paste_operands.empty())
+  template <typename Record> void generated_inputs(SourceLocation loc, Record record) const {
+    if (!loc.isMacroID() || token_inputs.empty())
       return;
+    auto [entry, fresh] = inputs_by_token.try_emplace(loc);
+    auto &uses = entry->second;
+    if (fresh)
+      collect_inputs(loc, uses);
+    for (auto use : uses)
+      record(use);
+  }
 
+  void collect_inputs(SourceLocation loc, llvm::SmallVectorImpl<uint32_t> &uses) const {
+    llvm::SmallDenseSet<uint32_t, 8> recorded;
     llvm::SmallVector<SourceLocation, 4> todo{loc};
     llvm::SmallDenseSet<SourceLocation, 8> visited;
     while (!todo.empty()) {
@@ -1007,8 +1021,8 @@ public:
         if (!token.isMacroID() || !sm.isWrittenInScratchSpace(spelling))
           continue;
         auto call = sm.getImmediateExpansionRange(token).getBegin();
-        auto it = paste_operands.find(expansion_at.lookup(call));
-        if (it == paste_operands.end())
+        auto it = token_inputs.find(expansion_at.lookup(call));
+        if (it == token_inputs.end())
           continue;
 
         // Only the last token on the left and the first token on the
@@ -1016,17 +1030,17 @@ public:
         // `1 + 2`, a paste with `3` on the right gives `1 + 23`.
         auto begin = sm.getSpellingLoc(token);
         auto end = sm.getSpellingLoc(range.getEnd());
-        // A long definition can contain many pastes. The operands are
-        // in source order. Start at the first parameter in this paste.
+        // A definition can produce several strings or pasted tokens.
+        // Start at the first parameter in the range of this token.
         const auto &operands = it->second;
         auto at =
-            std::lower_bound(operands.begin(), operands.end(), begin, [&](const PasteOperand &op, SourceLocation pos) {
+            std::lower_bound(operands.begin(), operands.end(), begin, [&](const TokenInput &op, SourceLocation pos) {
               return sm.isBeforeInTranslationUnit(op.parameter, pos);
             });
         for (; at != operands.end() && !sm.isBeforeInTranslationUnit(end, at->parameter); ++at) {
           auto source = at->parameter == begin ? at->last : at->first;
-          if (auto use = expansion_id(source))
-            record(use);
+          if (auto use = expansion_id(source); use && recorded.insert(use).second)
+            uses.push_back(use);
           if (source.isMacroID())
             todo.push_back(source);
         }
@@ -1084,7 +1098,7 @@ public:
     for (; it != macro_tokens.end() && !before(range.getEnd(), *it); ++it) {
       if (auto use = expansion_id(*it))
         record(use);
-      paste_inputs(*it, record);
+      generated_inputs(*it, record);
     }
   }
 

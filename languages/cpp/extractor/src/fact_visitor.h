@@ -1074,24 +1074,34 @@ public:
     auto add = [&](SourceLocation loc) {
       if (auto use = tracer.expansion_id(loc))
         record(use);
-      tracer.paste_inputs(loc, record);
+      tracer.generated_inputs(loc, record);
     };
     add(expr->getBeginLoc());
     add(expr->getEndLoc());
+    // Adjacent strings form one literal. In `"[" TEXT(N) "]"`, neither
+    // end of the literal tells a query which macro supplied the middle.
+    if (auto *literal = dyn_cast<StringLiteral>(expr))
+      for (unsigned i = 1; i + 1 < literal->getNumConcatenated(); ++i)
+        add(literal->getStrTokenLoc(i));
     // A paste can form the operator between two operands. For example,
     // a macro can join two `<` tokens to form `<<`.
     if (auto *binary = dyn_cast<BinaryOperator>(expr))
-      tracer.paste_inputs(binary->getOperatorLoc(), record);
-    else if (auto *member = dyn_cast<MemberExpr>(expr))
-      tracer.paste_inputs(member->getOperatorLoc(), record);
+      add(binary->getOperatorLoc());
+    else if (auto *conditional = dyn_cast<AbstractConditionalOperator>(expr)) {
+      add(conditional->getQuestionLoc());
+      add(conditional->getColonLoc());
+    } else if (auto *member = dyn_cast<MemberExpr>(expr))
+      add(member->getOperatorLoc());
     else if (auto *call = dyn_cast<CXXOperatorCallExpr>(expr))
-      tracer.paste_inputs(call->getOperatorLoc(), record);
+      add(call->getOperatorLoc());
     else if (auto *member = dyn_cast<CXXDependentScopeMemberExpr>(expr))
-      tracer.paste_inputs(member->getOperatorLoc(), record);
+      add(member->getOperatorLoc());
     else if (auto *member = dyn_cast<UnresolvedMemberExpr>(expr))
-      tracer.paste_inputs(member->getOperatorLoc(), record);
+      add(member->getOperatorLoc());
     else if (auto *rewrite = dyn_cast<CXXRewrittenBinaryOperator>(expr))
-      tracer.paste_inputs(rewrite->getOperatorLoc(), record);
+      add(rewrite->getOperatorLoc());
+    else if (auto *destructor = dyn_cast<CXXPseudoDestructorExpr>(expr))
+      add(destructor->getOperatorLoc());
     // A cast can contain an entire statement expression. Scan only the
     // type between the parentheses. Use `expr_child` to find the value.
     auto type = [&](const TypeSourceInfo *info) {
