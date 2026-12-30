@@ -1315,6 +1315,33 @@ public:
     return true;
   }
 
+  // Record the field name so a query can highlight `value` in `p->value`.
+  // Keep the full expression in `locations`. The two ranges share the
+  // expression ID, even when the field declaration is in a system header.
+  void emit_field_access(uint32_t id, const MemberExpr *access, const FieldDecl *field) {
+    auto loc = access->getMemberLoc();
+    if (!field->getIdentifier() || loc.isInvalid())
+      return;
+
+    // A macro can pass a field name to another macro. For example,
+    // `#define READ(p, f) ((p)->f)` takes the name from its second argument.
+    // In `READ(p, value)`, follow each substitution back to `value`.
+    auto &sm = ctx.getSourceManager();
+    while (sm.isMacroArgExpansion(loc))
+      loc = sm.getImmediateSpellingLoc(loc);
+
+    // If the definition supplies the name, the caller has no separate
+    // field token. For example, `#define GET(p) ((p)->value)` supplies
+    // `value` in `GET(p)`. Mark the range as a macro invocation.
+    auto &lang = ctx.getLangOpts();
+    auto range = CharSourceRange::getTokenRange(loc, loc);
+    if (loc.isMacroID()) {
+      auto written = Lexer::makeFileCharRange(range, sm, lang);
+      range = written.isValid() ? written : sm.getExpansionRange(loc);
+    }
+    ::emit_location(writer, sm, lang, id, range, Rel::field_accesses, field->getNameAsString(), loc.isMacroID());
+  }
+
   bool VisitMemberExpr(MemberExpr *me) {
     ValueDecl *vd = me->getMemberDecl();
     // A member access such as `w->n` can pass through an unnamed `union`.
@@ -1341,6 +1368,8 @@ public:
     uint32_t expr_id = emit_location_by_node_id(me);
     emit_expr_text(expr_id, me);
     writer.row(Rel::member_refs, expr_id, vd_id, enc_func());
+    if (auto *field = dyn_cast<FieldDecl>(vd))
+      emit_field_access(expr_id, me, field);
     return true;
   }
 

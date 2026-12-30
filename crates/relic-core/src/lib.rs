@@ -58,7 +58,7 @@ pub struct DbMeta {
 
 const DB_META_VERSION: u32 = 1;
 /// The fact schema that this release writes.
-pub const SCHEMA_VERSION: u32 = 12;
+pub const SCHEMA_VERSION: u32 = 13;
 const DB_META_FILE: &str = "relic-db.json";
 
 /// Select one source for the facts:

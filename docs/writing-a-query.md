@@ -99,6 +99,47 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Locate a field name
+
+A query can highlight a field name or the expression that contains it.
+For example, the following assignment writes one field.
+
+```c
+struct State { int value; };
+void set(struct State *p) {
+    p->value = 1;
+}
+```
+
+The query below shows both positions. Join `field_accesses` and
+`get_location` on the expression ID. Keep the ID in the result to
+distinguish repeated uses of a macro argument.
+
+```souffle
+#include "lib/stdlib.dl"
+
+.decl result(id:Id, name:symbol, file:symbol, line:number, col:number, access_line:number, access_col:number)
+.output result
+
+result(id, name, file, line, col, access_line, access_col) :-
+    field_accesses(id, f, line, col, _, _, name, 0), files(f, file),
+    get_location(id, file, access_line, _, access_col, _).
+```
+
+On line 3, `value` starts at column 8. The access `p->value` starts at
+column 5. The final `0` selects names written in the source. Replace
+`0` with `_` to include names supplied by a macro definition. For these
+names, the range covers the macro invocation. For example, if
+`#define GET(p) ((p)->value)` supplies the name, both ranges in
+`GET(p)` cover the invocation. If `#define READ(p, f) ((p)->f)`
+takes the name as an argument, `field_accesses` points to `value` in
+`READ(p, value)`. The access spans the invocation because the macro
+definition supplies the operator.
+
+Use `member_refs(id, field_id, _)` to find the field declaration. A
+field declared outside the project can have a name and a position in
+`field_accesses` even when `fields` has no row for its declaration.
+
 ## Find a call inside a macro argument
 
 Suppose a macro checks two calls on different lines.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 13 records [field names and their source ranges](docs/writing-a-query.md#locate-a-field-name)
+  in `field_accesses`. Use `get_location` for the whole access.
+  Rebuild existing databases to use the new relation.
 - Schema 12 keeps [expression ranges inside macro arguments](docs/writing-a-query.md#find-a-call-inside-a-macro-argument).
   Rebuild existing databases. The query library uses `get_location` to
   highlight the expression. Use `get_expansion_location` to highlight
