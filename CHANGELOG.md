@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Schema 15 records [parameter and return types at each declaration](docs/writing-a-query.md#compare-a-prototype-with-its-definition)
+  and the source range of each declared name. Queries can also find the
+  function that contains a local type and follow uses of predefined
+  names such as `__func__`. Rebuild existing databases to use these facts.
 - Schema 14 records the [type of each variable declaration](docs/writing-a-query.md#find-the-type-of-a-variable-declaration)
   in `var_decl_types`. Rebuild existing databases to use the new relation.
 - Schema 13 records [field names and their source ranges](docs/writing-a-query.md#locate-a-field-name)

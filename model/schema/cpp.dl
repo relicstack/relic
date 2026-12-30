@@ -191,6 +191,55 @@ compilation_nodes(unit, node) :-
 .decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
 .input func_decls
 
+// `func_decl_returns(decl_id, type_id, spelling)`: the return type at one
+// prototype or definition. A function can use different type names.
+//   e.g. `typedef int Count; Count f(void); int f(void) { return 1; }` -> `(d1, <int>, "Count")`,
+//                                                                         `(d2, <int>, "int")`
+//   Both declarations return an `int`. Only the prototype uses `Count`.
+//   `spelling`: the type name that Clang prints after macro expansion.
+//               A function declared through a `typedef` gets its return
+//               type from that alias. Clang can change the spacing.
+// joins:
+//   `decl_id` : join `func_decls(decl_id, func_id, _)` for the function or
+//               `get_location(decl_id, ...)` for the declaration
+//   `type_id` : join `types(type_id, name)` for the canonical type at this
+//               declaration. For `auto`, use the type after deduction.
+.decl func_decl_returns(decl_id:Id, type_id:Id, spelling:symbol)
+.input func_decl_returns
+
+// `decl_names(decl_id, file_id, begin_line, begin_column, end_line, end_column, name, from_macro)`:
+// the identifier at a declaration. Use this range to highlight the name
+// when the declaration contains more than one variable.
+//   e.g. `int x, y;` -> `(d1, file, 1, 5, 1, 5, "x", 0)`,
+//                       `(d2, file, 1, 8, 1, 8, "y", 0)`
+//   Lines and byte columns start at `1`. The last byte is included.
+//   `name`: the identifier after expansion. Unnamed declarations have no row.
+//   `from_macro`: `0` for a written name, including a macro argument.
+//                 If a macro supplies the name, the range covers the
+//                 invocation and `from_macro` is `1`.
+// joins:
+//   `decl_id` : join `func_decls`, `var_decls`, `param_decls`, `tag_decls`,
+//               `typedef_decls` or `member_decls` on the first ID.
+//               Use `get_location(decl_id, ...)` for the whole declaration.
+//   `file_id` : join `files(file_id, path)` for the source path
+.decl decl_names(decl_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number, name:symbol, from_macro:number)
+.input decl_names
+
+// `member_decls(decl_id, member_id)`: the declaration of a named field
+// or an enumerator. Each command can select a different name position.
+//   e.g. `struct S { int x; }; enum Color { RED };` -> `(d1, <x>)`,
+//                                                      `(d2, <RED>)`
+//   In `struct S { int PICK(x, x); };`, two definitions of `PICK` can
+//   select different arguments. The field ID stays the same. Each name
+//   position has a separate declaration ID.
+// joins:
+//   `decl_id`   : join `decl_names` for the name and its position or
+//                 `compilation_nodes(unit, decl_id)` for the command
+//   `member_id` : join `fields` for a field or `enum_constants` for an
+//                 enumerator on the first ID
+.decl member_decls(decl_id:Id, member_id:Id)
+.input member_decls
+
 // func_decl_typedefs(decl_id, alias_id): the typedef used to declare a
 // function. A typedef for just the return type or a parameter has no row.
 //   e.g. `typedef int Handler(int); Handler run;` -> (<run>, <Handler>)
@@ -245,6 +294,23 @@ compilation_nodes(unit, node) :-
 //   param_id : join func_params(param_id, type_id, func_id, index)
 .decl param_decls(site_id:Id, decl_id:Id, index:number, param_id:Id, name:symbol)
 .input param_decls
+
+// `param_decl_types(site_id, type_id, declared_type_id)`: the parameter
+// type at one written declaration, including a prototype with no body.
+//   e.g. `void f(int a[4]); void f(int *p) {}` -> `(s1, <int *>, <int[4]>)`,
+//                                                 `(s2, <int *>, <int *>)`
+//   The prototype declares an array. The definition declares a pointer.
+//   The function receives a pointer in both cases. An unnamed parameter
+//   has a row. A parameter supplied only by a function `typedef` does not.
+// joins:
+//   `site_id`          : join `param_decls(site_id, decl_id, index, _, name)`
+//                        for the parameter name and position. Join
+//                        `param_array_bounds(decl_id, index, _, _)` for the bound.
+//   `type_id`          : join `types(type_id, name)` for the adjusted type
+//   `declared_type_id` : join `types(declared_type_id, name)` for the type
+//                        before conversion of an array or function to a pointer
+.decl param_decl_types(site_id:Id, type_id:Id, declared_type_id:Id)
+.input param_decl_types
 
 // param_array_bounds(decl_id, index, expr_id, modifier): the outer
 // brackets written on a function parameter, before conversion to a pointer.
@@ -574,6 +640,26 @@ compilation_nodes(unit, node) :-
 //             written func_decls sites.
 .decl generated_nodes(node_id:Id, kind:symbol)
 .input generated_nodes
+
+// `predefined_names(expr_id, array_id, name, type_id, func_id)`: a use
+// of the character array that the compiler supplies for a function name.
+//   e.g. `const char *run(void) { return __func__; }` -> `(e, a, "__func__", <const char[4]>, <run>)`
+//   The array contains `"run"` and the terminating zero. A second use of
+//   `__func__` in the same body has another expression ID and the same
+//   array ID. The array has no written declaration in `var_decls`.
+//   `name`: the identifier, such as `__func__` or `__PRETTY_FUNCTION__`.
+//           The text of the second identifier can include a signature.
+// joins:
+//   `expr_id`  : join `get_location(expr_id, ...)` for the use. Follow
+//                `expr_child(expr_id, child, 0, _)` to `const_values(child, value, _)`
+//                for the string that the compiler supplied.
+//   `array_id` : join `predefined_names` on this ID for other uses of the
+//                same array. A block literal has its own array.
+//   `type_id`  : join `array_sizes(type_id, count, _, _)` for the length
+//   `func_id`  : join `functions(func_id, name, _, _)` for the enclosing
+//                function. A block outside a function uses `0`.
+.decl predefined_names(expr_id:Id, array_id:Id, name:symbol, type_id:Id, func_id:Id)
+.input predefined_names
 
 // exprs(expr_id, kind, enc_func_id): the kind of an expression node. One row per expression.
 // Binary/unary operators fold in the operator, so the operator is queryable
@@ -1051,6 +1137,19 @@ compilation_nodes(unit, node) :-
 //   decl_id : join tag_decls or typedef_decls for the declared type or alias
 .decl type_decl_scopes(decl_id:Id, scope:symbol)
 .input type_decl_scopes
+
+// `type_decl_functions(decl_id, func_id)`: the function that contains a
+// tag or a `typedef`. Two functions can declare a type with the same name.
+//   e.g. `void f(void) { struct S { int x; }; }` -> `(<S declaration>, <f>)`
+//   A tag in the parameter list or inside a local record also belongs
+//   to the enclosing function. A file-scope type has no row, even if
+//   a function uses the type.
+// joins:
+//   `decl_id` : join `tag_decls` or `typedef_decls` for the type declaration
+//               and `type_decl_scopes` for the immediate scope
+//   `func_id` : join `functions(func_id, name, _, _)` for the function name
+.decl type_decl_functions(decl_id:Id, func_id:Id)
+.input type_decl_functions
 
 // typedefs(alias_id, name, type_id, base_id): a type alias and its
 // canonical type. Different aliases can name the same type. Each written

@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 14)
+        self.assertEqual(self.metadata["schema_version"], 15)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -882,6 +882,293 @@ __typeof__(g) h;
         self.assertIn([expr, "4", next(f for d, f, _ in self.rows("func_decls") if d == site)],
                       self.rows("expr_text"))
         self.assertEqual({line for node, _, line, *_ in self.rows("locations") if node == site}, {"3"})
+
+    def test_parameter_types_at_each_site(self):
+        self.load_fixture("declaration_sites")
+        self.extract()
+        names = {site: name for site, _, _, _, name in self.rows("param_decls")}
+        pairs = self.rows("param_decl_types")
+        self.assertCountEqual([site for site, _, _ in pairs], names.keys())
+        self.assertCountEqual([(names[site], adjusted, original)
+                               for site, t, declared in pairs
+                               for key, adjusted in self.rows("types") if key == t
+                               for other, original in self.rows("types") if other == declared], [
+            ("values", "int *", "int[4]"), ("p", "int *", "int *"),
+            ("", "int *", "int[8]"), ("cb", "int (*)(int)", "int (int)"),
+            ("a", "int *", "int[static 4]"), ("b", "int *const", "int[const 4]"),
+            ("plain", "int *", "int[4]"),
+        ])
+        # The parameter of `process` comes from `Handler`. The declaration
+        # of `process` has no parameter list and adds no parameter site.
+        self.assertEqual(len(names), 7)
+        self.assertEqual([name for _, name, kind, _, _ in self.rows("variables")
+                          if kind == "Parameter"], ["p"])
+
+    def test_parameter_type_per_command(self):
+        self.source.write_text("void f(int a[N]);\n")
+        self.extract(self.command("-DN=4"), self.command("-DN=8"))
+        args = {u: arg[-1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DN=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(n, types[t], types[declared])
+                               for site, t, declared in self.rows("param_decl_types")
+                               for u, n in args.items() if (u, site) in members],
+                              [("4", "int *", "int[4]"), ("8", "int *", "int[8]")])
+
+    def test_parameter_type_with_variable_bound(self):
+        self.source.write_text("void f(int n, int a[static n], int b[*]);\n")
+        self.extract(self.command("-std=c17"))
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(types[t], types[declared]) for _, t, declared in self.rows("param_decl_types")],
+                              [("int", "int"), ("int *", "int[static n]"), ("int *", "int[*]")])
+        self.assertCountEqual([(index, modifier) for _, index, _, modifier in self.rows("param_array_bounds")],
+                              [("1", "static"), ("2", "star")])
+
+    def test_return_type_at_each_site(self):
+        self.load_fixture("declaration_sites")
+        self.extract()
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        sites = {d: (functions[f], defined) for d, f, defined in self.rows("func_decls")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(*sites[d], types[t], spelling) for d, t, spelling in self.rows("func_decl_returns")],
+                              [("read_count", "0", "int", "Count"), ("read_count", "1", "int", "int"),
+                               ("inspect", "0", "void", "void"), ("process", "0", "int", "int")])
+
+    def test_return_type_before_merging_declarations(self):
+        self.source.write_text("""\
+int (*f(void))[4];
+int (*f(void))[];
+enum E { A };
+unsigned g(void);
+enum E g(void);
+struct S { int x; };
+struct S *find(void);
+int (*callback(void))(int);
+""")
+        self.extract(self.command("-std=c17"))
+        lines = {d: line for d, _, line, *_ in self.rows("decl_names")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(lines[d], types[t], spelling) for d, t, spelling in self.rows("func_decl_returns")],
+                              [("1", "int (*)[4]", "int (*)[4]"), ("2", "int (*)[]", "int (*)[]"),
+                               ("4", "unsigned int", "unsigned int"), ("5", "enum E", "enum E"),
+                               ("7", "struct S *", "struct S *"), ("8", "int (*)(int)", "int (*)(int)")])
+
+    def test_return_spelling_in_each_language_mode(self):
+        self.source.write_text("struct { int x; } make(void);\n_Bool ready(void);\n")
+        self.extract(self.command("-std=c17"), self.command("-std=c23"))
+        args = {u: arg for u, _, arg in self.rows("compilation_args") if arg.startswith("-std=")}
+        members = set(self.membership())
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        self.assertCountEqual([(arg, names[d], spelling) for d, _, spelling in self.rows("func_decl_returns")
+                               for u, arg in args.items() if (u, d) in members],
+                              [("-std=c17", "ready", "_Bool"), ("-std=c23", "ready", "bool"),
+                               ("-std=c17", "make", "struct (unnamed)"),
+                               ("-std=c23", "make", "struct (unnamed)")])
+
+    def test_return_spelling_per_command(self):
+        self.source.write_text("typedef int Count; typedef int Size; RESULT *find(void);\n")
+        self.extract(self.command("-DRESULT=Count"), self.command("-DRESULT=Size"))
+        args = {u: arg.split("=")[1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DRESULT=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(name, types[t], spelling) for d, t, spelling in self.rows("func_decl_returns")
+                               for u, name in args.items() if (u, d) in members],
+                              [("Count", "int *", "Count *"), ("Size", "int *", "Size *")])
+
+    def test_declaration_name_ranges(self):
+        self.load_fixture("identifier_locations")
+        self.extract()
+        lines = self.source.read_text().splitlines()
+        locs = {d: int(line) for d, _, line, *_ in self.rows("locations")}
+        spans = []
+        for d, _, line, col, last, end, name, macro in self.rows("decl_names"):
+            self.assertEqual(line, last)
+            self.assertIn(d, locs)
+            text = lines[int(line) - 1][int(col) - 1:int(end)]
+            spans.append((name, text, macro))
+        written = ["x", "y", "total", "Row", "value", "Entry", "Color", "RED", "use", "row"]
+        self.assertCountEqual(spans, [(name, name, "0") for name in written] +
+                              [("generated", "FIXED()", "1"), ("item_count", "JOIN(item)", "1")])
+
+    def test_function_name_on_next_line(self):
+        self.load_fixture("declaration_sites")
+        self.extract()
+        starts = {d: line for d, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(starts[d], line, col, end) for d, _, line, col, _, end, name, _ in self.rows("decl_names")
+                               if name == "read_count"], [("4", "5", "1", "10"), ("6", "6", "5", "14")])
+
+    def test_macro_selects_name_position(self):
+        # The same identifier appears in both arguments. The selected
+        # column depends on the macro definition for this command.
+        self.source.write_text("int PICK(x, x);\n")
+        self.extract(self.command("-DPICK(a,b)=a"), self.command("-DPICK(a,b)=b"))
+        args = {u: arg[-1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DPICK")}
+        members = set(self.membership())
+        self.assertCountEqual([(a, col, name) for d, _, _, col, _, _, name, _ in self.rows("decl_names")
+                               for u, a in args.items() if (u, d) in members],
+                              [("a", "10", "x"), ("b", "13", "x")])
+
+    def test_macro_selects_member_position(self):
+        self.source.write_text("struct S { int PICK(x,x); };\nenum E { PICK(A,A) };\n")
+        self.extract(self.command("-DPICK(a,b)=a"), self.command("-DPICK(a,b)=b"))
+        args = {u: arg[-1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DPICK")}
+        members = set(self.membership())
+        field, = [f for f, name, *_ in self.rows("fields") if name == "x"]
+        constant, = [e for e, name, *_ in self.rows("enum_constants") if name == "A"]
+        sites = dict(self.rows("member_decls"))
+        self.assertCountEqual([(a, sites[d], col) for d, _, _, col, *_ in self.rows("decl_names") if d in sites
+                               for u, a in args.items() if (u, d) in members],
+                              [("a", field, "21"), ("b", field, "23"), ("a", constant, "15"), ("b", constant, "17")])
+
+    def test_conditional_name_position(self):
+        # Both commands see the same type, name and array bound.
+        # Only the line of the identifier changes.
+        choice = "\n#ifdef FIRST\nx\n#else\nx\n#endif\n[4]"
+        self.source.write_text(f"""\
+struct S {{ int{choice}; }};
+void f(int{choice});
+void g(void) {{ int{choice}; }}
+""")
+        self.extract(self.command("-DFIRST"), self.command("-DSECOND"))
+        args = {u: arg for u, _, arg in self.rows("compilation_args") if arg in ("-DFIRST", "-DSECOND")}
+        members = set(self.membership())
+        self.assertCountEqual([(args[u], int(line)) for d, _, line, _, _, _, name, _ in self.rows("decl_names")
+                               for u in args if name == "x" and (u, d) in members],
+                              [("-DFIRST", 3), ("-DSECOND", 5), ("-DFIRST", 10), ("-DSECOND", 12),
+                               ("-DFIRST", 17), ("-DSECOND", 19)])
+
+    def test_array_bound_from_parameter_alias(self):
+        self.source.write_text("typedef int Buf[N];\nvoid f(Buf b);\n")
+        self.extract(self.command("-DN=4"), self.command("-DN=8"))
+        args = {u: arg[-1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DN=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(n, types[t], types[declared]) for site, t, declared in self.rows("param_decl_types")
+                               for u, n in args.items() if (u, site) in members],
+                              [("4", "int *", "int[4]"), ("8", "int *", "int[8]")])
+
+    def test_predefined_name_with_parameter_alias(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef int Size;
+int f(T x) { return sizeof __PRETTY_FUNCTION__; }
+""")
+        self.extract(self.command("-DT=Count"), self.command("-DT=Size"))
+        args = {u: arg.split("=")[1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DT=")}
+        members = set(self.membership())
+        values = {e: text for e, text, _ in self.rows("const_values")}
+        children = {e: c for e, c, i, _ in self.rows("expr_child") if i == "0"}
+        uses = self.rows("predefined_names")
+        self.assertEqual(len({a for _, a, *_ in uses}), 2)
+        self.assertCountEqual([(name, values[children[e]]) for e, a, *_ in uses
+                               for u, name in args.items() if (u, e) in members],
+                              [("Count", "int f(Count)"), ("Size", "int f(Size)")])
+
+    def test_name_after_multiline_type(self):
+        self.source.write_text("""\
+void f(const char
+       *name) {
+    typedef struct {
+        int value;
+    } Value;
+}
+""")
+        self.extract()
+        starts = {d: line for d, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(name, starts[d], line) for d, _, line, _, _, _, name, _ in self.rows("decl_names")
+                               if name in ("name", "Value")], [("name", "1", "2"), ("Value", "3", "5")])
+
+    def test_local_type_owners(self):
+        self.load_fixture("local_type_owners")
+        self.extract()
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        tags = {site: name for site, _, name, _ in self.rows("tag_decls")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        tags.update({site: aliases[a] for site, a in self.rows("typedef_decls")})
+        scopes = dict(self.rows("type_decl_scopes"))
+        self.assertCountEqual([(tags[d], scopes[d], functions[f]) for d, f in self.rows("type_decl_functions")], [
+            ("Outer", "Function", "first"), ("Item", "Record", "first"), ("", "Typedef", "first"),
+            ("Value", "Function", "first"), ("Mode", "Function", "first"),
+            ("Item", "Function", "second"), ("Value", "Function", "second"),
+        ])
+
+    def test_tag_owner_in_callback_parameter(self):
+        self.source.write_text("""\
+struct Global { int n; };
+void (*fp)(struct Hidden *);
+void FN(void (*cb)(struct S { struct R { int n; } x; } *, struct Global *));
+""")
+        self.extract(self.command("-DFN=f"), self.command("-DFN=g"))
+        args = {u: arg[-1] for u, _, arg in self.rows("compilation_args") if arg.startswith("-DFN=")}
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        members = set(self.membership())
+        self.assertCountEqual([(args[u], tags[d], functions[f]) for d, f in self.rows("type_decl_functions")
+                               for u in args if (u, d) in members],
+                              [("f", "S", "f"), ("f", "R", "f"), ("g", "S", "g"), ("g", "R", "g")])
+
+    def test_shared_return_type_has_no_parameter_owner(self):
+        # The callback type belongs to both declarations. The parameter
+        # list of each function contains only `void`.
+        self.source.write_text("""\
+typeof(void (*)(struct S { int n; } *)) a(void), b(void);
+void outer(void) {
+    typeof(void (*)(struct T { int n; } *)) c(void), d(void);
+}
+""")
+        self.extract(self.command("-std=gnu11"))
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        self.assertCountEqual(tags.values(), ["S", "T"])
+        self.assertEqual([(tags[d], functions[f]) for d, f in self.rows("type_decl_functions")],
+                         [("T", "outer")])
+
+    def test_predefined_name_arrays(self):
+        self.load_fixture("predefined_names")
+        self.extract()
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        values = {e: text for e, text, _ in self.rows("const_values")}
+        children = {e: c for e, c, i, _ in self.rows("expr_child") if i == "0"}
+        lengths = {t: int(n) for t, n, *_ in self.rows("array_sizes")}
+        uses = self.rows("predefined_names")
+        self.assertCountEqual([(functions[f], name, values[children[e]], lengths[t]) for e, _, name, t, f in uses], [
+            ("run", "__func__", "run", 4), ("run", "__func__", "run", 4), ("next", "__func__", "next", 5),
+            ("length", "__FUNCTION__", "length", 7), ("length", "__PRETTY_FUNCTION__", "int length(void)", 17),
+        ])
+        self.assertEqual(len({e for e, *_ in uses}), 5)
+        self.assertEqual(len({a for _, a, *_ in uses}), 4)
+        self.assertEqual(len({a for _, a, _, _, f in uses if functions[f] == "run"}), 1)
+        self.assertFalse(any(name.startswith("__") for _, name, *_ in self.rows("variables")))
+
+    def test_predefined_name_in_parameter_list(self):
+        self.source.write_text("""\
+void f(int a[sizeof __func__]) { (void)__func__; }
+void outer(void) {
+    void g(int a[sizeof __func__]);
+    (void)__func__;
+}
+""")
+        self.extract(self.command("-std=c17"))
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        uses = self.rows("predefined_names")
+        # Only the body of `f` has a function name. Both uses inside
+        # `outer` refer to its array, including the use in the prototype.
+        self.assertCountEqual([functions[f] for *_, f in uses], ["f", "outer", "outer"])
+        self.assertEqual(len({a for _, a, *_ in uses}), 2)
+
+    def test_predefined_name_in_block_literal(self):
+        self.source.write_text("""\
+void f(void) {
+    (void)__func__;
+    void (^block)(void) = ^{ (void)__func__; };
+    (void)__func__;
+}
+""")
+        self.extract(self.command("-fblocks"))
+        lines = {e: int(line) for e, _, line, *_ in self.rows("locations")}
+        arrays = {lines[e]: a for e, a, *_ in self.rows("predefined_names")}
+        self.assertEqual(arrays[2], arrays[4])
+        self.assertNotEqual(arrays[2], arrays[3])
 
     def test_variable_declaration_types(self):
         self.load_fixture("var_decl_types")
