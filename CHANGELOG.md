@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 27 records the order in which the preprocessor reads project
+  headers. Use `header_entries` to distinguish repeated reads from
+  directives that the compiler skips.
 - Schema 26 records which structure and union definitions meet the
   compiler rules for plain old data and standard layout.
 - Schema 25 records the size, alignment and fields of each record definition.

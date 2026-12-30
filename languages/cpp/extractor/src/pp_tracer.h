@@ -98,6 +98,7 @@ class PPTracer : public PPCallbacks {
   bool gnu_namespace = false, gnu_scope = false;
   bool attribute_name = false;
   std::vector<FileID> project_files;
+  unsigned header_position = 0;
   llvm::DenseMap<FileID, std::vector<SourceRange>> skipped_ranges;
 
 public:
@@ -543,9 +544,23 @@ public:
 
   void LexedFileChanged(FileID file, LexedFileChangeReason reason, SrcMgr::CharacteristicKind, FileID,
                         SourceLocation) override {
-    if (reason == LexedFileChangeReason::EnterFile && file.isValid() && sm.getFileEntryRefForID(file) &&
-        !skip_location(sm.getLocForStartOfFile(file)))
-      project_files.push_back(file);
+    if (reason != LexedFileChangeReason::EnterFile || file.isInvalid() || !sm.getFileEntryRefForID(file))
+      return;
+    auto start = sm.getLocForStartOfFile(file);
+    if (skip_location(start))
+      return;
+    project_files.push_back(file);
+
+    // Count each time the preprocessor starts to read a project header.
+    // For example, two directives can name the same header. If the
+    // compiler skips the second read because of an include guard,
+    // `includes` has two rows and `header_entries` has one.
+    if (file != sm.getMainFileID()) {
+      llvm::SmallString<256> path(sm.getFilename(start));
+      sm.getFileManager().makeAbsolutePath(path);
+      auto id = writer.file_id(std::filesystem::path(std::string(path)).lexically_normal());
+      writer.row(Rel::header_entries, writer.compilation_id(), header_position++, id);
+    }
   }
 
   // Record directives from the source file, including inactive branches.

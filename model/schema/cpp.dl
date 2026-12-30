@@ -1566,6 +1566,24 @@ compilation_nodes(unit, node) :-
 .decl includes(include_id:Id, name:symbol, is_angled:number, included_path:symbol, is_next:number)
 .input includes
 
+// `header_entries(compilation_id, position, file_id)`: each time the
+// preprocessor starts to read a project header. For example, put
+// `#pragma once` in `a.h`. In `unit.c`, write the next line twice.
+//   e.g. `#include "a.h"` -> `(c, 0, <a.h>)`
+//   The compiler skips the second read. Both directives have rows in
+//   `includes`. Without the guard, an empty header has a second row in
+//   `header_entries` at position `1`.
+//   `position`: count from zero for each command. Include nested headers
+//               and headers that the command supplies with `-include`.
+//               Exclude files outside the project. The initial read of the
+//               main file has no row. A later `#include` of that file counts.
+//               Loading a precompiled header does not read its source again.
+// joins:
+//   `compilation_id` : join `compilations` for the main file and outcome
+//   `file_id`        : join `files(file_id, path)` for the header path
+.decl header_entries(compilation_id:Id, position:number, file_id:Id)
+.input header_entries
+
 // preproc_conds(cond_id, kind, condition, opens_id, taken): a preprocessor conditional
 // directive written in the project. kind is "ifdef" | "ifndef" | "if" | "elif" |
 // "elifdef" | "elifndef" | "else" | "endif". condition is the macro name
