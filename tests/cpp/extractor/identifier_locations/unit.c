@@ -1,5 +1,5 @@
-// Test: Locate each identifier, including a name passed through two macros.
-// Regression: The declaration range starts at the type and can cover more than one name.
+// Test: Locate each name, including the argument that `FORWARD` passes to `DECLARE`.
+// Regression: A declaration range can highlight the type and several names together.
 #define DECLARE(n) int n
 #define FORWARD(n) DECLARE(n)
 #define FIXED() int generated

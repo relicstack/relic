@@ -1,5 +1,5 @@
-// Test: Two uses of `__func__` in one function refer to the same array.
-// Regression: A string literal alone cannot identify the array or distinguish it from a written string.
+// Test: Give both uses of `__func__` in `run` the same array ID.
+// Regression: A match on string contents also selects an ordinary string literal.
 #define HERE __func__
 const char *run(int n) { return n ? HERE : __func__; }
 const char *next(void) { return __func__; }

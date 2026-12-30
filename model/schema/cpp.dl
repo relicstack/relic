@@ -21,10 +21,10 @@
 // Clang selected for the main file. A command can override the extension.
 //   e.g. `clang -x c++ -c unit.c` for `int n;` -> `(c, "C++")`
 //   `language`: Clang's name for the input language, such as `C` or `C++`.
-//               A C header has language `C`. An included header does not
+//               A command that compiles a C header selects `C`. An included header does not
 //               have a separate command unless the build also compiles it.
-//   A syntax error keeps the language. A command that fails before
-//   Clang selects the input has no row.
+//   Relic keeps the language if parsing fails. A command has no row
+//   if the compiler stops before it selects a language.
 // joins:
 //   `compilation_id` : join `compilations` for the file and outcome or
 //                      `compilation_args` for the command arguments.
@@ -238,9 +238,10 @@ compilation_nodes(unit, node) :-
 // `return_aliases(decl_id, alias_id)`: the first alias in the return type
 // at a function declaration. Use the ID when two scopes use the same name.
 //   e.g. `typedef int Count; Count *next(void);` -> `(<next declaration>, <Count>)`
-//   In `typedef Count Getter(void); Getter read_value;`, `Getter` supplies
-//   the function signature. The return alias is `Count`. For a pointer to
-//   a function, follow its return type and skip its parameter types.
+//   An alias can also supply the complete function signature. For example,
+//   after `typedef int Count; typedef Count Getter(void); Getter read_value;`,
+//   the signature alias is `Getter`. The return alias is `Count`. For a pointer
+//   to a function, follow its return type and skip its parameter types.
 // joins:
 //   `decl_id`  : join `func_decls` for the function, `func_decl_returns`
 //                for the complete return type or `func_decl_typedefs` for
@@ -271,9 +272,10 @@ compilation_nodes(unit, node) :-
 // or an enumerator. Each command can select a different name position.
 //   e.g. `struct S { int x; }; enum Color { RED };` -> `(d1, <x>)`,
 //                                                      `(d2, <RED>)`
-//   In `struct S { int PICK(x, x); };`, two definitions of `PICK` can
-//   select different arguments. The field ID stays the same. Each name
-//   position has a separate declaration ID.
+//   A command can select either occurrence of a name in a macro call.
+//   Compile `struct S { int PICK(x, x); };` with `#define PICK(a, b) a`
+//   and then with `#define PICK(a, b) b`. The field ID stays the same.
+//   Each name position has a separate declaration ID.
 // joins:
 //   `decl_id`   : join `decl_names` for the name and its position or
 //                 `compilation_nodes(unit, decl_id)` for the command
@@ -341,7 +343,7 @@ compilation_nodes(unit, node) :-
 // type at one written declaration, including a prototype with no body.
 //   e.g. `void f(int a[4]); void f(int *p) {}` -> `(s1, <int *>, <int[4]>)`,
 //                                                 `(s2, <int *>, <int *>)`
-//   The prototype declares an array. The definition declares a pointer.
+//   The prototype uses array syntax. The definition uses pointer syntax.
 //   The function receives a pointer in both cases. An unnamed parameter
 //   has a row. A parameter supplied only by a function `typedef` does not.
 // joins:
@@ -623,11 +625,15 @@ compilation_nodes(unit, node) :-
 
 // `offset_fields(expr_id, position, field_id, site_id)`: each named field
 // in the path that selects a member for an offset calculation.
-// With `<stddef.h>`, the macro `offsetof` accepts a path as its second argument.
+// Include `<stddef.h>` to use `offsetof`. Its second argument selects the field.
 //   e.g. `struct S { int x; }; int n = offsetof(struct S, x);` -> `(e, 0, <x>, s)`
-// For a longer path such as `offsetof(struct T, rows[2].id)`, `rows` has
-// position `0` and `id` has position `1`. The array index is a child expression.
-// In `rows[p->index].id`, the read of `index` has a row in `member_refs`.
+//   A field path can include an array index. Define the two records with
+//   `struct Row { int id; }; struct T { struct Row rows[3]; };`.
+//   e.g. `int k = offsetof(struct T, rows[2].id);` -> `(e, 0, <rows>, s1)`
+//                                                     `(e, 1, <id>, s2)`
+//   The index is a child expression. It takes no field position. If
+//   `struct Index { int index; } *p;` supplies the index in `rows[p->index].id`,
+//   `member_refs` records the read of `index`. The field path still has two names.
 // joins:
 //   `expr_id`  : join `exprs` for the `OffsetOfExpr` and its enclosing function
 //   `position` : count named fields from zero
@@ -642,7 +648,7 @@ compilation_nodes(unit, node) :-
 // index in the path that selects a member for an offset calculation.
 // The macro `offsetof` comes from `<stddef.h>`.
 //   e.g. `struct S { int a[3]; }; int n = offsetof(struct S, a[2]);` -> `(e, 0, "Field", <a site>)`
-//                                                                      `(e, 1, "Index", <2>)`
+//                                                                       `(e, 1, "Index", <2>)`
 //   `position`: count field names and indexes from zero in source order.
 //               An unnamed container takes no position. A name with no
 //               declaration in a template takes a position but has no row.
@@ -1201,8 +1207,10 @@ compilation_nodes(unit, node) :-
 // of one structure or union definition. For the example, an `int` occupies
 // four bytes and requires four-byte alignment.
 //   e.g. `struct S { char flag; int data[3]; };` -> `(<S definition>, 16, 4)`
-//   The compiler adds three bytes after `flag`. Another command can pack
-//   the fields together. Both definitions can have the same type ID.
+//   The compiler adds three bytes after `flag`. With `-fpack-struct=1`,
+//   `data` starts at byte one. The size becomes 13 and the alignment
+//   becomes one. Both commands can use the same type ID. Join the
+//   definition ID to select the layout for one command.
 //   `byte_size`: the size of the record in bytes, including padding.
 //   `alignment`: the required alignment of the record in bytes.
 // joins:
@@ -1213,7 +1221,7 @@ compilation_nodes(unit, node) :-
 
 // `record_fields(decl_id, field_id)`: the fields of one record definition.
 //   e.g. `struct S { int a; char b; };` -> `(<S definition>, <a>)`
-//                                         `(<S definition>, <b>)`
+//                                          `(<S definition>, <b>)`
 //   If a command changes the type of `b`, a join on the record type alone
 //   can find both versions. Use the declaration ID to select one version.
 // joins:
@@ -1231,7 +1239,10 @@ compilation_nodes(unit, node) :-
 //   `is_standard_layout`: `1` if the record meets the standard layout
 //                         rules, `0` otherwise.
 //   A forward declaration such as `struct S;` has no row. A query needs
-//   the definition to check either property.
+//   the definition to check either property. The flags can differ.
+//   For example, in C++11 a user-defined destructor prevents a class
+//   from being plain old data. The layout can still be standard.
+//   e.g. `struct S { ~S() {} int n; };` -> `(<S definition>, 0, 1)`
 // joins:
 //   `decl_id` : join `tag_decls` for the type, `record_layouts` for the
 //               size and alignment or `compilation_nodes` for the command
@@ -1263,7 +1274,7 @@ compilation_nodes(unit, node) :-
 // part of a type that the author wrote in an expression. In a macro,
 // two casts can have the same location and use different names for `int`.
 //   e.g. `typedef int Count; int n = sizeof(Count *);` -> `(e, 0, <Count *>, 1)`
-//                                                       `(e, 0, <Count>, 0)`
+//                                                         `(e, 0, <Count>, 0)`
 //   `position`: count type operands from zero. In `_Generic`, reserve a
 //               position for each association, including `default`. If
 //               the control is a type, count that type first.
@@ -1290,7 +1301,7 @@ compilation_nodes(unit, node) :-
 // `tag_decl_forms(decl_id, form)`: how the source declares a `struct`,
 // `union` or `enum`. Check the form separately from the scope.
 //   e.g. `struct A; struct B { int n; } b;` -> `(<A>, "Standalone")`
-//                                             `(<B>, "Embedded")`
+//                                              `(<B>, "Embedded")`
 //   `form`: `Standalone` for a declaration without a declarator. This
 //           includes an anonymous union member in a record. In
 //           `struct Outer { union { int n; }; };`, the union has scope
@@ -1537,7 +1548,7 @@ compilation_nodes(unit, node) :-
 // that needs the old value of an object. A simple assignment only writes
 // its target. A compound assignment also needs the value of the target.
 //   e.g. `void f(int x, int y) { x += y; }` -> `(<x += y>, <x>, "Update", <f>)`
-//                                             `(<load of y>, <y>, "Load", <f>)`
+//                                              `(<load of y>, <y>, "Load", <f>)`
 //   `kind`: `Load` for an implicit conversion from an object to its value.
 //           `Update` for a compound assignment, increment or decrement.
 // In inline assembly, an input such as `"r"(x)` can have a conversion.
@@ -1701,17 +1712,20 @@ compilation_nodes(unit, node) :-
 .input macro_token_spellings
 
 // `macro_arg_locations(expr_id, file_id, begin_line, begin_column, end_line, end_column)`:
-// Use `macro_arg_locations` to find an expression or a field name from
-// `offset_fields` inside a macro argument.
-// The `locations` table gives the range of the full macro invocation.
+// the source range of an expression or field name inside a macro argument.
+// Join `offset_fields` for field names in `offsetof`.
+// For a macro, `locations` gives the range of the full invocation.
 //
 // For example, a single argument can contain two calls to `f`.
+// The example shows only the rows for the calls. The expression
+// `f(x) || f(y)` also has a row. Its range covers columns `7` to `18`.
 //   `#define CHECK(test) sink(test)`
 //   e.g. `CHECK(f(x) || f(y));` on line `8`, column `1` -> `(e1, file, 8, 7, 8, 10)`
-//                                                      `(e2, file, 8, 15, 8, 18)`
+//                                                          `(e2, file, 8, 15, 8, 18)`
 // In `macro_arg_locations`, one row covers `f(x)` and a second row covers `f(y)`.
 // The definition of `CHECK` supplies the call to `sink`. The call to `sink`
-// has no row in `macro_arg_locations`.
+// has no row in `macro_arg_locations`. Use `get_location` to select the
+// argument range when available and the full invocation otherwise.
 //
 // If a macro uses an argument twice, two expression IDs can have the
 // same range. Keep `expr_id` to count both expressions.
@@ -1719,7 +1733,7 @@ compilation_nodes(unit, node) :-
 //   `expr_id` : join `exprs` for the expression, `calls` for a direct call,
 //               or `offset_fields` on `site_id` for the name of a field
 //   `file_id` : join `files` for the path. Lines and byte columns start at `1`.
-//             The range includes the last byte.
+//               The range includes the last byte.
 .decl macro_arg_locations(expr_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
 .input macro_arg_locations
 
@@ -1758,19 +1772,28 @@ written_locations(id, file, line, col, last, end_col) :-
 .decl macro_generated_by(node_id:Id, use_id:Id)
 .input macro_generated_by
 
-// `expr_macro_tokens(expr_id, use_id)` links an expression to the macros
-// that supplied its first or last token or its operator. Include the
-// inputs to a paste. For example, define `N` as `7`, `JOIN(a,b)` as
-// `a##b` and `CAT(a,b)` as `JOIN(a,b)`. The call below produces `17`.
+// `expr_macro_tokens(expr_id, use_id)`: the macros that supplied an
+// expression's first token, last token, operator, type name or part of
+// a string literal. A token can come from more than one macro.
+// For example, use the following definitions.
+//
+//   `#define N 7`
+//   `#define JOIN(a, b) a##b`
+//   `#define CAT(a, b) JOIN(a, b)`
+//   `#define STR(x) #x`
+//   `#define TEXT(x) STR(x)`
+//
+//   The next two examples show the row for `N`. In the first example,
+//   `CAT` expands `N` to `7` before `JOIN` joins the digits to make `17`.
 //   e.g. `int x = CAT(1, N);` -> `(<17>, <N>)`
-// A string can contain several tokens. Define `STR(x)` as `#x` and
-// `TEXT(x)` as `STR(x)`. The middle token below depends on `N` because
-// `TEXT` expands its argument before `STR` converts it to a string.
+//   In the second example, `TEXT` expands `N` before `STR` converts `7` to
+//   a string. The compiler joins three strings. Only the middle string
+//   comes from `N`.
 //   e.g. `char s[] = "[" TEXT(N) "]";` -> `(<"[7]">, <N>)`
-// A type has no `expr_child` edge. In `sizeof(T)`, the expression needs
-// a direct link to the invocation of `T`. Include type names in casts,
-// compound literals, type traits, `offsetof`, `va_arg`, vector conversions
-// and `_Generic`.
+//   A type has no `expr_child` edge. With `#define T int`, the expression
+//   `sizeof(T)` needs a direct link to the invocation of `T`. Relic also
+//   checks type names in casts, compound literals, type traits, `offsetof`,
+//   `va_arg`, vector conversions and `_Generic`.
 // joins:
 //   `expr_id` : join `exprs` for the expression
 //   `use_id`  : join `macro_uses` for the invocation
@@ -1856,26 +1879,33 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 // the fields of a structure or union in declaration order. The example uses
 // a target with four-byte integers and no padding between the two fields.
 //   e.g. `struct Point { int x; int y; };` -> `(<x>, "x", <int>, <struct Point>, 0, 0, 0)`
-//                                            `(<y>, "y", <int>, <struct Point>, 1, 4, 0)`
+//                                             `(<y>, "y", <int>, <struct Point>, 1, 4, 0)`
 //   `name`: the field name or `""` for an unnamed field.
 //   `index`: count fields from zero. Include unnamed bit-fields, even
 //            though they cannot receive an initializer.
 //   `byteoffset`: whole bytes from the start of the record.
 //   `bitoffset`: additional bits from the start of that byte.
 // joins:
-//   `field_id`       : join `get_location` for the declaration, `member_refs`
-//                      for accesses or `bit_fields` for the width
-//   `type_id`        : join `types` for the field type
-//   `record_type_id` : join `types` for the record name, `user_types` for
-//                      the kind or `variables` on `type_id` for variables
-//                      of the enclosing structure or union type
+//   `field_id`       : join `get_location(field_id, ...)` for the declaration,
+//                      `member_refs(_, field_id, _)` for accesses,
+//                      `bit_fields(field_id, ...)` for the width or
+//                      `record_fields(_, field_id)` for the definition
+//   `type_id`        : join `types(type_id, name)` for the field type
+//   `record_type_id` : join `types(record_type_id, name)` for the record name,
+//                      `user_types(record_type_id, kind)` for the kind or
+//                      `variables` on `type_id` for variables of this type
 .decl fields(field_id:Id, name:symbol, type_id:Id, record_type_id:Id, index:number, byteoffset:number, bitoffset:number)
 .input fields
 
 // `bit_fields(field_id, bits, declared_bits)`: the width of a bit-field.
 //   e.g. `struct S { unsigned flags : 3; unsigned : 0; };` -> `(<flags>, 3, 3)`
-//                                                           `(<unnamed>, 0, 0)`
-//   `bits` and `declared_bits`: both give the declared width in bits for C.
+//                                                             `(<unnamed>, 0, 0)`
+//   `declared_bits`: the width in bits after the compiler evaluates the
+//                    expression after the colon.
+//   `bits`: Relic records the same width as `declared_bits` in C and C++.
+//           In C++, a width can include padding. For example, on a target
+//           with eight-bit bytes, the next field has two padding bits.
+//   e.g. `struct S { unsigned char n : 10; };` -> `(<n>, 10, 10)`
 //   A width of zero ends the current allocation unit. The next bit-field
 //   starts in a new unit, even if the previous unit still has space.
 // joins:

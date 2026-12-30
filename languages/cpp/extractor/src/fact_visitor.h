@@ -91,9 +91,9 @@ public:
         owner = "Typedef";
       else if (auto *param = dyn_cast<ParmVarDecl>(decl)) {
         owner = "Prototype";
-        // Start at a parameter of the function itself. A return type
-        // can contain a callback type that several declarations share.
-        // Its parameters do not belong to any of those functions.
+        // Follow the parameters that the function declares. For example,
+        // in `typedef int (*Get)(int n); Get f(void); Get g(void);`,
+        // `n` belongs to the callback. Neither `f` nor `g` declares `n`.
         if (auto *fn = dyn_cast_or_null<FunctionDecl>(param->getDeclContext()))
           parameter_function = fn;
       } else if (isa<TagDecl>(decl))
@@ -185,11 +185,14 @@ public:
     // control-flow graph.
     emit_cfg(fd);
 
-    // Visit the declaration and its children before saving the list of
-    // node IDs. A later compilation can reuse the complete list.
-    // In `sizeof(struct S { int member; })`, the declaration of `member`
-    // owns the type `int`. A parameter in `sizeof(int (*)(long))` is part
-    // of the written function pointer type. Keep the link for `long`.
+    // Save the IDs of a declaration and its children together. A later
+    // compilation that reuses the declaration also needs the child IDs.
+    //
+    // A type inside an expression can contain another declaration. In
+    // `sizeof(struct S { int member; })`, the expression defines
+    // `struct S` and its field `member`. In `sizeof(int (*)(long))`, the parameter type
+    // `long` belongs to the function pointer type. Keep the link from
+    // `sizeof` to `long` when visiting the parameter.
     auto previous_operand = type_operand;
     if (!isa<ParmVarDecl>(d))
       type_operand = {};
@@ -221,9 +224,11 @@ public:
       current_block = s;
     }
 
-    // A prototype inside a function can use the outer function name.
-    // In `void f(void) { void g(int a[sizeof __func__]); }`, the array
-    // contains `"f"`. Change the name only when we enter a function body.
+    // A function prototype can appear inside another function.
+    // In `void f(void) { void g(int a[sizeof __func__]); }`, the name
+    // `__func__` still refers to the array that contains `"f"`. The
+    // bound of `a` is two, including the final null byte. Change
+    // the owner of `__func__` only when a function body starts.
     auto previous_scope = name_scope;
     if (s && current_function && current_function != name_scope.body &&
         current_function->doesThisDeclarationHaveABody() && current_function->getBody() == s)
@@ -355,9 +360,11 @@ public:
     writer.row(Rel::decl_site_specifiers, site, spec);
   }
 
-  // Find the type before an initializer supplies an array length or a
-  // function parameter becomes a pointer. For example, `int a[3]` in a
-  // parameter list declares an array. The function receives an `int *`.
+  // Find the type in the declaration before the compiler adjusts it.
+  // For example, `void f(int p[3]);` declares an array parameter. The
+  // function receives an `int *`. Keep `int[3]` so a query can find the
+  // bound. In `int a[] = {1, 2};`, the initializer supplies the length.
+  // Keep `int[]` because the declaration has no written bound.
   uint32_t declared_type(const VarDecl *var, uint32_t resolved) {
     auto *info = var->getTypeSourceInfo();
     if (!info)
@@ -664,8 +671,14 @@ public:
     return nullptr;
   }
 
-  // Record both scopes. A query can then find a local type by function
-  // even when a record or a `typedef` contains the declaration.
+  // Record the immediate scope and the enclosing function of a type.
+  // For example, consider a structure inside a function.
+  //
+  //   `void f(void) { struct A { struct B { int n; } b; }; }`
+  //
+  // Use `type_decl_scopes` to find the record scope of `B`.
+  // Use `type_decl_functions` to find `f`, even when a record or
+  // a `typedef` contains the declaration.
   void emit_type_site(uint32_t site, const NamedDecl *decl, const char *scope) {
     writer.row(Rel::type_decl_scopes, site, scope);
     emit_decl_name(site, decl);
@@ -683,12 +696,14 @@ public:
     if (!decl->isEmbeddedInDeclarator())
       return true;
 
-    // An anonymous member has no declarator even when both flags are set.
-    // With `-fms-extensions`, the type of the member can have a name.
-    // In `struct Outer { const struct Inner { int n; }; };`, the implicit
-    // field starts at `const`. Match the position of `Inner` in the field
-    // type to the declaration. A later use of the same type has a different
-    // position, even when both uses refer to the same definition.
+    // Clang can mark the type of an anonymous member as both
+    // free-standing and part of a declarator. With `-fms-extensions`,
+    // the member can have a named type. For example, consider
+    // `struct Outer { const struct Inner { int n; }; };`.
+    // The compiler adds an unnamed field that starts at `const`.
+    // Compare the position of `Inner` in the field type with the
+    // position of the declaration. A later use of `Inner` has a
+    // different position even when it refers to the same definition.
     auto *record = dyn_cast<RecordDecl>(decl);
     if (!record)
       return false;
@@ -701,7 +716,9 @@ public:
         auto *info = field->getTypeSourceInfo();
         if (!info)
           continue;
-        // In `_Atomic struct Inner`, the tag is inside the atomic type.
+        // A qualifier can hide the name of the record. For a field of
+        // type `_Atomic struct Inner`, look inside the atomic type to
+        // find the source position of `Inner`.
         for (auto loc = info->getTypeLoc(); loc; loc = loc.getNextTypeLoc())
           if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getNameLoc() == record->getLocation())
             return true;
@@ -782,8 +799,8 @@ public:
   // Check whether a template argument can change a field offset.
   // For example, `template<class T> struct A { int n; };` always has
   // the same field. In `template<class T> struct B { T x; int n; };`,
-  // the size of `x` determines where `n` starts. Clang cannot calculate
-  // either offset until the compiler knows the type of `T`.
+  // the size of `x` affects the offset of `n`. Clang needs the type
+  // of `T` before it can calculate the layout of `B`.
   bool needs_template_layout(const RecordDecl *rd) {
     if (!rd->isDependentType())
       return false;
@@ -830,7 +847,8 @@ public:
     emit_attributes(record_tid, rd);
     emit_comment_binding(record_tid, rd);
 
-    // Keep the declaration above even when the fields have no layout yet.
+    // Keep the declaration of a template even when its size is unknown.
+    // Wait for a complete layout before asking Clang for field offsets.
     if (needs_template_layout(rd))
       return true;
 
@@ -978,8 +996,10 @@ public:
   // the function alias is `Getter` and the return alias is `Count`.
   // Use the declared return type so a later prototype cannot change it.
   const TypedefNameDecl *return_alias(const FunctionDecl *fn, QualType type) const {
-    // In `typeof(get) other;`, the source names another function. An
-    // alias in the declaration of `get` is not a type name in `other`.
+    // A function name can supply a type without repeating its alias.
+    // In `typedef int Count; Count get(void); typeof(get) other;`,
+    // only the declaration of `get` uses the name `Count`. Do not
+    // attribute that use to `other`.
     if (auto *info = fn->getTypeSourceInfo())
       for (auto signature = info->getType(); !signature.isNull() && !isa<FunctionType>(signature);) {
         if (isa<TypeOfExprType>(signature))
@@ -1001,8 +1021,10 @@ public:
       else if (auto *block = dyn_cast<BlockPointerType>(type))
         type = block->getPointeeType();
       else if (auto *named = dyn_cast<TypeOfType>(type))
-        // In `typeof_unqual(CI)`, removing `const` can also remove
-        // the name `CI`. Read the operand before that conversion.
+        // The compiler removes qualifiers from the operand of
+        // `typeof_unqual`. In `typedef const int CI; typeof_unqual(CI) n;`,
+        // the type of `n` is `int`. Read the operand before the conversion
+        // so the query can find the name `CI`.
         type = named->getUnmodifiedType();
       else if (auto *atomic = dyn_cast<AtomicType>(type))
         type = atomic->getValueType();
@@ -1011,8 +1033,11 @@ public:
       else if (auto *attr = dyn_cast<AttributedType>(type))
         type = attr->getModifiedType();
       else {
-        // The name in `typeof(x)` belongs to the declaration of `x`.
-        // Follow `typeof(Count)`, which names the type directly.
+        // Check which kind of name the operand contains. For example,
+        // consider `typedef int Count; Count x; typeof(x) y; typeof(Count) z;`.
+        // The operand in the declaration of `z` names `Count`. The operand
+        // in the declaration of `y` names only `x`. Following `x` would
+        // incorrectly add a use of `Count` to the declaration of `y`.
         if (isa<TypeOfExprType, AutoType, DecltypeType>(type))
           break;
         auto inner = type.getSingleStepDesugaredType(ctx);
@@ -1024,10 +1049,13 @@ public:
     return nullptr;
   }
 
-  // Find the alias that supplies the type in a declarator. For example,
-  // in `Count (*cb)(Other)`, follow the pointer to the return type `Count`.
-  // The name `Other` belongs to the parameter of the callback. Stop at
-  // the first alias so a chain of aliases keeps the name in the source.
+  // Find the first type alias in the declaration. A function pointer
+  // can also name an alias in its parameter list. For example, consider
+  // `typedef int Base; typedef Base Count; typedef int Other;` and
+  // `Count (*cb)(Other);`. Follow the pointer to the return type.
+  // Stop at `Count` to keep the name in the source. The name `Other`
+  // belongs to the parameter. The name `Base` belongs to the definition
+  // of `Count`.
   static const TypedefNameDecl *written_alias(TypeLoc loc) {
     for (; loc; loc = next_decl_type(loc))
       if (auto alias = loc.getAs<TypedefTypeLoc>())
@@ -1123,16 +1151,21 @@ public:
     return true;
   }
 
-  // Link a written type to its expression while Clang visits that type.
-  // For example, a macro can expand to `(Count)x + (Other)y`. Even if
-  // both names mean `int`, each cast must lead to its own type name.
+  // Link each written type to the expression that uses the type.
+  // For example, define two aliases with `typedef int Count, Other;`
+  // and a macro with `#define SUM(x, y) ((Count)x + (Other)y)`.
+  // In `SUM(1, 2)`, both casts have the same location and produce
+  // an `int`. Keep a separate link to each alias so a query can tell
+  // which cast uses `Count`.
   bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) {
     auto previous = type_operand;
     if (type_operand.expr && !type_operand.root && loc) {
       unsigned position = 0;
       written_types(type_operand.expr, [&](const TypeSourceInfo *info) {
         if (info && info->getTypeLoc() == loc) {
-          // Clang visits the unqualified type for `const Count`.
+          // Clang visits `Count` when the source says `const Count`.
+          // Use the same form here so the visit can identify the
+          // whole type, including the qualifier.
           type_operand.root = loc.getUnqualifiedLoc();
           type_operand.position = position;
         }
@@ -1144,8 +1177,12 @@ public:
     return ok;
   }
 
-  // In `__builtin_convertvector(v, I4)`, Clang visits `v` as a child.
-  // Visit the destination type too so a query can find the use of `I4`.
+  // Visit the destination type of a vector conversion. For example,
+  // define `typedef int I4 __attribute__((vector_size(16)));` and
+  // `typedef float F4 __attribute__((vector_size(16)));`. For a vector
+  // `F4 v;`, the call `__builtin_convertvector(v, I4)` converts each
+  // element to an integer. The child expression identifies `v`.
+  // Visit the type separately so queries can find the use of `I4`.
   bool TraverseConvertVectorExpr(ConvertVectorExpr *expr) {
     auto *info = expr->getTypeSourceInfo();
     return RecursiveASTVisitor::TraverseConvertVectorExpr(expr) && (!info || TraverseTypeLoc(info->getTypeLoc()));
@@ -1338,13 +1375,15 @@ public:
     };
     add(expr->getBeginLoc());
     add(expr->getEndLoc());
-    // Adjacent strings form one literal. In `"[" TEXT(N) "]"`, neither
-    // end of the literal tells a query which macro supplied the middle.
+    // Find the macros that supplied the middle of a string literal.
+    // With `#define TEXT(x) #x`, the three parts of `"[" TEXT(N) "]"`
+    // form `"[N]"`. Neither end of the literal identifies `TEXT`.
     if (auto *literal = dyn_cast<StringLiteral>(expr))
       for (unsigned i = 1; i + 1 < literal->getNumConcatenated(); ++i)
         add(literal->getStrTokenLoc(i));
-    // A paste can form the operator between two operands. For example,
-    // a macro can join two `<` tokens to form `<<`.
+    // Check the operator between the operands too. For example,
+    // `#define JOIN(a, b) a##b` makes `1 JOIN(<, <) 2` a shift.
+    // Only the operator `<<` comes from the macro.
     if (auto *binary = dyn_cast<BinaryOperator>(expr))
       add(binary->getOperatorLoc());
     else if (auto *conditional = dyn_cast<AbstractConditionalOperator>(expr)) {
@@ -1743,10 +1782,11 @@ public:
       emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
   }
 
-  // Keep the field or enumerator ID that queries use for references.
-  // Two commands can select different occurrences of `x` in `PICK(x, x)`.
-  // Give each declaration a site ID so a query can find the column
-  // that belongs to each command.
+  // Link a field or enumerator to the location of its name in each
+  // compilation. For example, compile `struct S { int PICK(x, x); };`
+  // with `#define PICK(a, b) a` and then with `#define PICK(a, b) b`.
+  // Both commands declare the same field. Give each declaration a
+  // separate ID so a query can select the correct column for `x`.
   void emit_member_name(uint32_t member, const NamedDecl *decl) {
     if (!decl->getIdentifier() || decl->isImplicit() || decl->getLocation().isInvalid())
       return;
@@ -1767,7 +1807,9 @@ public:
     return loc;
   }
 
-  // Use the same rule for names in declarations and in field accesses.
+  // Record where the author wrote a name in a declaration or field
+  // access. A macro can supply the name. Use the invocation range
+  // when the caller did not write the name.
   void emit_name_location(uint32_t id, SourceLocation loc, Rel relation, const std::string &name) {
     auto &sm = ctx.getSourceManager();
     loc = name_position(loc);
@@ -1814,11 +1856,13 @@ public:
     return true;
   }
 
-  // Record the path that selects a member in an offset calculation.
-  // In `offsetof(struct S, rows[i].id)`, the names `rows` and `id` identify
-  // fields without reading their values. Keep `i` as a child expression.
-  // The field `id` has position `1` in `offset_fields`. Its position in
-  // `offset_steps` is `2` because the index comes before the field.
+  // Record the steps that select a field for an offset calculation.
+  // For example, use the macro `offsetof` from `<stddef.h>` with
+  // `struct Row { int id; }; struct S { struct Row rows[4]; };`.
+  // For an index `int i;`, the path in `offsetof(struct S, rows[i].id)`
+  // names `rows` and `id` without reading their values. Keep `i` as a
+  // child expression. The field `id` has position `1` in `offset_fields`
+  // and position `2` in `offset_steps`, which also counts the index.
   bool VisitOffsetOfExpr(OffsetOfExpr *expr) {
     unsigned position = 0;
     unsigned step = 0;
@@ -1835,8 +1879,8 @@ public:
         ++step;
         continue;
       }
-      // Clang can insert an unnamed struct or union before its member.
-      // Only the member name takes a position in the written path.
+      // Clang can insert an unnamed `struct` or `union` before its member.
+      // Only the name in the source takes a position in the field path.
       if (part.getKind() != OffsetOfNode::Field || !part.getField()->getDeclName())
         continue;
       auto field = usr_id(part.getField());
@@ -1895,8 +1939,10 @@ public:
   // one conversion reads `p` to find the object. The increment reads
   // the old value of `*p` before it writes the new value.
   void emit_value_read(Expr *operation, Expr *object, const char *kind) {
-    // Remove only the parentheses. In `_Generic(x, int: v)`, the
-    // selection and the selected variable are separate expressions.
+    // Remove only the parentheses around the object. For example,
+    // in `int x = 0, v = 1; int n = _Generic(x, int: v);` inside a function,
+    // the selection and the selected variable have different IDs.
+    // Keep the selection as the object that the conversion reads.
     while (auto *paren = dyn_cast<ParenExpr>(object))
       object = paren->getSubExpr();
     writer.row(Rel::value_reads, node_id(operation), node_id(object), kind, enc_func());
@@ -2745,9 +2791,11 @@ private:
     } else if (const auto *array = ctx.getAsArrayType(type)) {
       if (const auto &part = type_suffix(array->getElementType(), use); !part.empty())
         suffix = ":array(" + part + ")";
-      // In a parameter list, `int a[4]`, `int a[const 4]` and
-      // `int a[static 4]` can have the same type USR. Keep the bracket
-      // qualifiers and the minimum length requirement on the declared type.
+      // Distinguish array parameters that have the same compiler type ID.
+      // For example, the declarations `void f(int a[4]);`,
+      // `void f(int a[const 4]);` and `void f(int a[static 4]);` can have
+      // one type ID. Keep the qualifier `const` and the minimum length
+      // that `static` requires on the type at each declaration.
       if (array->getIndexTypeCVRQualifiers() || array->getSizeModifier() != ArraySizeModifier::Normal)
         suffix += ":brackets(" + std::to_string(array->getIndexTypeCVRQualifiers()) + ":" +
                   std::to_string(static_cast<unsigned>(array->getSizeModifier())) + ")";
@@ -3339,6 +3387,7 @@ private:
         sites.AddBoolean(fn->isNoReturn());
         sites.AddBoolean(fn->hasWrittenPrototype());
         sites.AddBoolean(fn->hasInheritedPrototype());
+        // Include the spelling of the type in the declaration ID.
         // The same header can use `_Bool` in C17 and `bool` in C23.
         sites.AddString(visitor.return_spelling(fn->getDeclaredReturnType()));
       }
@@ -3382,10 +3431,12 @@ private:
           sites.AddInteger(visitor.usr_id(fn));
       }
       add_span(decl->getSourceRange());
+      // Include the position of each name before reusing a declaration.
       // A conditional directive can move a parameter name to another
-      // line without moving the type or the array bound. Two commands
-      // can also select different arguments of `DECLARE(x, x)`. Include
-      // the position of each name before we reuse the outer declaration.
+      // line without moving the type or array bound. A macro can move
+      // the name to another column. For example, `DECLARE(x, x)` gives
+      // the same name with `#define DECLARE(a, b) int a` and with
+      // `#define DECLARE(a, b) int b`. Each command needs its own column.
       if (auto *named = dyn_cast<NamedDecl>(decl); named && named->getIdentifier() && named->getLocation().isValid()) {
         auto loc = visitor.name_position(named->getLocation());
         sites.AddString(visitor.source_site(loc));

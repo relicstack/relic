@@ -768,12 +768,20 @@ public:
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
-  // When a macro uses `#` or `##`, the result has a new spelling. Keep
-  // the input tokens before the preprocessor replaces them. For example, define
-  // `JOIN(a,b)` as `a##b` and `N` as `7`. If another macro expands `N` before
-  // it calls `JOIN(value_,7)`, the new name `value_7` also depends on `N`.
-  // A single call can join several pairs. Keep the parameter position in
-  // the definition so each new token gets only its own inputs.
+  // Trace a new token back to the arguments that supplied its text.
+  // The operators `#` and `##` change the spelling, so save the input
+  // tokens before the preprocessor replaces them.
+  //
+  // For example, define three macros.
+  //
+  //   `#define N 7`
+  //   `#define JOIN(a, b) a##b`
+  //   `#define CAT(a, b) JOIN(a, b)`
+  //
+  // In `CAT(value_, N)`, the preprocessor expands `N` before it calls
+  // `JOIN(value_, 7)`. The resulting name `value_7` depends on `N`.
+  // One macro can join several pairs of tokens. Keep the position of
+  // each parameter so each result refers only to the inputs for that pair.
   struct TokenInput {
     SourceLocation parameter, first, last;
   };
@@ -901,9 +909,10 @@ public:
         expand(param);
         if (!opt.isInVAOpt())
           continue;
-        // The parentheses of `__VA_OPT__` can separate a parameter from
-        // `##`. For example, `1 ## __VA_OPT__(__VA_ARGS__)` expands the
-        // argument before it joins the first token to `1`.
+        // Look inside `__VA_OPT__` for the argument that supplies a token.
+        // For example, use `#define APPEND(...) 1 ## __VA_OPT__(__VA_ARGS__)`
+        // and `#define N 7`. In `APPEND(N)`, the preprocessor expands `N`
+        // before joining `7` to `1`. The number `17` depends on `N`.
         first = args.getPreExpArgument(param, pp).data();
       }
       auto len = MacroArgs::getArgLength(first);
@@ -1001,13 +1010,14 @@ public:
     return best;
   }
 
-  // An expression and each enclosing expression can start at the same
-  // token. Trace that token once after all expansions have an ID.
+  // Collect the macro inputs of each expression. An expression and
+  // its parent can start at the same token. Wait until each expansion
+  // has an ID so the two expressions can share the result for that token.
   mutable llvm::DenseMap<SourceLocation, llvm::SmallVector<uint32_t, 2>> inputs_by_token;
 
-  // Find the expansions that supplied a string or a pasted token. The result can be
-  // another macro name. Follow that name back to the paste even if the
-  // parser sees only the value of the last macro.
+  // Find the expansions that supplied a string or a token made with
+  // `##`. The new token can also name a macro. Follow that name back to
+  // the original inputs even when the parser sees only the final value.
   template <typename Record> void generated_inputs(SourceLocation loc, Record record) const {
     if (!loc.isMacroID() || token_inputs.empty())
       return;
@@ -1040,9 +1050,11 @@ public:
         if (it == token_inputs.end())
           continue;
 
-        // Only the last token on the left and the first token on the
-        // right take part in the paste. For example, if `A` expands to
-        // `1 + 2`, a paste with `3` on the right gives `1 + 23`.
+        // Only two tokens take part in each join. For example, define
+        // `#define A 1 + 2`, `#define JOIN(a, b) a##b` and
+        // `#define CAT(a, b) JOIN(a, b)`. In `CAT(A, 3)`, the last token of
+        // `A` joins the first token of the right argument. The result is
+        // `1 + 23`. Only `23` comes from the join.
         auto begin = sm.getSpellingLoc(token);
         auto end = sm.getSpellingLoc(range.getEnd());
         // A definition can produce several strings or pasted tokens.
