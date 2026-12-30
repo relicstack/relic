@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 17 links each written type to its expression in `expr_type_uses`.
+  Use this link to distinguish aliases in two casts at the same macro call.
 - Schema 16 records the order of field names and array indexes in
   `offset_steps`. Use `get_location` to find the name in an argument to
   `offsetof`. Rebuild existing databases to use the new facts.

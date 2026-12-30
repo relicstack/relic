@@ -186,7 +186,14 @@ public:
 
     // Visit the declaration and its children before saving the list of
     // node IDs. A later compilation can reuse the complete list.
+    // In `sizeof(struct S { int member; })`, the declaration of `member`
+    // owns the type `int`. A parameter in `sizeof(int (*)(long))` is part
+    // of the written function pointer type. Keep the link for `long`.
+    auto previous_operand = type_operand;
+    if (!isa<ParmVarDecl>(d))
+      type_operand = {};
     bool r = RecursiveASTVisitor::TraverseDecl(d);
+    type_operand = previous_operand;
 
     if (!key.empty())
       writer.finish_decl(key, start);
@@ -223,7 +230,10 @@ public:
 
     // Visit the children while the enclosing block and loop are still
     // available. Restore the previous context after the visit.
+    auto previous_operand = type_operand;
+    type_operand = {dyn_cast_or_null<Expr>(s)};
     bool r = RecursiveASTVisitor::TraverseStmt(s);
+    type_operand = previous_operand;
 
     name_scope = previous_scope;
     current_block = prev_block;
@@ -894,6 +904,34 @@ public:
     return true;
   }
 
+  // Link a written type to its expression while Clang visits that type.
+  // For example, a macro can expand to `(Count)x + (Other)y`. Even if
+  // both names mean `int`, each cast must lead to its own type name.
+  bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) {
+    auto previous = type_operand;
+    if (type_operand.expr && !type_operand.root && loc) {
+      unsigned position = 0;
+      written_types(type_operand.expr, [&](const TypeSourceInfo *info) {
+        if (info && info->getTypeLoc() == loc) {
+          // Clang visits the unqualified type for `const Count`.
+          type_operand.root = loc.getUnqualifiedLoc();
+          type_operand.position = position;
+        }
+        ++position;
+      });
+    }
+    bool ok = RecursiveASTVisitor::TraverseTypeLoc(loc, traverse_qualifier);
+    type_operand = previous;
+    return ok;
+  }
+
+  // In `__builtin_convertvector(v, I4)`, Clang visits `v` as a child.
+  // Visit the destination type too so a query can find the use of `I4`.
+  bool TraverseConvertVectorExpr(ConvertVectorExpr *expr) {
+    auto *info = expr->getTypeSourceInfo();
+    return RecursiveASTVisitor::TraverseConvertVectorExpr(expr) && (!info || TraverseTypeLoc(info->getTypeLoc()));
+  }
+
   // Record each occurrence of a type in the source. Two declarations
   // can use the same type at different positions.
   bool VisitTypeLoc(TypeLoc tl) {
@@ -910,6 +948,9 @@ public:
     uint32_t mention_id = writer.fresh_id();
     emit_location(mention_id, &tl);
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
+    if (type_operand.root)
+      writer.row(Rel::expr_type_uses, node_id(type_operand.expr), type_operand.position, mention_id,
+                 tl == type_operand.root);
 
     // A prototype or `sizeof` expression can contain a complete type
     // definition outside the declaration list. Visit the fields and
@@ -3308,6 +3349,11 @@ private:
     const Decl *body = nullptr;
     uint32_t function = 0;
   } name_scope;
+  struct TypeOperand {
+    const Expr *expr = nullptr;
+    unsigned position = 0;
+    TypeLoc root;
+  } type_operand;
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
   std::unordered_map<const void *, uint32_t> node_ids;
