@@ -1028,7 +1028,7 @@ public:
     return {};
   }
 
-  // Record the position of each expression inside a macro argument.
+  // Record the position of an expression or a field name inside a macro argument.
   // A query can then distinguish two calls in the same argument.
   //
   // For example, `CHECK` passes the result of a test to `sink`.
@@ -1040,9 +1040,9 @@ public:
   // For each call, `emit_macro_arg_location` writes a row to `macro_arg_locations`.
   // One row points to `f(x)`. The other points to `f(y)`. A query can now
   // highlight each call separately.
-  void emit_macro_arg_location(uint32_t id, const Expr *expr) {
+  void emit_macro_arg_location(uint32_t id, SourceRange source) {
     auto &sm = ctx.getSourceManager();
-    auto range = argument_spelling(expr->getSourceRange());
+    auto range = argument_spelling(source);
     if (range.isInvalid())
       return;
 
@@ -1061,7 +1061,7 @@ public:
     // In the `CHECK` example, the macro definition supplies the call to `sink`.
     // Clang can give `sink` the full range of `CHECK`. Do not record a row
     // for `sink` in `macro_arg_locations`. The argument contains no call to `sink`.
-    auto invocation = sm.getExpansionLoc(expr->getBeginLoc());
+    auto invocation = sm.getExpansionLoc(source.getBegin());
     if (written.isInvalid() || !sm.isWrittenInSameFile(invocation, written.getBegin()) ||
         sm.getFileOffset(written.getBegin()) <= sm.getFileOffset(invocation))
       return;
@@ -1297,7 +1297,7 @@ public:
     writer.row(Rel::exprs, expr_id, kind, enc_func());
     writer.row(Rel::expr_types, expr_id, expr_type, value_cat(expr), enc_func());
     emit_location(expr_id, expr);
-    emit_macro_arg_location(expr_id, expr);
+    emit_macro_arg_location(expr_id, expr->getSourceRange());
     emit_expr_text(expr_id, expr);
     emit_const_value(expr_id, expr);
 
@@ -1557,7 +1557,13 @@ public:
       auto field = usr_id(part.getField());
       if (field && part.getEndLoc().isValid()) {
         auto site = node_id(&part);
-        tracer.emit_location(site, SourceRange(part.getEndLoc()));
+        // The macro `offsetof` takes the field path as its second argument.
+        // In `offsetof(struct S, rows[i].id)`, keep the full invocation in
+        // `locations`. Give each name its own range so that a query can
+        // highlight `id` without highlighting `rows`.
+        SourceRange name(part.getEndLoc());
+        tracer.emit_location(site, name);
+        emit_macro_arg_location(site, name);
         writer.row(Rel::offset_fields, node_id(expr), position, field, site);
       }
       ++position;

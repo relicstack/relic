@@ -565,15 +565,20 @@ compilation_nodes(unit, node) :-
 .decl field_accesses(expr_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number, name:symbol, from_macro:number)
 .input field_accesses
 
-// offset_fields(expr_id, position, field_id, site_id): a named field in
-// an offsetof designator. Positions count written fields from zero.
-// Array indexes are expression children. A field in an index such as
-// rows[p->index] is a member_refs access, not an offset_fields step.
-//   e.g. offsetof(struct S, rows[2].id) -> (e, 0, <rows>, s1), (e, 1, <id>, s2)
+// `offset_fields(expr_id, position, field_id, site_id)`: each named field
+// in the path that selects a member for an offset calculation.
+// With `<stddef.h>`, the macro `offsetof` accepts a path as its second argument.
+//   e.g. `struct S { int x; }; int n = offsetof(struct S, x);` -> `(e, 0, <x>, s)`
+// For a longer path such as `offsetof(struct T, rows[2].id)`, `rows` has
+// position `0` and `id` has position `1`. The array index is a child expression.
+// In `rows[p->index].id`, the read of `index` has a row in `member_refs`.
 // joins:
-//   expr_id  : join exprs for the OffsetOfExpr and its enclosing function
-//   field_id : join fields for the field declaration
-//   site_id  : join get_location for the field name or its macro expansion
+//   `expr_id`  : join `exprs` for the `OffsetOfExpr` and its enclosing function
+//   `position` : count named fields from zero
+//   `field_id` : join `fields` for the field declaration
+//   `site_id`  : join `get_location` for the name in the argument. If the
+//                definition supplies the name, use the invocation. Join
+//                `locations` for the full invocation in either case.
 .decl offset_fields(expr_id:Id, position:number, field_id:Id, site_id:Id)
 .input offset_fields
 
@@ -1482,19 +1487,23 @@ compilation_nodes(unit, node) :-
 .input macro_token_spellings
 
 // `macro_arg_locations(expr_id, file_id, begin_line, begin_column, end_line, end_column)`:
-// Use `macro_arg_locations` to find an expression inside a macro argument.
+// Use `macro_arg_locations` to find an expression or a field name from
+// `offset_fields` inside a macro argument.
 // The `locations` table gives the range of the full macro invocation.
 //
 // For example, a single argument can contain two calls to `f`.
 //   `#define CHECK(test) sink(test)`
-//   `CHECK(f(x) || f(y));`
+//   e.g. `CHECK(f(x) || f(y));` on line `8`, column `1` -> `(e1, file, 8, 7, 8, 10)`
+//                                                      `(e2, file, 8, 15, 8, 18)`
 // In `macro_arg_locations`, one row covers `f(x)` and a second row covers `f(y)`.
 // The definition of `CHECK` supplies the call to `sink`. The call to `sink`
 // has no row in `macro_arg_locations`.
 //
 // If a macro uses an argument twice, two expression IDs can have the
 // same range. Keep `expr_id` to count both expressions.
-//   `expr_id` : join `exprs` for the expression or `calls` for a direct call
+// joins:
+//   `expr_id` : join `exprs` for the expression, `calls` for a direct call,
+//               or `offset_fields` on `site_id` for the name of a field
 //   `file_id` : join `files` for the path. Lines and byte columns start at `1`.
 //             The range includes the last byte.
 .decl macro_arg_locations(expr_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)

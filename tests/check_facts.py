@@ -1595,6 +1595,53 @@ int lookup(struct Cell *p) {
         # Only the index expression evaluates a member access.
         self.assertEqual([fields[field] for _, field, _ in self.rows("member_refs")], ["id"])
 
+    def test_offset_field_arguments(self):
+        self.source.write_text("""\
+struct Row { int id; };
+struct Table { struct Row rows[3]; };
+#define OFFSET(t, m) __builtin_offsetof(t, m)
+#define INDIRECT(m) OFFSET(struct Table, m)
+int offset = INDIRECT(rows[2].id);
+#define FIXED(t) __builtin_offsetof(t, rows[0].id)
+int fixed = FIXED(struct Table);
+#define KEY id
+int key = INDIRECT(rows[1].KEY);
+int lookup(struct Row *p) { return INDIRECT(rows[p->id].id); }
+#define DOUBLE(m) (INDIRECT(m) + INDIRECT(m))
+int twice = DOUBLE(rows[0].id);
+""")
+        self.extract()
+        source = self.source.read_text().splitlines()
+
+        def ranges(name):
+            return {node: source[int(line) - 1][int(col) - 1:int(end)]
+                    for node, _, line, col, _, end in self.rows(name)}
+
+        names = {node: name for node, name, *_ in self.rows("fields")}
+        full = ranges("locations")
+        written = ranges("macro_arg_locations")
+        sites = self.rows("offset_fields")
+        self.assertEqual(len({site for _, _, _, site in sites}), 12)
+        self.assertCountEqual(
+            [(full[site], names[field], written.get(site)) for _, _, field, site in sites],
+            [(call, field, token)
+             for call, first, last in [
+                 ("INDIRECT(rows[2].id)", "rows", "id"),
+                 ("FIXED(struct Table)", None, None),
+                 ("INDIRECT(rows[1].KEY)", "rows", "KEY"),
+                 ("INDIRECT(rows[p->id].id)", "rows", "id"),
+                 ("DOUBLE(rows[0].id)", "rows", "id"),
+                 ("DOUBLE(rows[0].id)", "rows", "id"),
+             ] for field, token in [("rows", first), ("id", last)]],
+        )
+        # The name after the closing bracket identifies the field in the path.
+        # The first `id` belongs to the expression that computes the index.
+        for _, _, field, site in sites:
+            if "p->id" in full[site] and names[field] == "id":
+                column = next(c for node, _, _, c, *_ in self.rows("macro_arg_locations") if node == site)
+                line = next(text for text in source if "p->id" in text)
+                self.assertEqual(int(column), line.rindex("id") + 1)
+
     def test_offset_field_designators(self):
         self.source.write_text("""\
 struct Inner { int a, x; };
