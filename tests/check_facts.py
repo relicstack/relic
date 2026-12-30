@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 15)
+        self.assertEqual(self.metadata["schema_version"], 16)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1594,6 +1594,43 @@ int lookup(struct Cell *p) {
                                for line in (3, 5) for pos, name in enumerate(("rows", "id"))])
         # Only the index expression evaluates a member access.
         self.assertEqual([fields[field] for _, field, _ in self.rows("member_refs")], ["id"])
+
+    def test_offset_steps(self):
+        self.source.write_text("""\
+struct Row { int id[3]; };
+struct Table { union { struct Row rows[3][4]; }; };
+int offset(int i, int j) { return __builtin_offsetof(struct Table, rows[i][2].id[j]); }
+int repeated(int i) { return __builtin_offsetof(struct Table, rows[i][i].id[1]); }
+int nested(int *p) { return __builtin_offsetof(struct Table, rows[p[0]][2].id[0]); }
+""")
+        self.extract()
+        names = {node: name for node, name, *_ in self.rows("fields")}
+        sites = {(e, s): names[f] for e, _, f, s in self.rows("offset_fields")}
+        children = {(e, node) for e, node, *_ in self.rows("expr_child")}
+        text = {node: value for node, value, _ in self.rows("expr_text")}
+        paths = {}
+        for expr, pos, kind, node in self.rows("offset_steps"):
+            if kind == "Field":
+                value = sites[expr, node]
+            else:
+                self.assertEqual(kind, "Index")
+                self.assertIn((expr, node), children)
+                value = text[node]
+            paths.setdefault(expr, []).append((int(pos), value, node))
+        for steps in paths.values():
+            self.assertEqual([p for p, *_ in sorted(steps)], list(range(5)))
+            self.assertEqual(len({node for _, _, node in steps}), 5)
+        self.assertCountEqual([[v for _, v, _ in sorted(steps)] for steps in paths.values()],
+                              [["rows", "i", "2", "id", "j"],
+                               ["rows", "i", "i", "id", "1"],
+                               ["rows", "p[0]", "2", "id", "0"]])
+
+    def test_offset_step_in_template(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("template<class T> int h() { return __builtin_offsetof(T, a[2].b); }\n")
+        self.extract()
+        # The type of `a` depends on `T`. The index still follows `a`.
+        self.assertEqual([(pos, kind) for _, pos, kind, _ in self.rows("offset_steps")], [("1", "Index")])
 
     def test_offset_field_arguments(self):
         self.source.write_text("""\
