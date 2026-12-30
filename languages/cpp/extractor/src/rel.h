@@ -24,7 +24,7 @@
   X(folders) X(compilations) X(compilation_args) X(compilation_node_ranges)   \
   X(decl_refs_enum_const)                                                     \
   X(typeof_exprs) X(typeof_types)                                             \
-  X(vector_sizes)                                                             \
+  X(vector_sizes) X(scalable_vectors) X(block_literals) X(var_decl_autos)     \
   X(complex_sizes)                                                            \
   X(func_prototypes)                                                          \
   X(typedefs) X(typedef_decls) X(typedef_uses)                                \

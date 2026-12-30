@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Schema 28 links inferred variable types to their placeholders. It records
+  implicit function declarations, block literals and scalable vector shapes.
+  Calls and returns inside a block now belong to that block. Rebuild existing
+  databases with `relic create-db`.
+
 - Replay include paths set by `env` in a compilation command. Relic now
   restores the previous search paths before the next command. It omits
   values of unrelated environment assignments from the argument facts.

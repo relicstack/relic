@@ -47,7 +47,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 27)
+        self.assertEqual(self.metadata["schema_version"], 28)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1159,6 +1159,326 @@ void outer(void) {
         self.assertCountEqual([functions[f] for *_, f in uses], ["f", "outer", "outer"])
         self.assertEqual(len({a for _, a, *_ in uses}), 2)
 
+    def test_written_function_names_are_not_implicit_sites(self):
+        self.source.write_text("""\
+float fabs(float) __attribute__((overloadable));
+#pragma omp begin declare variant match(device={kind(host)})
+int f(void) { return 1; }
+#pragma omp end declare variant
+void g(void) { extern void free(void *); free(0); }
+int use(void) { return f(); }
+""")
+        self.extract(self.command("-fopenmp"))
+        sites = {n for n, kind in self.rows("generated_nodes") if kind == "Declaration"}
+        self.assertFalse(sites)
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([lines[d] for d, _, _ in self.rows("func_decls")], [1, 3, 5, 5, 6])
+
+    def test_library_variant_without_earlier_call(self):
+        # Clang can add two declarations for the name of a library
+        # function. Neither comes from a call before the variant.
+        # The overload of `fabs` also has a different type from the
+        # built-in function. Only the name position links the two.
+        self.source.write_text("""\
+#pragma omp begin declare variant match(device={kind(host)})
+int abs(int x) { return x < 0 ? -x : x; }
+float fabs(float x) __attribute__((overloadable)) { return x; }
+#pragma omp end declare variant
+int use(void) { return abs(-1); }
+""")
+        self.extract(self.command("-std=gnu89", "-fopenmp"))
+        self.assertFalse(any(kind == "Declaration" for _, kind in self.rows("generated_nodes")))
+
+    def test_implicit_use_before_openmp_variant(self):
+        # The call declares `abs`. The later OpenMP variant supplies
+        # another implementation. Keep the declaration at the first call.
+        self.source.write_text("""\
+int use(void) { return abs(-1); }
+#pragma omp begin declare variant match(device={kind(host)})
+int abs(int x) { return x < 0 ? -x : x; }
+#pragma omp end declare variant
+""")
+        self.extract(self.command("-std=gnu89", "-fopenmp"))
+        site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+        self.assertEqual([row[2:] for row in self.rows("locations") if row[0] == site],
+                         [["1", "24", "1", "26"]])
+
+    def test_macro_declares_function(self):
+        self.source.write_text("""\
+#define CALL() later(3)
+int f(void) { return CALL(); }
+""")
+        self.extract(self.command("-std=gnu89"))
+        site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+        self.assertEqual([row[2:] for row in self.rows("locations") if row[0] == site],
+                         [["2", "22", "2", "27"]])
+
+    def test_prototype_in_folded_type(self):
+        self.source.write_text("""\
+void f(void) {
+    typedef int V __attribute__((vector_size(
+        4 * sizeof(({ extern void free(void *); 1; })))));
+}
+""")
+        self.extract(self.command("-std=gnu89"))
+        self.assertFalse(any(kind == "Declaration" for _, kind in self.rows("generated_nodes")))
+
+    def test_overload_in_folded_type(self):
+        # Clang evaluates the vector size before the visitor reads the body.
+        # The overload declares `free`. Only the call to `later` needs
+        # an implicit declaration.
+        self.source.write_text("""\
+void f(void) {
+    typedef int V __attribute__((vector_size(4 * sizeof(({
+        extern int free(int) __attribute__((overloadable));
+        later();
+    })))));
+}
+""")
+        self.extract(self.command("-std=gnu89"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        sites = {n for n, kind in self.rows("generated_nodes") if kind == "Declaration"}
+        self.assertEqual([names[f] for d, f, _ in self.rows("func_decls") if d in sites], ["later"])
+
+    def test_implicit_sites_in_folded_types(self):
+        self.source.write_text("""\
+typedef int V __attribute__((vector_size(4 * sizeof(first()))));
+int f(void) {
+    typedef int Local __attribute__((vector_size(4 * sizeof(second()))));
+    return 0;
+}
+""")
+        self.extract(self.command("-std=gnu89", "-DA"), self.command("-std=gnu89", "-DB"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        sites = {n for n, kind in self.rows("generated_nodes") if kind == "Declaration"}
+        locations = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        self.assertCountEqual([(names[f], locations[d]) for d, f, _ in self.rows("func_decls")
+                               if d in sites], [("first", (1, 53)), ("second", (3, 61))])
+        units = {u for u, *_ in self.rows("compilations")}
+        self.assertEqual(len(units), 2)
+        for site in sites:
+            self.assertEqual({u for u, n in self.membership() if n == site}, units)
+        self.assertEqual(self.rows("calls"), [])
+
+    def test_header_dependent_and_rewritten_functions(self):
+        self.source.write_text("""\
+void fence(void) { _mm_mfence(); }
+unsigned long length(const char __attribute__((address_space(1))) *p) {
+    return strlen(p);
+}
+int absolute(int x) { return __builtin_abs(x); }
+""")
+        self.extract(self.command("--target=x86_64-linux-gnu", "-std=gnu89"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        sites = {n for n, kind in self.rows("generated_nodes") if kind == "Declaration"}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(names[f], lines[d]) for d, f, _ in self.rows("func_decls")
+                               if d in sites], [("_mm_mfence", 1), ("strlen", 3)])
+
+    def test_implicit_function_site(self):
+        self.source.write_text("""\
+int caller(void) { return later(3) + later(4) + __builtin_abs(-1); }
+int later(int x) { return x; }
+""")
+        self.extract(self.command("-std=gnu89"))
+        site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+        later, = [f for f, name, *_ in self.rows("functions") if name == "later"]
+        self.assertIn([later, "Function"], self.rows("generated_nodes"))
+        sites = {d: defined for d, f, defined in self.rows("func_decls") if f == later}
+        self.assertCountEqual(sites.values(), ["0", "1"])
+        self.assertEqual(sites[site], "0")
+        self.assertEqual(dict(self.rows("func_prototypes"))[site], "none")
+        self.assertEqual([span for n, _, *span in self.rows("locations") if n == site],
+                         [["1", "27", "1", "31"]])
+        self.assertEqual([text for d, _, text in self.rows("func_decl_returns") if d == site], ["int"])
+
+    def test_implicit_function_in_one_build(self):
+        self.source.write_text("""\
+#ifdef DECLARE
+int later();
+#endif
+int f(void) { return later(1); }
+""")
+        for first, second in [("-DDECLARE", "-UDECLARE"), ("-UDECLARE", "-DDECLARE")]:
+            with self.subTest(first=first):
+                self.extract(*(self.command("-std=gnu89", option) for option in (first, second)))
+                site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+                units = {unit for unit, _, arg in self.rows("compilation_args")
+                         if arg == "-UDECLARE"}
+                self.assertEqual(len(units), 1)
+                self.assertEqual({u for u, node in self.membership() if node == site}, units)
+
+    def test_implicit_library_prototype(self):
+        self.source.write_text('int f(void) { return printf("text"); }\n')
+        self.extract(self.command("-std=gnu89"))
+        site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+        self.assertEqual(dict(self.rows("func_prototypes"))[site], "inherited")
+
+    def test_library_declaration_without_call(self):
+        self.source.write_text("int (*p)(const char *, ...) = printf;\n")
+        self.extract(self.command("-std=gnu89"))
+        site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+        function, = [f for d, f, defined in self.rows("func_decls") if d == site and defined == "0"]
+        self.assertIn([function, "printf", "Function", "1"], self.rows("functions"))
+        self.assertEqual(dict(self.rows("func_prototypes"))[site], "inherited")
+        self.assertEqual(self.rows("calls"), [])
+
+    def test_cleanup_introduces_function(self):
+        self.source.write_text("""\
+#ifdef DECLARE
+void free(void *);
+#endif
+void f(void) {
+    int *p __attribute__((cleanup(free))) = 0;
+    (void)p;
+}
+""")
+        for first, second in [("-DDECLARE", "-UDECLARE"), ("-UDECLARE", "-DDECLARE")]:
+            with self.subTest(first=first):
+                self.extract(*(self.command("-std=gnu89", option) for option in (first, second)))
+                site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
+                units = {u for u, _, arg in self.rows("compilation_args") if arg == "-UDECLARE"}
+                self.assertEqual(len(units), 1)
+                self.assertEqual({u for u, n in self.membership() if n == site}, units)
+                self.assertEqual([span for n, _, *span in self.rows("locations") if n == site],
+                                 [["5", "35", "5", "38"]])
+                implicit, = [f for d, f, _ in self.rows("func_decls") if d == site]
+                self.assertIn([implicit, "free", "Function", "0"], self.rows("functions"))
+                self.assertEqual(self.rows("calls"), [])
+
+    def test_block_literal_in_two_builds(self):
+        self.source.write_text("int (^inc)(int) = ^int(int x) { return x + 1; };\n")
+        self.extract(self.command("-fblocks", "-DA"), self.command("-fblocks", "-DB"))
+        (expr, block, _), = self.rows("block_literals")
+        units = {u for u, *_ in self.rows("compilations")}
+        self.assertEqual(len(units), 2)
+        for node in (expr, block):
+            self.assertEqual({u for u, n in self.membership() if n == node}, units)
+
+    def test_block_signature_in_two_builds(self):
+        self.source.write_text("""\
+typedef TYPE Number;
+Number (^inc)(Number) = ^Number(Number x) { return x + 1; };
+""")
+        self.extract(self.command("-fblocks", "-DTYPE=int"), self.command("-fblocks", "-DTYPE=long"))
+        types = dict(self.rows("types"))
+        options = {u: a.split("=")[1] for u, _, a in self.rows("compilation_args")
+                   if a.startswith("-DTYPE=")}
+        self.assertCountEqual(options.values(), ["int", "long"])
+        results = dict(self.rows("func_ret"))
+        params = {f: t for _, t, f, _ in self.rows("func_params")}
+        members = set(self.membership())
+        self.assertCountEqual([(options[u], types[results[f]], types[params[f]])
+                               for _, f, _ in self.rows("block_literals")
+                               for u in options if (u, f) in members],
+                              [("int", "int", "int"), ("long", "long", "long")])
+
+    def test_block_literals(self):
+        self.source.write_text("""\
+int use(int);
+int (^inc)(int) = ^int(int x) { return x + 1; };
+int f(void) {
+    int (^outer)(int) = ^int(int x) {
+        int (^inner)(int) = ^int(int x) { return use(x); };
+        return inner(x);
+    };
+    return outer(3);
+}
+""")
+        self.extract(self.command("-fblocks"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        functions = {name: f for f, name, kind, _ in self.rows("functions") if kind == "Function"}
+        blocks = {lines[e]: (f, parent) for e, f, parent in self.rows("block_literals")}
+        self.assertEqual(set(blocks), {2, 4, 5})
+        inc, outer, inner = (blocks[n][0] for n in (2, 4, 5))
+        self.assertEqual([blocks[n][1] for n in (2, 4, 5)], ["0", functions["f"], outer])
+        self.assertEqual({f for f, name, kind, flag in self.rows("functions")
+                          if (name, kind, flag) == ("", "Block", "0")}, {inc, outer, inner})
+        self.assertCountEqual([(lines[e], f) for e, f in self.rows("returns")],
+                              [(2, inc), (5, inner), (6, outer), (8, functions["f"])])
+        self.assertCountEqual([(caller, target) for _, caller, target, _ in self.rows("calls")],
+                              [(inner, functions["use"]), (outer, "0"), (functions["f"], "0")])
+        params = {v: f for v, name, kind, _, f in self.rows("variables")
+                  if name == "x" and kind == "Parameter"}
+        self.assertCountEqual(params.values(), [inc, outer, inner])
+        self.assertEqual({p: f for p, _, f, pos in self.rows("func_params") if f in params.values()
+                          and pos == "0"}, params)
+        self.assertCountEqual([(v, f) for _, v, f in self.rows("decl_refs_var") if v in params],
+                              params.items())
+        self.assertFalse(any(d == v for d, v, _ in self.rows("var_decls") if v in params))
+        self.assertTrue(all(parent == "0" for _, parent, _ in self.rows("blockscope")))
+        types = dict(self.rows("types"))
+        results = dict(self.rows("func_ret"))
+        self.assertEqual([types[results[f]] for f in (inc, outer, inner)], ["int"] * 3)
+
+    def test_block_callback_parameter(self):
+        self.source.write_text("""\
+int (^apply)(int (*)(int)) = ^int(int (*cb)(int n)) { return cb(1); };
+""")
+        self.extract(self.command("-fblocks"))
+        (_, block, owner), = self.rows("block_literals")
+        self.assertEqual(owner, "0")
+        self.assertEqual([(name, f) for _, name, kind, _, f in self.rows("variables")
+                          if kind == "Parameter"], [("cb", block)])
+
+    def test_scalable_vectors(self):
+        self.source.write_text("""\
+typedef __clang_svint8x2_t Pair;
+Pair keep(Pair a) { return a; }
+void use(__SVInt8_t a, __SVCount_t b, __SVBool_t c);
+typedef int Fixed __attribute__((vector_size(16)));
+""")
+        self.extract(self.command("--target=aarch64-linux-gnu", "-march=armv8-a+sve"))
+        types = dict(self.rows("types"))
+        shapes = [(types[t], types[base], int(count), int(vectors))
+                  for t, base, count, vectors in self.rows("scalable_vectors")]
+        self.assertCountEqual(shapes, [("__clang_svint8x2_t", "signed char", 16, 2),
+                                       ("__SVInt8_t", "signed char", 16, 1),
+                                       ("__SVBool_t", "_Bool", 16, 1)])
+        self.assertEqual([count for _, count, *_ in self.rows("vector_sizes")], ["4"])
+
+    def test_qualified_scalable_parameters(self):
+        self.source.write_text("""\
+typedef const __SVInt8_t ReadOnly;
+void use(__SVInt8_t a, const __SVInt8_t b, ReadOnly c);
+""")
+        self.extract(self.command("--target=aarch64-linux-gnu", "-march=armv8-a+sve"))
+        signatures = {p: t for p, t, _ in self.rows("param_decl_types")}
+        types = {name: signatures[p] for p, _, _, _, name in self.rows("param_decls")}
+        self.assertNotEqual(types["a"], types["b"])
+        self.assertEqual(types["b"], types["c"])
+        shapes = {t: (base, count, size) for t, base, count, size in self.rows("scalable_vectors")}
+        self.assertEqual(shapes[types["a"]], shapes[types["b"]])
+        self.assertEqual(shapes[types["a"]][1:], ("16", "1"))
+
+    def test_riscv_vector_tuple(self):
+        self.source.write_text("void f(__rvv_int32m1x2_t t);\n")
+        self.extract(self.command("--target=riscv64-linux-gnu", "-march=rv64gcv"))
+        (_, base, lanes, vectors), = self.rows("scalable_vectors")
+        self.assertEqual((dict(self.rows("types"))[base], lanes, vectors), ("int", "2", "2"))
+
+    def test_inferred_variables(self):
+        self.source.write_text("""\
+int f(void) {
+    auto n = 3;
+    const auto m = 4;
+    auto int storage = 2;
+    __auto_type other = 1L;
+    return n + m + storage + other;
+}
+""")
+        self.extract(self.command("-std=c23"))
+        types = dict(self.rows("types"))
+        uses = {u: types[t] for u, t, _ in self.rows("type_uses")}
+        resolved = {d: types[t] for d, t, _ in self.rows("var_decl_types")}
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        declarations = {d: names[v] for d, v, _ in self.rows("var_decls")}
+        lines = {e: int(line) for e, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(declarations[d], uses[u], resolved[d], lines[u])
+                               for d, u in self.rows("var_decl_autos")],
+                              [("n", "auto", "int", 2), ("m", "auto", "const int", 3),
+                               ("other", "__auto_type", "long", 5)])
+
     def test_predefined_name_in_block_literal(self):
         self.source.write_text("""\
 void f(void) {
@@ -1166,12 +1486,18 @@ void f(void) {
     void (^block)(void) = ^{ (void)__func__; };
     (void)__func__;
 }
+void (^other)(void) = ^{ (void)__func__; };
 """)
         self.extract(self.command("-fblocks"))
         lines = {e: int(line) for e, _, line, *_ in self.rows("locations")}
         arrays = {lines[e]: a for e, a, *_ in self.rows("predefined_names")}
         self.assertEqual(arrays[2], arrays[4])
         self.assertNotEqual(arrays[2], arrays[3])
+        blocks = {lines[e]: (block, parent) for e, block, parent in self.rows("block_literals")}
+        owners = {lines[e]: f for e, _, _, _, f in self.rows("predefined_names")}
+        self.assertEqual(blocks, {3: (owners[3], owners[2]), 6: (owners[6], "0")})
+        self.assertNotEqual(owners[6], "0")
+        self.assertEqual(len(set(arrays.values())), 3)
 
     def test_variable_declaration_types(self):
         self.load_fixture("var_decl_types")

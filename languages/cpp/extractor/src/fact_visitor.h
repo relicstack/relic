@@ -8,6 +8,7 @@
 #include "util.h"
 
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/DeclLookups.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
 #include "clang/AST/Mangle.h"
 #include "clang/AST/ODRHash.h"
@@ -146,6 +147,8 @@ public:
                        decl->hasAttr<AsmLabelAttr>());
       }
     }
+    if (!ctx.getLangOpts().CPlusPlus)
+      emit_implicit_functions(unit);
     TraverseDecl(unit);
   }
 
@@ -160,7 +163,7 @@ public:
     // A command can compile a file directly or include the file with other
     // options. Reuse an earlier declaration only if the declaration and
     // the names and types it uses still resolve to the same entities.
-    std::string key = current_function ? "" : decl_key(d);
+    std::string key = enc_func() ? "" : decl_key(d);
     if (!key.empty() && writer.reuse_decl(key))
       return true;
     size_t start = writer.node_count();
@@ -178,8 +181,15 @@ public:
     // A block literal has its own function name. Save the outer scope
     // so that a later use of `__func__` still names the outer function.
     auto previous_scope = name_scope;
-    if (isa<BlockDecl>(d))
-      name_scope.body = d;
+    const Stmt *previous_block = current_block;
+    if (isa<BlockDecl>(d)) {
+      // A call to a block runs its own body. A `return` in that body
+      // supplies the result of the block call. The enclosing function
+      // continues after the call and can return a different value.
+      current_function_id = node_id(d);
+      current_block = nullptr;
+      name_scope = {d, current_function_id};
+    }
 
     // Record control flow for a function with a body. A prototype has no
     // control-flow graph.
@@ -196,7 +206,13 @@ public:
     auto previous_operand = type_operand;
     if (!isa<ParmVarDecl>(d))
       type_operand = {};
+    // A variable initializer can declare another variable. Save the
+    // outer declaration so a nested `auto` cannot replace its owner.
+    auto previous_auto = inferred_variable;
+    inferred_variable = {};
     bool r = RecursiveASTVisitor::TraverseDecl(d);
+    inferred_variable = previous_auto;
+    current_block = previous_block;
     type_operand = previous_operand;
 
     if (!key.empty())
@@ -264,7 +280,8 @@ public:
   // For example, `__builtin_abs` has no declaration in the source. A system
   // header can also supply the only declaration of a function. A use,
   // including a use of the address, can supply the name and return type.
-  // Only a declaration that the visitor reads adds a row to `func_decls`.
+  // Use `emit_implicit_functions` to identify the declaration at the
+  // first use when the source has no prior declaration.
   void emit_function(uint32_t func_id, const FunctionDecl *fd) {
     if (!emitted_functions.insert(fd).second)
       return;
@@ -282,6 +299,121 @@ public:
     }
     if (auto ret = emit_type(fd->getReturnType()))
       writer.row(Rel::func_ret, func_id, ret);
+  }
+
+  // Find the names that an OpenMP variant introduces. Clang can add
+  // both a base function and a built-in declaration at the same name.
+  // For example, a variant of `abs` can introduce both declarations
+  // without a call to `abs`. Exclude both from the first-use check.
+  static bool is_variant_base(const FunctionDecl *fn) {
+    // A variant can also apply to a function that a previous call
+    // declared. Only a base that Clang creates for the variant starts
+    // at the same token as the variant. Keep an earlier call.
+    for (auto *attr : fn->specific_attrs<OMPDeclareVariantAttr>())
+      if (auto *expr = attr->getVariantFuncRef())
+        if (auto *ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts()))
+          if (ref->getDecl()->getBeginLoc() == fn->getBeginLoc())
+            return true;
+    return false;
+  }
+
+  // Find implicit function declarations even when Clang removes the
+  // expression that introduced the function.
+  //
+  // For example, a C90 program can use `sizeof(later())` to specify
+  // the size of a vector before it declares `later`. Clang calculates
+  // the size and can omit the call from the syntax tree. Check the
+  // declarations directly so a query can still find the first use.
+  void emit_implicit_functions(TranslationUnitDecl *unit) {
+    // A vector size can contain a statement expression with a prototype.
+    // Clang can remove the expression after it calculates the size. The
+    // enclosing function still lists the prototype among its declarations.
+    // Collect the written names before checking for implicit declarations.
+    llvm::DenseSet<SourceLocation> written;
+    llvm::SmallVector<const DeclContext *, 32> pending{unit};
+    while (!pending.empty()) {
+      auto *context = pending.pop_back_val();
+      for (auto *decl : context->noload_decls()) {
+        if (auto *fn = dyn_cast<FunctionDecl>(decl); fn && (!fn->isImplicit() || is_variant_base(fn)))
+          written.insert(fn->getLocation());
+        if (auto *nested = dyn_cast<DeclContext>(decl))
+          pending.push_back(nested);
+      }
+    }
+
+    // Clang keeps file-scope declarations in `unit`. It also keeps a
+    // separate list of names with external linkage that a function
+    // introduces in its body. Check both lists. A later definition
+    // can refer back to the first declaration in the second list.
+    for (auto *decl : unit->decls())
+      if (auto *fn = dyn_cast<FunctionDecl>(decl); fn && fn->isImplicit())
+        emit_implicit_site(fn, written);
+    for (auto group : ctx.getExternCContextDecl()->noload_lookups(true))
+      for (auto *decl : group)
+        if (auto *fn = dyn_cast<FunctionDecl>(decl))
+          emit_implicit_site(fn->getCanonicalDecl(), written);
+  }
+
+  // Record the source position of an implicit function declaration.
+  // A query can use this position to show where a C program first
+  // used a function without a prior declaration.
+  //
+  // In this C90 example, the call to `later` comes before its definition.
+  //   `int caller(void) { return later(3); }`
+  //   `int later(int x) { return x; }`
+  //
+  // The compiler declares `later` when it reads the call. The two
+  // rows for `later` in `func_decls` share one function ID.
+  // To find the implicit declaration, join `func_decls(id, f, 0)` to
+  // `generated_nodes(id, "Declaration")`. The location for `id` covers
+  // only the name `later` in the call. The definition has a separate
+  // declaration ID. Its location covers the entire second line.
+  //
+  // A macro can supply the call. If `#define CALL() later(3)` supplies
+  // the first use of `later`, `locations` covers the invocation `CALL()`.
+  void emit_implicit_site(const FunctionDecl *fn, const llvm::DenseSet<SourceLocation> &written) {
+    auto name = fn->getLocation();
+    if (!fn->isImplicit() || fn->isInvalidDecl() || name.isInvalid() || !in_project(name, ctx.getSourceManager()))
+      return;
+
+    // Clang can supply a declaration for `printf` when the program
+    // omits `<stdio.h>`. Keep functions that normally need a header.
+    // An intrinsic such as `__builtin_abs` needs no declaration.
+    auto builtin = fn->getBuiltinID();
+    if (builtin && !ctx.BuiltinInfo.isPredefinedLibFunction(builtin) &&
+        !ctx.BuiltinInfo.isHeaderDependentFunction(builtin))
+      return;
+
+    // For `void free(void *);`, Clang can also create a built-in
+    // declaration at the name `free`. Keep only the written prototype.
+    // Check the position because an overload can have a different ID.
+    if (written.contains(name))
+      return;
+
+    auto function = usr_id(fn);
+    if (!function)
+      return;
+
+    // Two commands can read the same header. Share the declaration ID
+    // only if both commands give the same function and type at the same
+    // position. Keep the link from each command to the declaration.
+    auto key = "implicit:" + std::to_string(function) + ":" + std::to_string(type_id(fn->getType())) + "@" +
+               source_site(name) + macro_position(name);
+    if (writer.reuse_decl(key))
+      return;
+    size_t start = writer.node_count();
+    emit_function(function, fn);
+    auto site = node_id(fn);
+    writer.row(Rel::func_decls, site, function, 0);
+    writer.row(Rel::generated_nodes, site, "Declaration");
+    auto result = fn->getReturnType();
+    writer.row(Rel::func_decl_returns, site, emit_type(result), return_spelling(result));
+    writer.row(Rel::func_prototypes, site, fn->hasPrototype() ? "inherited" : "none");
+    // An implicit declaration can have no end position. Use the token
+    // at `name` to get both ends of the function name in the source.
+    ::emit_location(writer, ctx.getSourceManager(), ctx.getLangOpts(), site,
+                    CharSourceRange::getTokenRange(name, name));
+    writer.finish_decl(key, start);
   }
 
   // Find the declaration that specifies `noreturn`. A definition can inherit
@@ -572,7 +704,10 @@ public:
     // `int[]`. The initializer gives only the second declaration the
     // resolved type `int[2]`. The variable ID is the same for both.
     writer.row(Rel::var_decl_types, decl_id, tid, declared_type(vrd, tid));
-    if (!isa<ParmVarDecl>(vrd))
+    if (auto *info = vrd->getTypeSourceInfo())
+      if (auto loc = info->getTypeLoc().getContainedAutoTypeLoc())
+        inferred_variable = {loc, decl_id};
+    if (!isa<ParmVarDecl>(vrd) || isa<BlockDecl>(vrd->getDeclContext()))
       emit_decl_name(decl_id, vrd);
     tracer.declaration_lines(decl_id, vrd);
     emit_location(decl_id, vrd);
@@ -1228,6 +1363,8 @@ public:
     uint32_t mention_id = writer.fresh_id();
     emit_location(mention_id, &tl);
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
+    if (tl == inferred_variable.placeholder)
+      writer.row(Rel::var_decl_autos, inferred_variable.declaration, mention_id);
     if (type_operand.root)
       writer.row(Rel::expr_type_uses, node_id(type_operand.expr), type_operand.position, mention_id,
                  tl == type_operand.root);
@@ -1673,9 +1810,25 @@ public:
     return true;
   }
 
+  // Give a block literal a function ID so that queries can find its
+  // parameters, calls and return values. The expression that creates
+  // the block still belongs to the enclosing function.
+  bool VisitBlockExpr(BlockExpr *expr) {
+    auto *block = expr->getBlockDecl();
+    uint32_t id = node_id(block);
+    writer.row(Rel::block_literals, node_id(expr), id, enc_func());
+    writer.row(Rel::functions, id, "", "Block", block->isVariadic() ? 1 : 0);
+    writer.row(Rel::func_ret, id, emit_type(expr->getFunctionType()->getReturnType()));
+    emit_location(id, expr);
+    unsigned index = 0;
+    for (auto *param : block->parameters())
+      writer.row(Rel::func_params, usr_id(param), emit_type(param->getType()), id, index++);
+    return true;
+  }
+
   bool VisitReturnStmt(ReturnStmt *rs) {
     Expr *ret = rs->getRetValue();
-    if (!ret || !current_function)
+    if (!ret)
       return true;
     uint32_t func_id = enc_func();
     if (!func_id)
@@ -2630,15 +2783,21 @@ private:
     return nullptr;
   }
 
-  // Decide whether `VisitVarDecl` must skip a parameter. Only a function
-  // definition introduces parameter variables for the body. A prototype
+  // Decide whether `VisitVarDecl` must skip a parameter. A function
+  // definition or block literal introduces variables for its body. A prototype
   // can use different names. A function pointer declaration such as
   // `void (*fp)(int x)` also names a parameter without defining a variable `x`.
-  // Keep ordinary variables and the parameters of function definitions.
+  // Keep ordinary variables and the parameters of a function or block body.
   static bool skip_prototype_param(const VarDecl *vrd) {
     const auto *p = dyn_cast<ParmVarDecl>(vrd);
     if (!p)
       return false; // Keep an ordinary variable.
+    if (auto *block = dyn_cast_or_null<BlockDecl>(p->getDeclContext())) {
+      // In `^int(int (*cb)(int n)) { return cb(1); }` only `cb` is a
+      // parameter of the block. The name `n` belongs to the prototype.
+      auto params = block->parameters();
+      return std::find(params.begin(), params.end(), p) == params.end();
+    }
     const auto *fd = dyn_cast_or_null<FunctionDecl>(p->getDeclContext());
     return !fd || !fd->isThisDeclarationADefinition();
   }
@@ -2695,6 +2854,10 @@ private:
     // Position `0` links `x` and `y` even if an earlier declaration omitted the
     // name or had no parameter list.
     if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
+      // A block literal has one parameter list. Give the variable a
+      // separate ID from the site that declares it in `var_decls`.
+      if (isa_and_nonnull<BlockDecl>(param->getDeclContext()))
+        return label("block-param:" + std::to_string(node_id(param)));
       // A parameter in a function pointer type belongs to the pointed-to
       // function. In `void (*fp)(int x)`, `x` has no position in the enclosing
       // function's parameter list.
@@ -2822,7 +2985,11 @@ private:
     if (!inserted)
       return suffix;
 
-    if (const auto *ed = type->getAsEnumDecl()) {
+    // The placeholders `auto` and `__auto_type` can have the same USR.
+    // Keep their keywords separate so each type use has one spelling.
+    if (const auto *placeholder = dyn_cast<AutoType>(type.getTypePtr()))
+      suffix = ":auto:" + std::to_string(static_cast<unsigned>(placeholder->getKeyword()));
+    else if (const auto *ed = type->getAsEnumDecl()) {
       // A file can declare `enum E : int;` without the full definition.
       // Use the USR for an `enum` with a fixed underlying type so both files
       // can refer to the same `enum`.
@@ -3132,6 +3299,13 @@ private:
       int64_t size = sz ? sz->getQuantity() : 0; // Use `0` for `void` or an unknown size.
       int64_t align = sz ? ctx.getTypeAlignInChars(qt).getQuantity() : 0;
       writer.row(Rel::builtin_types, id, builtin_kind(bt), size, type_sign(qt), align);
+      // A scalable vector can hold more elements on a wider processor.
+      // Keep the minimum count per vector separate from the number of
+      // vectors in a tuple. The Arm counter type `svcount_t` has no elements.
+      if (bt->isSizelessVectorType() && !bt->isSVECount()) {
+        auto info = ctx.getBuiltinVectorTypeInfo(bt);
+        writer.row(Rel::scalable_vectors, id, emit_type(info.ElementType), info.EC.getKnownMinValue(), info.NumVectors);
+      }
     }
 
     // Record the kind of each `struct`, class, `union` and `enum`. A forward
@@ -3544,7 +3718,12 @@ private:
 
     bool VisitDeclRefExpr(const DeclRefExpr *ref) override {
       auto *decl = ref->getDecl();
-      sites.AddInteger(visitor.usr_id(decl));
+      // Block parameter IDs are local to the current tree. Use the
+      // parameter position in the source to compare repeated builds.
+      if (isa<ParmVarDecl>(decl) && isa<BlockDecl>(decl->getDeclContext()))
+        add_span(decl->getSourceRange());
+      else
+        sites.AddInteger(visitor.usr_id(decl));
       add_attributes(decl);
       if (auto *constant = dyn_cast<EnumConstantDecl>(decl))
         hash.AddStructuralValue(APValue(constant->getInitVal()));
@@ -3763,6 +3942,10 @@ private:
     const Decl *body = nullptr;
     uint32_t function = 0;
   } name_scope;
+  struct InferredVariable {
+    TypeLoc placeholder;
+    uint32_t declaration = 0;
+  } inferred_variable;
   struct TypeOperand {
     const Expr *expr = nullptr;
     unsigned position = 0;
