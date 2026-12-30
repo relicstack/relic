@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 16)
+        self.assertEqual(self.metadata["schema_version"], 17)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1571,6 +1571,51 @@ int read(struct Pair *p) { return p->SIDE; }
             self.assertEqual(name, selected[units[e]])
             self.assertEqual(name, refs[e])
             self.assertEqual((line, col, last, end, origin), ("2", "38", "2", "41", "1"))
+
+    def test_expression_type_uses(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef int Other;
+#define BOTH(v) ((Count)(v) + (Other)(v))
+int value = BOTH(1);
+int size = sizeof(Count *);
+int array(void) { return (Count[]){1,2}[1]; }
+int tag = sizeof(struct S { Count member; });
+int nested = sizeof(Count[sizeof(Other)]);
+int qualified = sizeof(const Count);
+int selected = _Generic(0, default: 1, Count: 2);
+int signature = sizeof(void (*)(Other));
+typedef float F4 __attribute__((vector_size(16)));
+typedef int I4 __attribute__((vector_size(16)));
+I4 convert(F4 v) { return __builtin_convertvector(v, I4); }
+int via_type = sizeof(__typeof__(Count));
+struct Pair { int member; } pair = { .member = (Other)1 };
+""")
+        self.extract()
+        exprs = {e: k for e, k, _ in self.rows("exprs")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        uses = {u: aliases[a] for u, a in self.rows("typedef_uses")}
+        locations = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        parts = self.rows("expr_type_uses")
+        roots = {(e, pos) for e, pos, _, root in parts if root == "1"}
+        self.assertEqual(roots, {(e, pos) for e, pos, _, _ in parts})
+        self.assertCountEqual(
+            [(locations[e], exprs[e], pos, uses[u], root) for e, pos, u, root in parts if u in uses],
+            [(4, "CStyleCastExpr", "0", "Count", "1"), (4, "CStyleCastExpr", "0", "Other", "1"),
+             (5, "UnaryExprOrTypeTraitExpr", "0", "Count", "0"),
+             (6, "CompoundLiteralExpr", "0", "Count", "0"),
+             (8, "UnaryExprOrTypeTraitExpr", "0", "Count", "0"),
+             (8, "UnaryExprOrTypeTraitExpr", "0", "Other", "1"),
+             (9, "UnaryExprOrTypeTraitExpr", "0", "Count", "1"),
+             (10, "GenericSelectionExpr", "1", "Count", "1"),
+             (11, "UnaryExprOrTypeTraitExpr", "0", "Other", "0"),
+             (14, "ConvertVectorExpr", "0", "I4", "1"),
+             (15, "UnaryExprOrTypeTraitExpr", "0", "Count", "0"),
+             (16, "CStyleCastExpr", "0", "Other", "1")],
+        )
+        # Both casts have the same location. The left operand uses `Count`.
+        left = next(child for e, child, pos, _ in self.rows("expr_child") if exprs[e] == "Add" and pos == "0")
+        self.assertEqual([uses[u] for e, _, u, _ in parts if e == left], ["Count"])
 
     def test_offset_fields(self):
         self.source.write_text("""\

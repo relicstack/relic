@@ -1136,6 +1136,23 @@ compilation_nodes(unit, node) :-
 .decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
 .input type_uses
 
+// `expr_type_uses(expr_id, position, use_id, is_root)`: a type name or a
+// part of a type that the author wrote in an expression. In a macro,
+// two casts can have the same location and use different names for `int`.
+//   e.g. `typedef int Count; int n = sizeof(Count *);` -> `(e, 0, <Count *>, 1)`
+//                                                       `(e, 0, <Count>, 0)`
+//   `position`: count type operands from zero. In `_Generic`, reserve a
+//               position for each association, including `default`. If
+//               the control is a type, count that type first.
+//   `is_root`: `1` for the whole type and `0` for a part such as `Count`
+//              in `Count *`.
+// joins:
+//   `expr_id` : join `exprs` for the expression that contains the type
+//   `use_id`  : join `type_uses` for the type and `typedef_uses` for an alias.
+//               Use `get_location` to find the type in the source.
+.decl expr_type_uses(expr_id:Id, position:number, use_id:Id, is_root:number)
+.input expr_type_uses
+
 // tag_decls(decl_id, type_id, name, is_definition): one written declaration
 // of a struct, union or enum. Anonymous tags have an empty name.
 //   e.g. `struct S; struct S { int x; };`
