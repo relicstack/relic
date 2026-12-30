@@ -169,19 +169,36 @@ compilation_nodes(unit, node) :-
     compilation_node_ranges(unit, lo, hi),
     node = as(range(lo, hi + 1), Id).
 
-// functions(func_id, name, kind, is_variadic): a function entity, keyed by a
-// stable id. For internal linkage the key includes the physical source
-// path so static helpers in left/io.c and right/io.c stay separate.
-//   e.g. `int main() {...}` -> (id, "main", "Function", 0)
-//   kind: Function | Method | Constructor | Destructor
-//   is_variadic: 1 for a variadic function, 0 otherwise
+// `functions(func_id, name, kind, is_variadic)`: a function or block literal.
+// All declarations of a function share one ID. For internal linkage, the
+// source path keeps static helpers in `left/io.c` and `right/io.c` separate.
+//   e.g. `int main(void) { return 0; }` -> `(id, "main", "Function", 0)`
+//   `name`: the function name, or `""` for an anonymous block literal.
+//   `kind`: `Function` | `Method` | `Constructor` | `Destructor` | `Block`
+//   `is_variadic`: `1` for a variadic function or block, `0` otherwise.
 // joins:
-//   func_id : join get_location(func_id, ...) for the source span (only a
-//             definition emits one)
-//   func_id : join func_decls(_, func_id, is_definition) for its declaration
-//             sites, func_ret / func_params for its return type and parameters
+//   `func_id` : join `get_location(func_id, ...)` for the definition.
+//               A prototype alone gives no location for the function ID.
+//               Use `func_decls(_, func_id, _)` for each declaration or
+//               `block_literals(_, func_id, _)` for a block literal.
+//               Use `func_ret` and `func_params` for the signature.
 .decl functions(func_id:Id, name:symbol, kind:symbol, is_variadic:number)
 .input functions
+
+// `block_literals(expr_id, func_id, enc_func_id)`: a block literal and
+// the function that runs when the program calls the block.
+//   e.g. `int (^inc)(int) = ^int(int x) { return x + 1; };` at file scope -> `(expr, block, 0)`
+//   The block owns `x` and the return value `x + 1`. Inside a function,
+//   the enclosing function owns the expression that creates the block.
+// joins:
+//   `expr_id`     : join `exprs(expr_id, "BlockExpr", enc_func_id)` for
+//                   the expression or `get_location(expr_id, ...)` for its span
+//   `func_id`     : join `functions(func_id, "", "Block", _)` for the block
+//                   or `returns(_, func_id)` for its return values
+//   `enc_func_id` : join `functions(enc_func_id, name, kind, _)` for the
+//                   enclosing function or block. At file scope, the ID is `0`.
+.decl block_literals(expr_id:Id, func_id:Id, enc_func_id:Id)
+.input block_literals
 
 // linker_symbols(compilation_id, entity_id, name, has_label): the target
 // symbol for a C function or variable declared in the project. Includes
@@ -208,24 +225,32 @@ compilation_nodes(unit, node) :-
 .decl builtin_functions(func_id:Id)
 .input builtin_functions
 
-// func_decls(decl_id, func_id, is_definition): one declaration site of a function,
-// keyed on a fresh id (decl_id) and the function's stable id (func_id).
-// Each declaration is a separate row, even if they share the same func_id.
-// is_definition is 1 for a definition, 0 for any other declaration.
-// Join func_prototypes to check whether this site has a prototype.
-//   e.g. `void f(); void f(){}` -> two rows, same func_id, is_definition 0 then 1
+// `func_decls(decl_id, func_id, is_definition)`: one function declaration.
+// Each declaration has a separate ID. All declarations of the same
+// function share the function ID.
+//   e.g. `void f(void); void f(void) {}` -> `(prototype, f, 0)`
+//                                           `(definition, f, 1)`
+//   `is_definition`: `1` for a definition, `0` for any other declaration.
+//   In C90, the first call can declare the function. For a known library
+//   function, the first use of its address can also supply a declaration.
+//   The location covers the function name at that use. If a macro
+//   supplies the name, `locations` covers the full macro invocation.
 // joins:
-//   decl_id : join get_location(decl_id, ...) for this declaration site's
-//             source span
-//   func_id : join functions(func_id, name, kind, _) for the function it declares
+//   `decl_id` : join `get_location(decl_id, ...)` for the declaration span,
+//               `func_prototypes(decl_id, kind)` for the prototype or
+//               `generated_nodes(decl_id, "Declaration")` for an implicit site
+//   `func_id` : join `functions(func_id, name, kind, _)` for the function
 .decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
 .input func_decls
 
 // `func_decl_returns(decl_id, type_id, spelling)`: the return type at one
-// prototype or definition. A function can use different type names.
+// declaration. A function can use different type names.
 //   e.g. `typedef int Count; Count f(void); int f(void) { return 1; }` -> `(d1, <int>, "Count")`,
 //                                                                         `(d2, <int>, "int")`
 //   Both declarations return an `int`. Only the prototype uses `Count`.
+//   For an implicit declaration, the return type comes from the compiler.
+//   For example, in C90, `int g(void) { return f(); }` gives `f` the
+//   return type `int` if no declaration of `f` precedes the call.
 //   `spelling`: the type name that Clang prints after macro expansion.
 //               A function declared through a `typedef` gets its return
 //               type from that alias. Clang can change the spacing.
@@ -305,18 +330,20 @@ compilation_nodes(unit, node) :-
 .decl func_decl_typedefs(decl_id:Id, alias_id:Id)
 .input func_decl_typedefs
 
-// func_prototypes(decl_id, kind): the prototype available at a function
+// `func_prototypes(decl_id, kind)`: the prototype available at a function
 // declaration or definition. In C17, `int f();` leaves the parameters
 // unspecified. In C23 and C++, it declares a function with no parameters.
-//   e.g. `int f(); int f(void); int f();` in C17 ->
-//        (d1, "none"), (d2, "written"), (d3, "inherited")
-//   kind: "written" for a prototype here, "inherited" for a prototype
-//         from an earlier declaration, "none" if neither applies.
-//         A builtin can supply an implicit earlier declaration, as in
-//         `int abs();` in C17 with builtins enabled.
+//   e.g. `int f(); int f(void); int f();` in C17 -> `(d1, "none")`
+//                                                   `(d2, "written")`
+//                                                   `(d3, "inherited")`
+//   `kind`: `"written"` for a prototype here, `"inherited"` for a prototype
+//           from an earlier declaration or the compiler, `"none"` for no prototype.
+//   With built-ins enabled, the compiler can supply a prior prototype for
+//   `int abs();` in C17. In C90, a call to `printf` without `<stdio.h>` can
+//   also get a prototype from the compiler. Both give `"inherited"`.
 // joins:
-//   decl_id : join func_decls(decl_id, func_id, _) for the function or
-//             get_location(decl_id, ...) for this declaration's span
+//   `decl_id` : join `func_decls(decl_id, func_id, _)` for the function or
+//               `get_location(decl_id, ...)` for the declaration
 .decl func_prototypes(decl_id:Id, kind:symbol)
 .input func_prototypes
 
@@ -427,6 +454,19 @@ compilation_nodes(unit, node) :-
 //                        type name. Both names use the canonical type.
 .decl var_decl_types(decl_id:Id, type_id:Id, declared_type_id:Id)
 .input var_decl_types
+
+// `var_decl_autos(decl_id, use_id)`: the placeholder for a variable whose
+// initializer determines the type. The placeholder can be `auto` or `__auto_type`.
+//   e.g. `auto n = 3;` in C23 -> `(declaration of n, use of auto)`
+//   The written type is `auto`. The initializer gives `n` the type `int`.
+//   In `auto int n = 3;`, `auto` specifies storage and gives no row.
+// joins:
+//   `decl_id` : join `var_decls(decl_id, var_id, _)` for the variable or
+//               `var_decl_types(decl_id, type_id, _)` for the inferred type
+//   `use_id`  : join `type_uses(use_id, type_id, _)` for the placeholder
+//               or `get_location(use_id, ...)` for its position
+.decl var_decl_autos(decl_id:Id, use_id:Id)
+.input var_decl_autos
 
 // `variables(var_id, name, kind, type_id, func_id)`: a variable with a
 // stable ID from its USR. Use `var_decl_types` to select the type of one
@@ -733,17 +773,23 @@ compilation_nodes(unit, node) :-
 .decl expr_owners(expr_id:Id, owner_id:Id, role:symbol)
 .input expr_owners
 
-// generated_nodes(node_id, kind): a node added while interpreting the source.
-// In double f(int x) { return x; }, the conversion to double has the same
-// location as x. Only the conversion gets a row. A macro expansion by
-// itself does not make an expression implicit. See macro_generated_by.
-//
-//   node_id : join exprs for a conversion, constant wrapper, reused value,
-//             implicit value, literal, member access or initializer, fields for an
-//             anonymous member, or functions for an implicit declaration
-//   kind    : Conversion, Constant, Reuse, Value, Literal, Member,
-//             Initializer, Field or Function. A function can also have
-//             written func_decls sites.
+// `generated_nodes(node_id, kind)`: a node the compiler adds to the program.
+//   e.g. `double f(int x) { return x; }` -> `(read, "Conversion")`
+//                                           `(to_double, "Conversion")`
+//   The compiler reads the value of `x` and converts the value to `double`.
+//   Both conversions have the location of `x`. The written reference to
+//   `x` has no row. A macro expansion alone does not make an expression
+//   implicit. Use `macro_generated_by` to check for a macro.
+//   `kind`: `Conversion` | `Constant` | `Reuse` | `Value` | `Literal` |
+//           `Member` | `Initializer` | `Field` | `Function` | `Declaration`
+// joins:
+//   `node_id` : join `exprs` for a conversion, constant wrapper, reused
+//               value, implicit value, literal, member access or initializer.
+//               Join `fields` for an anonymous member. A `Function` row
+//               means the function has an implicit declaration. It can
+//               also have written declarations and a definition. Join
+//               `functions` for the entity. Join `func_decls` to a
+//               `Declaration` row for the site of the first use.
 .decl generated_nodes(node_id:Id, kind:symbol)
 .input generated_nodes
 
@@ -763,7 +809,9 @@ compilation_nodes(unit, node) :-
 //                same array. A block literal has its own array.
 //   `type_id`  : join `array_sizes(type_id, count, _, _)` for the length
 //   `func_id`  : join `functions(func_id, name, _, _)` for the enclosing
-//                function. A block outside a function uses `0`.
+//                function. In a block body, join `block_literals(_, func_id, _)`
+//                for the block. At file scope, the block still has its own ID.
+//                Only the enclosing function ID in `block_literals` is `0`.
 //                A lambda body uses its own `operator()`. Its captures
 //                use the function that contains the lambda expression.
 //                The enclosing function in `exprs` still describes
@@ -1131,6 +1179,19 @@ compilation_nodes(unit, node) :-
 //             types(element_id, name) for the element type
 .decl vector_sizes(type_id:Id, num_elements:number, byte_size:number, alignment:number)
 .input vector_sizes
+
+// `scalable_vectors(type_id, element_id, minimum, vectors)`: the shape of
+// a scalable vector or a tuple of vectors. The processor determines the
+// number of elements at run time.
+//   e.g. `typedef __clang_svint8x2_t Pair;` on Arm SVE -> `(pair, signed_char, 16, 2)`
+//   `minimum`: the number of elements per vector at a scale factor of `1`.
+//              Each vector in `Pair` contains at least 16 signed bytes.
+//   `vectors`: the number of vectors in the tuple, or `1` for a single vector.
+// joins:
+//   `type_id`    : join `types(type_id, name)` for the vector or tuple type
+//   `element_id` : join `types(element_id, name)` for the element type
+.decl scalable_vectors(type_id:Id, element_id:Id, minimum:number, vectors:number)
+.input scalable_vectors
 
 // array_sizes(type_id, num_elements, byte_size, alignment): a fixed-size array's
 // element count, total size in bytes, and byte alignment. Only constant-size arrays
