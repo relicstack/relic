@@ -1967,6 +1967,46 @@ int x __attribute__((section("a  b")));
                                 r["last_line"], r["last_col"]) for r in result["result"]],
                               [(c, name, str(self.source), *written.get(c, spans[c])) for c, name in calls.items()])
 
+    def test_location_helpers(self):
+        query = ROOT / "queries/tests/lib/locations.dl"
+        if not query.is_file():
+            self.skipTest(f"missing {query.relative_to(ROOT)}")
+        self.load_fixture("macro_arg_locations")
+        self.extract(self.command())
+        data = json.loads(self.relic("query", query, "--db", self.db, "--format", "json"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        calls = {c: names[target] for c, _, target, _ in self.rows("calls")}
+
+        def spans(row):
+            self.assertEqual(row["file"], str(self.source))
+            self.assertEqual(row["outer_file"], str(self.source))
+            return (calls[str(row["id"])],
+                    (row["line"], row["col"], row["last_line"], row["last_col"]),
+                    (row["outer_line"], row["outer_col"], row["outer_last_line"], row["outer_last_col"]))
+
+        # Each row gives the callee, the written range and the expansion range.
+        # The two calls in `CHECK` share only the expansion range.
+        # The two copies of `check(n)` in `TWICE` share both ranges.
+        self.assertCountEqual([spans(row) for row in data["result"]], [
+            ("check", (12, 11, 12, 18), (12, 5, 13, 19)),
+            ("check", (13, 11, 13, 18), (12, 5, 13, 19)),
+            ("sink", (12, 5, 13, 19), (12, 5, 13, 19)),
+            ("check", (14, 13, 14, 20), (14, 5, 14, 21)),
+            ("sink", (14, 5, 14, 21), (14, 5, 14, 21)),
+            ("check", (15, 16, 15, 23), (15, 5, 15, 25)),
+            ("sink", (15, 5, 15, 25), (15, 5, 15, 25)),
+            ("check", (16, 16, 16, 23), (16, 10, 16, 24)),
+            ("check", (16, 16, 16, 23), (16, 10, 16, 24)),
+            ("sink", (16, 5, 16, 25), (16, 5, 16, 25)),
+            ("check", (17, 15, 17, 22), (17, 10, 17, 33)),
+            ("check", (17, 25, 17, 32), (17, 10, 17, 33)),
+            ("sink", (17, 5, 17, 34), (17, 5, 17, 34)),
+            ("check", (18, 5, 18, 11), (18, 5, 18, 11)),
+            ("sink", (18, 5, 18, 11), (18, 5, 18, 11)),
+            ("check", (19, 10, 19, 17), (19, 10, 19, 17)),
+            ("sink", (19, 5, 19, 18), (19, 5, 19, 18)),
+        ])
+
     def test_nested_macro_arg_ranges(self):
         self.source.write_text("""\
 #define ID(x) x

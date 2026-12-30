@@ -29,6 +29,7 @@
 !queries/NOTICE
 !queries/data/cpp/*.facts
 !queries/lib/*.dl
+!queries/tests/lib/*.dl
 !queries/queries/*.dl
 !queries/tests/cpp/*/*.c
 !queries/tests/cpp/*/*.cpp
