@@ -3,8 +3,9 @@
 #include <cstddef>
 
 // clang-format off
-// Add new relations to the RELIC_RELATIONS macro below, and they will be added 
-// to the Rel enum and kRelName array.
+// Add each new fact relation to `RELIC_RELATIONS`. The same list defines
+// the `Rel` values and the file names in `kRelName`. The order must match
+// so `FactWriter` writes each row to the correct file.
 #define RELIC_RELATIONS(X)                                                    \
   X(functions) X(func_decls) X(func_params) X(decl_refs_func) X(variables)    \
   X(calls) X(call_args) X(decl_refs_var) X(var_inits) X(assigns) X(returns)   \

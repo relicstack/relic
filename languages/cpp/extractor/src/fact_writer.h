@@ -1,4 +1,5 @@
-// FactWriter: interns ids, dedups rows, and writes the .facts files.
+// `FactWriter` assigns IDs, removes duplicate rows and writes the `.facts` files.
+// All compilation commands in one extraction share a `FactWriter`.
 #pragma once
 
 #include "rel.h"
@@ -26,10 +27,10 @@ class FactWriter {
   std::filesystem::path project_root;
   std::string dir;
   std::unordered_map<std::string, std::ofstream> files;
-  // Shared id interner: the same key always maps to the same id across the
-  // whole run, so entities are consistent across translation units.
+  // Use the same ID for the same key across translation units. For example,
+  // two source files can include the same header and refer to one file ID.
   std::unordered_map<std::string, uint32_t> labels;
-  uint32_t next_id = 1; // 0 is reserved as a null id
+  uint32_t next_id = 1; // An ID of `0` means no entity.
 
   std::ofstream &file(const std::string &table) {
     auto it = files.find(table);
@@ -38,9 +39,10 @@ class FactWriter {
     return it->second;
   }
 
-  // A string can contain a tab, a NUL or several consecutive newlines.
-  // Use Souffle's JSON reader for constants. Write the separator only
-  // when a row is committed. A failed compilation can discard its rows.
+  // A string constant can contain tabs, NUL bytes or consecutive newlines.
+  // Use JSON for `const_values` so Soufflé reads each string as one value.
+  // Write the comma between rows only when the next row is ready for disk.
+  // A failed compilation can discard the next row.
   bool has_constants = false;
   void write_row(size_t index, const std::string &line) {
     auto &out = file(kRelName[index]);
@@ -68,8 +70,9 @@ public:
 
   uint32_t file_id(const std::filesystem::path &path) {
     std::string filename = path.string();
-    // Every location in a file has the same ancestors. Use the label
-    // table as the cache so a failed command rolls back the path too.
+    // All locations in a file share the same directory path. Use `labels`
+    // to find the file ID before creating folder records. If a command
+    // fails, Relic can remove the new path and the new records together.
     std::string key = "file:" + filename;
     if (auto it = labels.find(key); it != labels.end())
       return it->second;
@@ -80,8 +83,9 @@ public:
     row(Rel::folders, folder_id, folder.string());
     row(Rel::file_folders, id, folder_id);
 
-    // Keep the immediate directory of an external header. Only walk up
-    // the project tree. A sibling such as /src2 is outside /src.
+    // Record the directory of an external header. Record parent directories
+    // only inside the project. For example, if the root is `/src`, a header
+    // in `/src2` belongs to a different directory tree.
     auto relative = folder.lexically_relative(project_root);
     if (project_root.empty() || relative.empty() || *relative.begin() == "..")
       return id;
@@ -95,7 +99,7 @@ public:
     return id;
   }
 
-  // Zero for a command that fails before Clang produces an AST.
+  // Both durations stay at zero if Clang fails before the AST visit.
   std::chrono::microseconds ast_cpu{}, ast_elapsed{};
 
   void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args,
@@ -112,8 +116,9 @@ public:
     for (size_t i = 0; i < written.size(); ++i)
       row(Rel::compilation_original_args, compilation, i, fact_text(written[i]));
 
-    // Keep the command, main file and arguments even on failure. Stage all
-    // subsequent rows until Clang returns, including preprocessor events.
+    // Record the command, main file and arguments even if compilation fails.
+    // Keep subsequent rows in memory until Clang finishes. The rows include
+    // events from the preprocessor.
     staging = true;
   }
 
@@ -150,7 +155,8 @@ public:
       pending[i].clear();
     }
     if (!keep) {
-      // A later command must re-emit declarations first seen in this one.
+      // Remove only the declarations that the failed command introduced.
+      // A later command must be able to extract the same declarations again.
       for (auto *key : new_decls)
         extracted_decls.erase(*key);
       for (auto *key : new_labels)
@@ -160,30 +166,33 @@ public:
     new_decls.clear();
     new_labels.clear();
     row(Rel::compilations, compilation, main_file, fact_text(working_dir), success);
-    // A discarded header can still be the source of the error. Intern
-    // its path after rollback so the diagnostic never points to a lost ID.
+    // A header can cause an error even if Relic discards the header facts.
+    // Get the file ID after removing the failed command's rows. Otherwise,
+    // the diagnostic could refer to a file ID that no longer exists.
     for (size_t i = 0; i < diagnostics.size(); ++i) {
       const auto &d = diagnostics[i];
       row(Rel::diagnostics, compilation, i, d.severity, d.message, d.path.empty() ? 0 : file_id(d.path), d.line,
           d.column);
     }
-    // Keep written directives as command metadata. In particular,
-    // #error must survive even when its command contributes no AST.
+    // Keep the directives from the source with the compilation record.
+    // For example, a failed command can report `#error` without an AST.
     for (size_t i = 0; i < directives.size(); ++i) {
       const auto &d = directives[i];
       row(Rel::directives, compilation, i, file_id(d.path), d.line, d.column, d.kind, d.text, d.skipped);
       if (d.next_line)
         row(Rel::line_directives, compilation, i, *d.next_line, d.next_file);
     }
-    // A syntax error after a PCH load discards the AST. Keep the load
-    // and allocate both file IDs here so they survive the rollback.
+    // A syntax error can occur after Clang loads a precompiled header.
+    // Keep the load record even if Relic discards the AST. Assign both
+    // file IDs after the decision to discard the AST.
     for (const auto &h : headers)
       row(Rel::precompiled_headers, compilation, file_id(h.artifact), file_id(h.header), h.created ? "build" : "load");
     headers.clear();
     directives.clear();
     diagnostics.clear();
-    // A shared header can contribute thousands of nodes to every command.
-    // Store consecutive IDs as inclusive ranges. Preserve gaps for entity IDs.
+    // A shared header can add thousands of nodes to each command. Store
+    // consecutive node IDs as ranges that include both ends. Start a new
+    // range at each gap. An ID in a gap can identify an entity, not a node.
     auto &out = file("compilation_node_ranges");
     for (size_t i = 0; i < nodes.size();) {
       uint32_t first = nodes[i++], last = first;
@@ -193,15 +202,17 @@ public:
     }
   }
 
-  // Entity and type labels stay global. Each occurrence belongs to the
-  // command that produced it, even when two commands use the same path.
+  // Assign a new ID to a node and record the compilation that produced
+  // the node. Two commands can read the same path. Each command keeps
+  // its own occurrences. Entity and type IDs remain common to both.
   uint32_t fresh_id() {
     uint32_t id = next_id++;
     nodes.push_back(id);
     return id;
   }
 
-  // Reuse an identical event across commands, recording its membership once.
+  // Reuse the ID of an identical event across commands. Add the event
+  // to the list of nodes only once per command.
   uint32_t event_id(const std::string &key) {
     auto id = label(key);
     if (events.insert(id).second)
@@ -209,8 +220,10 @@ public:
     return id;
   }
 
-  // Reuse a declaration subtree without losing its membership in later commands.
-  // Nested declarations contribute their nodes to the enclosing range too.
+  // Save the position in `nodes` before visiting a declaration. `finish_decl`
+  // keeps all IDs from that position, including IDs for nested declarations.
+  // When another command uses the same declaration, `reuse_decl` adds the
+  // saved IDs to the new command without a second visit.
   size_t node_count() const { return nodes.size(); }
 
   bool reuse_decl(const std::string &key) {
@@ -233,9 +246,9 @@ public:
     decl.ids.assign(nodes.begin() + start, nodes.end());
   }
 
-  // Close the JSON array even when no constants were committed. Check
-  // each stream before the CLI records the database as complete.
-  // Save the next unused ID for the CLI to include in relic-db.json.
+  // Finish the JSON array even if no command supplied a constant.
+  // Check all output streams before the CLI marks the database complete.
+  // Save the next available ID for the CLI to put in `relic-db.json`.
   bool finish() {
     file("const_values") << "]\n";
     for (auto &[name, stream] : files) {
@@ -260,13 +273,15 @@ public:
         project_root = project_root.parent_path();
     }
     std::filesystem::create_directories(dir);
-    // Pre-create every relation so a database always has the full set.
+    // Create a file for every relation. A query can read an empty file
+    // when the project contains no examples of a relation.
     for (const char *name : kRelName)
       file(name);
     file("const_values") << '[';
 
-    // An external header also has a folder with no parent. Record
-    // the requested root even when no command produces project nodes.
+    // An external header can have a directory without a parent record.
+    // Record the project root explicitly so a query can identify the root
+    // even if the project contributes no nodes.
     if (!project_root.empty()) {
       auto id = label("folder:" + project_root.string());
       row(Rel::folders, id, project_root.string());
@@ -274,7 +289,8 @@ public:
     }
   }
 
-  // The value column is a symbol even when the expression is an integer.
+  // Write the value as a JSON string. Soufflé expects a symbol in the
+  // value column even when the expression has an integer type.
   void constant(uint32_t expr, llvm::StringRef value, uint32_t function) {
     std::string line;
     llvm::raw_string_ostream out(line);
@@ -285,7 +301,8 @@ public:
   }
 
   template <class... Cols> void row(Rel rel, const Cols &...cols) {
-    // Build the row, then drop it if this relation already has it.
+    // Separate the columns with tabs. The `record` function checks the
+    // complete row for duplicates in the same relation.
     std::ostringstream oss;
     bool first = true;
     auto write_one = [&](const auto &c) {
@@ -310,16 +327,19 @@ private:
       write_row(index, *it);
   }
 
-  // Rows already written, per relation, so duplicates are dropped.
+  // Keep one set of rows per relation. Include rows that still await
+  // the result of the current compilation.
   std::array<std::unordered_set<std::string>, static_cast<size_t>(Rel::count)> seen;
-  // Unordered containers preserve element addresses across rehashes. Only
-  // log new entries, so discarding a command cannot erase earlier facts.
+  // The sets keep element addresses valid when the sets grow. Store
+  // pointers only to new entries. If a command fails, Relic can remove
+  // the new entries without removing data from earlier commands.
   bool staging = false;
   std::array<std::vector<const std::string *>, static_cast<size_t>(Rel::count)> pending;
   std::vector<const std::string *> new_labels;
   std::vector<const std::string *> new_decls;
 
-  // Escape separators without combining different argv entries or lines.
+  // Escape field and line separators so a single command argument
+  // cannot create another column or row in the fact file.
   static std::string fact_text(const std::string &text) {
     std::string out;
     for (char c : text) {
@@ -377,9 +397,11 @@ private:
 };
 
 inline SourceLocation last_character(SourceManager &sm, const LangOptions &lang, CharSourceRange range) {
-  // Token ranges end at the first byte of the final token (the 1 in 123).
-  // Character ranges, such as comments, end just past the last byte.
-  // For a macro, measure the invocation in the file that contains the use.
+  // Find the last byte to include in a source range. A token range ends
+  // at the start of the last token. For example, Clang points to `1` in
+  // `123`, but Relic needs the position of `3`. A character range, such as
+  // a comment, ends one byte after the text. For a macro, measure the
+  // invocation in the file that uses the macro.
   SourceLocation end = range.getBegin();
   if (range.getEnd().isValid()) {
     auto expansion = sm.getExpansionRange(range);
@@ -396,9 +418,9 @@ inline SourceLocation last_character(SourceManager &sm, const LangOptions &lang,
 
 // Record the file ID and the first and last positions of a node.
 // Use the absolute path to find or create the file ID.
-// By default, emit_location writes to the locations table.
-// For a macro, locations records the full invocation.
-// Use macro_arg_locations to record a range inside a macro argument.
+// By default, `emit_location` writes to the `locations` table.
+// For a macro, `locations` records the full invocation.
+// Use `macro_arg_locations` to record a range inside a macro argument.
 inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
                           CharSourceRange range, Rel relation = Rel::locations) {
   PresumedLoc b = sm.getPresumedLoc(range.getBegin());
@@ -407,7 +429,7 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptio
 
   SourceLocation end = last_character(sm, lang, range);
   PresumedLoc e = sm.getPresumedLoc(end);
-  // Convert paths such as ./src/a.c and src/a.c to the same absolute
+  // Convert paths such as `./src/a.c` and `src/a.c` to the same absolute
   // path. Both names must give the same file ID.
   auto absolute = [&](const char *name) {
     llvm::SmallString<256> path(name);
@@ -416,7 +438,7 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptio
   };
   auto normalized = absolute(b.getFilename());
   // Each source range has only one file ID. A declaration can cross
-  // an #include or a #line directive. If the file changes, use the
+  // an `#include` or a `#line` directive. If the file changes, use the
   // start position for both ends of the range.
   if (!e.isValid() ||
       (llvm::StringRef(b.getFilename()) != e.getFilename() && normalized != absolute(e.getFilename())) ||
@@ -426,7 +448,9 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptio
   writer.row(relation, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn());
 }
 
-// Key an event on its location and configuration-dependent fields.
+// Identify a preprocessor event by kind, file position and details.
+// Include details that can change with compiler options. Two commands
+// can process the same directive at the same position with different results.
 inline uint32_t loc_key_id(FactWriter &writer, SourceManager &sm, const char *kind, SourceLocation loc,
                            const std::string &details = {}) {
   PresumedLoc pl = sm.getPresumedLoc(loc);

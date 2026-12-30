@@ -1,4 +1,4 @@
-// Test: Expose these facts only when partial extraction is enabled.
-// Regression: Rolling back a failed variant leaves its header declarations behind.
+// Test: Keep `partial` and `FAILED` from the failed build only with `--allow-partial`.
+// Regression: The default extraction keeps declarations from `broken.h`.
 #define FAILED 1
 int partial = FAILED;

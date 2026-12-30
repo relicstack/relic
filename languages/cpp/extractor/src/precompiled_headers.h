@@ -1,4 +1,5 @@
-// Inspect precompiled headers without running the build's output jobs.
+// Identify the precompiled headers (PCHs) that a build creates or loads.
+// Relic inspects the build commands without running the output jobs.
 #pragma once
 
 #include "fact_writer.h"
@@ -16,9 +17,10 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
 
-// The driver writes compilation database fragments while planning a job.
-// Remove output arguments before planning either the syntax check or the
-// PCH build. A separate -MJ filename would otherwise become a second input.
+// Remove options that write compilation database fragments. The Clang
+// driver can write fragments while it plans a syntax check or a PCH build.
+// Remove the file name as well as the option. For example, removing only
+// `-MJ` from `-MJ entry.json` makes Clang read `entry.json` as another input.
 static void strip_fragments(std::vector<std::string> &args, bool cl) {
   std::vector<const char *> flags;
   std::vector<size_t> positions;
@@ -40,8 +42,10 @@ static void strip_fragments(std::vector<std::string> &args, bool cl) {
   }
 }
 
-// Explicit config files can contain -MJ too. Use LLVM's config tokenizer
-// so comments, @files and paths relative to the config keep their meaning.
+// Prepare a copy of the build command for extraction. A configuration
+// file can also contain `-MJ`. Use the LLVM configuration reader to keep
+// the meaning of comments, response files and relative paths.
+// Return `true` if `clang-cl` requests a PCH with `/Yc` and does not specify `/Y-`.
 static bool prepare_replay(tooling::CompileCommand &command) {
   auto &args = command.CommandLine;
   if (args.empty())
@@ -68,8 +72,9 @@ static bool prepare_replay(tooling::CompileCommand &command) {
       llvm::consumeError(std::move(error));
       continue;
     }
-    // Leave ordinary configs with the driver. It handles their search
-    // order and any linker-only options, which the frontend never sees.
+    // Let the driver read configuration files that need no changes.
+    // The driver determines the search order and processes options
+    // that apply only to the linker.
     std::vector<std::string> filtered(values.begin(), values.end());
     strip_fragments(filtered, cl);
     if (filtered.size() == values.size())
@@ -86,7 +91,8 @@ static bool prepare_replay(tooling::CompileCommand &command) {
   return create;
 }
 
-// Replaying a build must leave its diagnostic and dependency files intact.
+// Disable output files for the syntax check. Extraction must preserve
+// the statistics, diagnostics and dependency files from the build.
 static void clear_replay_outputs(CompilerInvocation &invocation) {
   invocation.getFrontendOpts().StatsFile.clear();
   invocation.getDiagnosticOpts().DiagnosticSerializationFile.clear();
@@ -97,17 +103,19 @@ static void clear_replay_outputs(CompilerInvocation &invocation) {
 static std::filesystem::path absolute_path(FileManager &files, StringRef name) {
   llvm::SmallString<256> path(name);
   files.makeAbsolutePath(path);
-  // For link/../common.pch the parent belongs to the symlink target.
-  // Resolve it before folding .. so the build and load share a file ID.
+  // Resolve symbolic links before removing `..` from a path. For example,
+  // in `link/../common.pch`, `..` refers to the parent of the link target.
+  // The build and the load must use the same file ID for `common.pch`.
   llvm::SmallString<256> real;
   if (!files.getVirtualFileSystem().getRealPath(path, real))
     return std::string(real);
   return std::filesystem::path(std::string(path)).lexically_normal();
 }
 
-// ClangTool removes -o and adds -fsyntax-only. Inspect the original
-// driver jobs to find the PCH output. With -save-temps, the driver
-// preprocesses common.h first and the PCH records common.i as its input.
+// Find the PCH output in the original build command. `ClangTool` removes
+// `-o` and adds `-fsyntax-only`, so the syntax check has no output path.
+// Check the input of the PCH job too. With `-save-temps`, Clang first
+// preprocesses `common.h`. The PCH then names `common.i` as the input.
 static void record_header_output(const tooling::CompileCommand &command, const std::string &path,
                                  std::shared_ptr<PCHContainerOperations> pch, FactWriter &writer) {
   llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> fs(llvm::vfs::createPhysicalFileSystem());
@@ -138,9 +146,9 @@ static void record_header_output(const tooling::CompileCommand &command, const s
     if (!status || !status->isRegularFile())
       continue;
 
-    // A previous build can leave an unrelated or stale file at -o.
-    // Validate it in a separate compiler so a rejected artifact cannot
-    // change the diagnostics or status of the syntax check.
+    // An earlier build can leave an incompatible file at the path after
+    // `-o`. Check the file in a separate compiler instance. A failed PCH
+    // check must not change the diagnostics or result of the syntax check.
     clear_replay_outputs(*invocation);
     CompilerInstance check(invocation, pch);
     check.setVirtualFileSystem(fs);
@@ -151,8 +159,8 @@ static void record_header_output(const tooling::CompileCommand &command, const s
     check.createSourceManager();
     check.createPreprocessor(TU_Complete);
     check.createASTContext();
-    // A consumer may opt out of validation. Always validate an output
-    // before associating it with a command from the build database.
+    // A command that loads a PCH can disable validation. Validate the
+    // output here before linking the PCH to a recorded build command.
     check.createPCHExternalASTSource(opts.OutputFile, DisableValidationForModuleKind::None, false, nullptr, false);
     auto reader = check.getASTReader();
     if (!reader || check.getDiagnostics().hasErrorOccurred())
@@ -169,8 +177,10 @@ static void record_header_output(const tooling::CompileCommand &command, const s
 }
 
 static void record_header_loads(CompilerInstance &ci, FactWriter &writer) {
-  // Clang has accepted the PCH by this point. A missing or incompatible
-  // -include-pch fails during setup, before we parse the main file.
+  // Record each precompiled header that Clang loaded, including earlier
+  // headers in a chain. A missing or incompatible file after `-include-pch`
+  // can stop setup before Clang parses the main file. Pass `false` for
+  // a load. The value `true` identifies a header build.
   if (auto reader = ci.getASTReader()) {
     auto &files = ci.getFileManager();
     for (const auto &module : reader->getModuleManager())

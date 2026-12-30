@@ -1,3 +1,3 @@
-// Test: Build a precompiled header that supplies Count to two source files.
-// Regression: A successful syntax check alone cannot prove that a PCH exists.
+// Test: Use the precompiled header `common.h` to supply `Count` to two source files.
+// Regression: Relic reports a header build when only the syntax check succeeded.
 typedef int Count;
