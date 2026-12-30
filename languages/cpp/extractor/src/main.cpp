@@ -8,6 +8,9 @@
 // To use the build options for the source file, specify the directory
 // that contains `compile_commands.json`.
 //   `relic-cpp-extractor -p <dir-with-compile_commands.json> <file.c>`
+//
+// Both commands write to `facts/` under the directory where the extractor
+// started. A change to the compiler's working directory does not move the files.
 
 #include "fact_visitor.h"
 #include "pp_tracer.h"
@@ -45,7 +48,7 @@ using namespace clang::tooling;
 
 static llvm::cl::OptionCategory RelicCategory("relic-cpp-extractor options");
 
-// `ProjectRoot` limits the declaration search to the project directory.
+// `ProjectRoot` limits which declarations and preprocessor events Relic records.
 // The Rust CLI requires `--project-root`. If a caller runs the extractor
 // directly with an empty `ProjectRoot`, `in_project` accepts all paths.
 // Define `ProjectRoot` with the other command-line options. Keep external
@@ -57,11 +60,15 @@ llvm::cl::opt<std::string> ProjectRoot("project-root", llvm::cl::desc("only extr
 static llvm::cl::opt<bool> AllowPartial("allow-partial", llvm::cl::desc("keep facts from failed compilations"),
                                         llvm::cl::cat(RelicCategory));
 
-// After all commands finish, return `CompilationErrors` if any compilation
-// failed. The Rust CLI still saves the database. By default, the extractor
-// discards source facts from failed commands. With `--allow-partial`, the
-// extractor keeps those facts. The CLI stops without saving the database
-// if the extractor returns any other error code.
+// Return `CompilationErrors` after processing all sources if a command
+// fails or a source has no command. A source without a command has no
+// compilation record. The Rust CLI still saves the database. For any
+// other error code, the CLI stops without saving the database.
+// By default, a failed command loses its AST and preprocessor events.
+// With `--allow-partial`, the extractor keeps those rows too. In either
+// case, Relic keeps the command, diagnostics, recorded directives,
+// timings and precompiled header records. If Clang selected a language,
+// the command also retains its `compilation_languages` row.
 static constexpr int CompilationErrors = 3;
 
 // Measure elapsed time and CPU time at each change of phase. Use a steady
@@ -161,7 +168,7 @@ public:
     if (info.hasSourceManager() && info.getLocation().isValid()) {
       auto &sm = info.getSourceManager();
       // Keep the location of the token that caused the diagnostic. For
-      // example, if `ID(x)` expands to `x`, an error in `ID(missing)` concerns
+      // example, with `#define ID(x) x`, an error in `ID(missing)` concerns
       // `missing`. `getFileLoc` points to `missing`. `getExpansionLoc` would point
       // to `ID`. For a token from the macro body, `getFileLoc` points to the
       // invocation.
@@ -169,7 +176,8 @@ public:
       auto pos = sm.getPresumedLoc(loc);
       // Some diagnostics have no file on disk. For example, `-DX=1 -DX=2`
       // can produce a warning and a note at `<command line>`. Keep both
-      // messages without creating a file for `<command line>`.
+      // messages without creating a file for `<command line>`. Use `0`
+      // for the file ID, line and column in `diagnostics`.
       if (pos.isValid() && !sm.isInPredefinedFile(loc) && StringRef(pos.getFilename()) != "<scratch space>" &&
           *pos.getFilename()) {
         llvm::SmallString<256> path(pos.getFilename());
@@ -191,8 +199,10 @@ public:
   std::unique_ptr<FrontendAction> create() override { return std::make_unique<FactAction>(writer); }
 
   // Give the frontend a separate error count. The Clang driver can
-  // report an unsupported option and still start the frontend. Clang
-  // uses the frontend error count to determine whether the action failed.
+  // report an unsupported option and still start the frontend. A shared
+  // count could make the frontend action fail because of a driver error.
+  // Use the result of `ClangTool::run` for `succeeded` in `compilations`.
+  // A diagnostic alone does not determine the command result.
   bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
                      std::shared_ptr<PCHContainerOperations> pch, DiagnosticConsumer *) override {
     const auto &opts = invocation->getFrontendOpts();
@@ -202,9 +212,9 @@ public:
     if (opts.Inputs.size() == 1)
       language = opts.Inputs.front().getKind().getLanguage();
 
-    // Check both ways to request a precompiled header (PCH). Clang can
-    // build a PCH by default for a header. For a source file, the command
-    // can request a PCH with `-Xclang -emit-pch`.
+    // Identify a precompiled header (PCH) build before the syntax check
+    // replaces the output action. Clang can build a PCH by default for a
+    // header. A source command can request one with `-Xclang -emit-pch`.
     may_build_header =
         opts.ProgramAction == frontend::GeneratePCH || (opts.Inputs.size() == 1 && opts.Inputs[0].isHeader());
     if (!pch->getReaderOrNull(invocation->getHeaderSearchOpts().ModuleFormat)) {
@@ -223,10 +233,10 @@ private:
   FactWriter &writer;
 };
 
-// Give `ClangTool` one command per run. Relic assigns the compilation ID
-// before Clang starts. Diagnostics, preprocessor events and AST nodes
-// then share the same ID. A failure before the frontend starts still
-// has a compilation ID.
+// Give `ClangTool` one command per run so each diagnostic refers to
+// the correct compilation. Relic assigns the compilation ID before Clang
+// starts, even if the driver fails. Preprocessor events and AST nodes
+// have their own IDs. The compilation ID links them to the command.
 class SingleCommand : public CompilationDatabase {
 public:
   explicit SingleCommand(const CompileCommand &command) : command(command) {}
@@ -245,8 +255,12 @@ public:
   explicit CommandEnvironment(const CompileCommand &command)
       : directory(command.Directory), source((directory / command.Filename).lexically_normal()) {}
 
-  // Read header paths and the time for predefined macros. Ignore
-  // other settings and omit their values from both argument lists.
+  // Read the header paths and the time for predefined macros. The caller
+  // checks the expanded arguments and the original arguments separately.
+  // For unsupported settings, omit the value from both lists and do
+  // not apply the assignment to Clang. For example, `env EXTRA=x clang`
+  // records `EXTRA=<omitted>`. A result of `false` tells the caller to
+  // reject the command.
   bool read(CommandLineArguments &args) {
     if (args.empty())
       return true;
@@ -277,15 +291,20 @@ public:
 
 private:
   // Check for a variable assignment before reading a program name.
-  // For example, `DIR=/bin/env` sets `DIR`. It does not start `env`.
+  // For example, `DIR=/bin/env` sets `DIR`. The word does not start
+  // `env`. A slash before `=` identifies a path. Without `env`, `read`
+  // rejects a leading assignment such as `CPATH=debug clang -c unit.c`.
   static bool assignment(StringRef word) {
     auto [name, value] = word.split('=');
     return name.size() < word.size() && !name.contains('/');
   }
 
-  // An input path can contain `=`. For example, `mode=debug.o`
-  // can be an object file beside the source. Check the path in the
-  // build directory. Always check for a nested `env` separately.
+  // Distinguish a path that contains `=` from an environment setting.
+  // For example, accept `mode=debug.o` if the object file exists in
+  // the build directory. Otherwise, `nested_command` flags the ambiguous
+  // input unless the word names the source file. An ordinary file such
+  // as `other.o` fails this check unless it names the source file.
+  // The caller also checks separately for a nested `env`.
   bool input_file(StringRef word) const {
     auto input = directory / word.str();
     if (input.lexically_normal() == source)
@@ -294,9 +313,10 @@ private:
     return assignment(word) && std::filesystem::is_regular_file(input, error);
   }
 
-  // Reject a launcher that leaves environment settings in the compiler
-  // inputs. For example, with `icecc env X=value clang -c unit.c`, Clang
-  // can print `X=value` in a diagnostic. Check before writing any facts.
+  // Detect a launcher that leaves environment settings in the compiler
+  // inputs. In `icecc env X=value clang -c unit.c`, a diagnostic could
+  // expose the value of `X`. Return `true` so `read` rejects the command
+  // before Relic writes its arguments.
   // Use the driver options to distinguish inputs from option values.
   // In `clang -I env -D X=value -c unit.c`, both values are valid.
   bool nested_command(const CommandLineArguments &args) const {
@@ -323,8 +343,11 @@ private:
     return false;
   }
 
-  // Read one group of settings. A second `env` can replace a setting
-  // from the first group. Apply the groups in command order.
+  // Read one group of settings for `env`. Apply the groups in command
+  // order. In `env CPATH=a env CPATH=b clang -c unit.c`, the second `env`
+  // sets `CPATH` to `b`. Return `false` for an unsupported option or a
+  // missing program name so the caller can reject the command.
+  // The option `env -i` clears only the variables listed in `settings`.
   bool read_settings(CommandLineArguments &args) {
     size_t i = prefix + 1;
     for (; i < args.size(); ++i) {
@@ -363,14 +386,16 @@ private:
   }
 
 public:
-  // The driver reads these variables when it prepares a command.
-  // Run one command at a time. Restore inherited settings after a
-  // failed command too, so the next file uses its own search path.
+  // Remove the wrapper and apply the header paths and time from
+  // `settings` before the driver reads the command. Run one command at
+  // a time because each setting changes the process environment.
   bool prepare(CommandLineArguments &args) {
     if (!prefix)
       return true;
     args.erase(args.begin(), args.begin() + prefix);
     auto compiler = args.front();
+    // The original program name could be `env`. Read the target and
+    // driver mode again from the compiler name, such as `aarch64-linux-gnu-clang`.
     addTargetAndModeForProgramName(args, compiler);
     for (auto &setting : settings) {
       if (!setting.changed)
@@ -384,6 +409,8 @@ public:
     return true;
   }
 
+  // Restore the inherited settings even after a failure so the next
+  // command uses its own search paths.
   ~CommandEnvironment() {
     for (auto &setting : settings)
       if (setting.restore && !setting.apply(setting.saved))
@@ -401,15 +428,18 @@ private:
       changed = true;
       value = std::move(setting);
     }
-    // An empty value and an absent variable have different meanings
-    // for the compiler. Preserve that distinction during restoration.
+    // Preserve the difference between an empty and an absent setting.
+    // For example, restore `CPATH=` with `setenv` and remove `CPATH` with
+    // `unsetenv` if the variable was absent before the command.
     bool apply(const std::optional<std::string> &setting) const {
       return (setting ? ::setenv(name, setting->c_str(), 1) : ::unsetenv(name)) == 0;
     }
   };
   // `SOURCE_DATE_EPOCH` fixes the time for `__DATE__` and `__TIME__`.
-  // For example, `SOURCE_DATE_EPOCH=0` gives `"Jan  1 1970"`.
-  // Never let a command change how Relic finds programs.
+  // For example, `SOURCE_DATE_EPOCH=0` gives `"Jan  1 1970"` for `__DATE__`.
+  // The SDK and Visual C++ installation paths help the driver find
+  // system headers. Exclude `PATH` to keep a command from changing how
+  // Relic finds programs.
   Setting settings[11] = {{"CPATH"},
                           {"C_INCLUDE_PATH"},
                           {"CPLUS_INCLUDE_PATH"},
@@ -425,7 +455,8 @@ private:
   size_t prefix = 0;
 
   // Keep the last value for each supported variable. A name outside
-  // this list tells the caller to omit the value from the facts.
+  // this list tells the caller to omit the value from the facts and
+  // leave the current process setting unchanged.
   bool assign(StringRef name, std::optional<std::string> value) {
     for (auto &setting : settings)
       if (name == setting.name) {
@@ -496,6 +527,8 @@ int main(int argc, const char **argv) {
     // Find `compile_commands.json` in the same order as Clang. Start at
     // `-p` or the directory of the first source file. Search the parent
     // directories too. A build can keep the database above the source.
+    // Stop at `compile_flags.txt` as well. That file supplies flags but
+    // has no original JSON arguments.
     if (build_dir.empty())
       build_dir = std::filesystem::path(parser->getSourcePathList().front()).parent_path();
     if (build_dir.empty())
@@ -521,8 +554,9 @@ int main(int argc, const char **argv) {
   // Write facts in the directory where the extractor started. Use an
   // absolute path because `ClangTool` can change directories for each command.
   FactWriter writer(std::filesystem::absolute("facts").string(), ProjectRoot.getValue());
-  // Identify the extractor executable by its contents. Two builds can
-  // use the same schema. The file hash also works without Git metadata.
+  // Identify the extractor executable by its contents. The hash can
+  // distinguish builds that use the same schema, even without Git metadata.
+  // An unreadable executable gives an empty hash.
   std::string digest;
   auto path = llvm::sys::fs::getMainExecutable(argv[0], &RelicCategory);
   if (auto binary = llvm::MemoryBuffer::getFile(path, false, false)) {
@@ -563,6 +597,13 @@ int main(int argc, const char **argv) {
     for (size_t i = 0; i < commands.size(); ++i) {
       const auto &command = commands[i];
       CommandLineArguments written;
+      // Match each command to the original arguments before response
+      // file expansion. Require matching counts, directories and filenames.
+      // An inferred command still runs but supplies no original arguments.
+      // For repeated commands on one file, both lists must keep the same
+      // order. Without a match, only a direct invocation can supply
+      // `written`. The options in `direct` still contain response file
+      // names such as `@flags.rsp`.
       if (entries.size() == commands.size() && entries[i].Directory == command.Directory &&
           entries[i].Filename == command.Filename && command.Heuristic.empty())
         written = entries[i].CommandLine;
@@ -582,15 +623,17 @@ int main(int argc, const char **argv) {
       CommandEnvironment env(command);
       bool valid = env.read(replay.CommandLine) && CommandEnvironment(command).read(written);
       if (!valid) {
-        // An unsupported wrapper option can change the meaning of the
-        // remaining words. Do not copy possible settings into the database.
+        // Relic cannot separate the wrapper from the compiler arguments.
+        // For example, a wrapper option can change the meaning of the
+        // remaining words. Clear both lists to keep possible environment
+        // settings out of the database.
         replay.CommandLine.clear();
         written.clear();
       }
       writer.begin_compilation(path, directory.string(), replay.CommandLine, written);
       // `ClangTool` stops the process if the build directory is inaccessible.
-      // Check the original path first. A symbolic link can change the
-      // meaning of a parent directory in the path.
+      // Check `command.Directory` first. Normalizing the path in `directory`
+      // can change the meaning of `..` after a symbolic link.
       bool success = false;
       FactActionFactory factory(writer);
       std::error_code error;
@@ -619,6 +662,7 @@ int main(int argc, const char **argv) {
         success = tool.run(&factory) == 0;
         // Clang can infer the `c-header` language for any `.h` file. Use only a
         // recorded build command to associate a PCH output with a source file.
+        // A direct command after `--` adds no `"build"` row to `precompiled_headers`.
         if (success && (creates_pch || factory.may_build_header) && original && command.Heuristic.empty())
           record_header_output(replay, path, pch, writer);
       }
@@ -630,9 +674,10 @@ int main(int argc, const char **argv) {
         writer.row(Rel::compilation_languages, writer.compilation_id(), languageToString(factory.language).str());
       CommandClock end;
 
-      // `ClangTool` runs the AST visitor during the frontend phase. Subtract
-      // the visitor time from the frontend measurement. The three durations
-      // must add up to the command duration, even if the command fails.
+      // `ClangTool` runs the AST visitor during the frontend phase.
+      // Subtract the visitor time so the three durations add up to the
+      // interval from `start` to `end` before rounding, even after a failure.
+      // The timing rows and file close follow this interval.
       auto record = [&](const char *phase, CommandClock::Micros cpu, CommandClock::Micros elapsed) {
         // Store fractional seconds. A sum of microseconds exceeds the
         // 32-bit signed integer limit in Soufflé after about 36 minutes.

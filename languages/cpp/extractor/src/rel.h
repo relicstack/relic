@@ -4,8 +4,10 @@
 
 // clang-format off
 // Add each new fact relation to `RELIC_RELATIONS`. The same list defines
-// the `Rel` values and the file names in `kRelName`. The order must match
-// so `FactWriter` writes each row to the correct file.
+// the `Rel` values and the file names in `kRelName`. Both expansions keep
+// the same order so `FactWriter` writes each row to the correct file.
+// Match each name to the schema. Most relations use tab-separated
+// rows. Use JSON for `const_values` to preserve string values.
 #define RELIC_RELATIONS(X)                                                    \
   X(functions) X(func_decls) X(func_params) X(decl_refs_func) X(variables)    \
   X(calls) X(call_args) X(decl_refs_var) X(var_inits) X(assigns) X(returns)   \
