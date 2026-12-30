@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 18)
+        self.assertEqual(self.metadata["schema_version"], 19)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1669,6 +1669,43 @@ void f(int n, int a[n]) {
         self.assertCountEqual([line[op] for op, *_ in reads], [2, 3, 4, 5])
         for op, obj, kind, _ in reads:
             self.assertEqual((expr[op], expr[obj], kind), ("ImplicitCastExpr", "DeclRefExpr", "Load"))
+
+    def test_compound_types(self):
+        self.source.write_text("""\
+void f(unsigned char x, double d, int *p) {
+    x += 2;
+    x *= d;
+    x <<= 2u;
+    p += 1;
+    x = 1;
+}
+void more(unsigned short v, unsigned long n) {
+    v >>= n;
+    v |= n;
+    ++v;
+}
+typedef unsigned int Word;
+typedef int *Pointer;
+void aliases(Word x, Pointer p) { x += 1; p += 2; }
+void qualified(int *volatile p) { p -= 1; }
+""")
+        self.extract()
+        names = dict(self.rows("types"))
+        stored = {e: names[t] for e, t, *_ in self.rows("expr_types")}
+        text = {e: code for e, code, _ in self.rows("expr_text")}
+        self.assertCountEqual(
+            [(text[e], stored[e], names[left], names[result])
+             for e, left, result in self.rows("compound_types")],
+            [("x += 2", "unsigned char", "int", "int"),
+             ("x *= d", "unsigned char", "double", "double"),
+             ("x <<= 2u", "unsigned char", "int", "int"),
+             ("p += 1", "int *", "int *", "int *"),
+             ("v >>= n", "unsigned short", "int", "int"),
+             ("v |= n", "unsigned short", "unsigned long", "unsigned long"),
+             ("x += 1", "unsigned int", "unsigned int", "unsigned int"),
+             ("p += 2", "int *", "int *", "int *"),
+             ("p -= 1", "int *", "int *volatile", "int *volatile")],
+        )
 
     def test_offset_fields(self):
         self.source.write_text("""\

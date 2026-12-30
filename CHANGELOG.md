@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 19 records the calculation types in `compound_types` for
+  assignments such as `x += 2`. The stored value can have a narrower type.
 - Schema 18 records ordinary value conversions and reads in updates
   in `value_reads`. The operation ID identifies the cause of each read.
 - Schema 17 links each written type to its expression in `expr_type_uses`.

@@ -64,6 +64,7 @@
   X(var_decl_types) X(param_decl_types) X(func_decl_returns) X(decl_names)   \
   X(expr_type_uses)                                                           \
   X(value_reads)                                                              \
+  X(compound_types)                                                           \
   X(member_decls) X(type_decl_functions) X(predefined_names)
 
 enum class Rel {

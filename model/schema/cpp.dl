@@ -632,6 +632,21 @@ compilation_nodes(unit, node) :-
 .decl modifies(target_id:Id, source_id:Id, kind:symbol, enc_func_id:Id)
 .input modifies
 
+// `compound_types(expr_id, left_type_id, result_type_id)`: the types
+// used in the calculation before a compound assignment stores its result.
+//   e.g. `void f(unsigned char x) { x += 2; }` -> `(e, <int>, <int>)`
+//   The addition uses `int`. The assignment stores an `unsigned char`.
+//   In a shift such as `x <<= 2u`, the type of the shift count does
+//   not determine the type of the result.
+// joins:
+//   `expr_id`        : join `exprs` for the operator and `expr_types` for
+//                      the type of the assignment. Join `expr_child` at
+//                      index `0` for the target or `1` for the right operand.
+//   `left_type_id`   : join `types` for the left value after conversion
+//   `result_type_id` : join `types` for the result before the store
+.decl compound_types(expr_id:Id, left_type_id:Id, result_type_id:Id)
+.input compound_types
+
 // expr_owners(expr_id, owner_id, role): the expression at the root of a
 // declaration or type operand. In unsigned flag : N + 1, the owner of
 // N + 1 is the field. Follow expr_child from N + 1 to find the use of N.
