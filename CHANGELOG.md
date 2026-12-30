@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 21 links each function declaration to its return type alias
+  in `return_aliases`. Use the alias ID to distinguish names in different scopes.
 - Schema 20 records the alias in each parameter declaration in
   `param_decl_aliases`. A prototype and a definition can use different names.
 - Schema 19 records the calculation types in `compound_types` for

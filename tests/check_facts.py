@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 20)
+        self.assertEqual(self.metadata["schema_version"], 21)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1728,6 +1728,72 @@ void unnamed(const Count *, Other);
              (7, "0", "a", "Total"), (7, "1", "cb", "Count"), (7, "3", "h", "Handler"),
              (8, "0", "", "Count"), (8, "1", "", "Other")],
         )
+
+    def test_return_aliases(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef int Other;
+Count get(void);
+Other get(void) { return 1; }
+typedef Count Getter(void);
+Getter read_value;
+typedef Count Total;
+const Total *next(void);
+Count (*factory(void))(Other);
+int (*plain(void))(Count);
+void block(void) { typedef int Count; Count local(void); }
+__typeof__(Count) typed(void);
+Count global;
+__typeof__(global) inferred(void);
+""")
+        self.extract()
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        funcs = {d: names[f] for d, f, _ in self.rows("func_decls")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        rows = self.rows("return_aliases")
+        self.assertCountEqual(
+            [(lines[d], funcs[d], aliases[a]) for d, a in rows],
+            [(3, "get", "Count"), (4, "get", "Other"), (6, "read_value", "Count"),
+             (8, "next", "Total"), (9, "factory", "Count"), (11, "local", "Count"),
+             (12, "typed", "Count")],
+        )
+        self.assertEqual(len({a for _, a in rows if aliases[a] == "Count"}), 2)
+
+    def test_return_alias_wrappers(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef float Real;
+_Atomic(Count) *next(void);
+Real __attribute__((vector_size(16))) load(void);
+Count (^make(void))(void);
+Count original(void);
+__typeof__(original) other;
+void atomic(_Atomic(Count) *arg);
+""")
+        self.extract(self.command("-fblocks"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        funcs = {d: names[f] for d, f, _ in self.rows("func_decls")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        self.assertCountEqual(
+            [(funcs[d], aliases[a]) for d, a in self.rows("return_aliases")],
+            [("next", "Count"), ("load", "Real"), ("make", "Count"), ("original", "Count")],
+        )
+
+    def test_return_alias_in_typeof(self):
+        self.source.write_text("""\
+typedef int Count;
+Count original(void);
+typedef __typeof__(original) Fn;
+Fn other;
+typedef const Count Const;
+__typeof_unqual__(Const) unqualified(void);
+""")
+        self.extract(self.command("-std=c23"))
+        names = {a: name for a, name, *_ in self.rows("typedefs")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([(lines[d], names[a]) for d, a in self.rows("return_aliases")],
+                              [(2, "Count"), (6, "Const")])
 
     def test_offset_fields(self):
         self.source.write_text("""\

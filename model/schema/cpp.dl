@@ -207,6 +207,20 @@ compilation_nodes(unit, node) :-
 .decl func_decl_returns(decl_id:Id, type_id:Id, spelling:symbol)
 .input func_decl_returns
 
+// `return_aliases(decl_id, alias_id)`: the first alias in the return type
+// at a function declaration. Use the ID when two scopes use the same name.
+//   e.g. `typedef int Count; Count *next(void);` -> `(<next declaration>, <Count>)`
+//   In `typedef Count Getter(void); Getter read_value;`, `Getter` supplies
+//   the function signature. The return alias is `Count`. For a pointer to
+//   a function, follow its return type and skip its parameter types.
+// joins:
+//   `decl_id`  : join `func_decls` for the function, `func_decl_returns`
+//                for the complete return type or `func_decl_typedefs` for
+//                the alias of the function signature
+//   `alias_id` : join `typedefs` for the alias name and its underlying type
+.decl return_aliases(decl_id:Id, alias_id:Id)
+.input return_aliases
+
 // `decl_names(decl_id, file_id, begin_line, begin_column, end_line, end_column, name, from_macro)`:
 // the identifier at a declaration. Use this range to highlight the name
 // when the declaration contains more than one variable.
