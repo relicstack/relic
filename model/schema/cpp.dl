@@ -1768,27 +1768,34 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 .decl written_type(decl_id:Id, spelling:symbol)
 .input written_type
 
-// fields(field_id, name, type_id, record_type_id, index, byteoffset, bitoffset): a field
-// of a struct/union, in declaration order. index is the 0-based position. byteoffset/
-// bitoffset are the field's offset from the start of the record, whole bytes plus
-// leftover bits.
-//   e.g. `struct Point { int x; int y; };`
-//        -> (<x>, "x", <int>, <struct Point>, 0, 0, 0), (<y>, "y", <int>, <struct Point>, 1, 4, 0)
+// `fields(field_id, name, type_id, record_type_id, index, byteoffset, bitoffset)`:
+// the fields of a structure or union in declaration order. The example uses
+// a target with four-byte integers and no padding between the two fields.
+//   e.g. `struct Point { int x; int y; };` -> `(<x>, "x", <int>, <struct Point>, 0, 0, 0)`
+//                                            `(<y>, "y", <int>, <struct Point>, 1, 4, 0)`
+//   `name`: the field name or `""` for an unnamed field.
+//   `index`: count fields from zero. Include unnamed bit-fields, even
+//            though they cannot receive an initializer.
+//   `byteoffset`: whole bytes from the start of the record.
+//   `bitoffset`: additional bits from the start of that byte.
 // joins:
-//   field_id       : join get_location(field_id, ...) for its span,
-//                    member_refs(_, field_id, _) for accesses,
-//                    bit_fields(field_id, ...) for a bitfield width
-//   type_id        : join types(type_id, name) for the field's type
-//   record_type_id : join types(record_type_id, name) /
-//                    user_types(record_type_id, ...) for the enclosing
-//                    struct/union (same id as variables.type_id)
+//   `field_id`       : join `get_location` for the declaration, `member_refs`
+//                      for accesses or `bit_fields` for the width
+//   `type_id`        : join `types` for the field type
+//   `record_type_id` : join `types` for the record name, `user_types` for
+//                      the kind or `variables` on `type_id` for variables
+//                      of the enclosing structure or union type
 .decl fields(field_id:Id, name:symbol, type_id:Id, record_type_id:Id, index:number, byteoffset:number, bitoffset:number)
 .input fields
 
-// bit_fields(field_id, bits, declared_bits): the bit width of a bitfield field.
-//   e.g. `unsigned flags : 3;` -> (<flags>, 3, 3)
+// `bit_fields(field_id, bits, declared_bits)`: the width of a bit-field.
+//   e.g. `struct S { unsigned flags : 3; unsigned : 0; };` -> `(<flags>, 3, 3)`
+//                                                           `(<unnamed>, 0, 0)`
+//   `bits` and `declared_bits`: both give the declared width in bits for C.
+//   A width of zero ends the current allocation unit. The next bit-field
+//   starts in a new unit, even if the previous unit still has space.
 // joins:
-//   field_id : join fields(field_id, ...) for the field's name/type/struct
+//   `field_id` : join `fields` for the name, type, enclosing record and offset
 .decl bit_fields(field_id:Id, bits:number, declared_bits:number)
 .input bit_fields
 
