@@ -1392,6 +1392,27 @@ compilation_nodes(unit, node) :-
 .decl casts(cast_id:Id, kind:symbol, operand_id:Id, is_implicit:number)
 .input casts
 
+// `value_reads(operation_id, object_id, kind, enc_func_id)`: the operation
+// that needs the old value of an object. A simple assignment only writes
+// its target. A compound assignment also needs the value of the target.
+//   e.g. `void f(int x, int y) { x += y; }` -> `(<x += y>, <x>, "Update", <f>)`
+//                                             `(<load of y>, <y>, "Load", <f>)`
+//   `kind`: `Load` for an implicit conversion from an object to its value.
+//           `Update` for a compound assignment, increment or decrement.
+// In inline assembly, an input such as `"r"(x)` can have a conversion.
+// The memory input `"m"(x)` and the input and output operand `"+r"(x)`
+// do not need that conversion. The constraints alone add no read here.
+// The operation can be in an unevaluated operand. For example, `sizeof(x + 1)`
+// contains a conversion of `x` even though the program does not read `x`.
+// Use `unevaluated_operand` from the query library to check that case.
+// joins:
+//   `operation_id` : join `exprs` for the operator or `casts` for the conversion
+//   `object_id`    : join `exprs` for the object without outer parentheses or
+//                    `decl_refs_var` for the variable in a direct reference
+//   `enc_func_id`  : join `functions` for the enclosing function, or `0` at file scope
+.decl value_reads(operation_id:Id, object_id:Id, kind:symbol, enc_func_id:Id)
+.input value_reads
+
 // macros(macro_id, name, kind, body): a `#define` written in the project. kind is
 // "function" for `#define SQ(x) ...` or "object" for `#define MAX ...`. body is the
 // replacement text as written (empty for a bare `#define FLAG`).

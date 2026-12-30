@@ -458,6 +458,12 @@ public:
       // Only the brackets show the minimum bound `n`. The definition can
       // specify a different bound or use a pointer.
       if (auto *info = param->getTypeSourceInfo(); info && !param->isImplicit()) {
+        // A parameter has no declaration statement. In a function
+        // definition, visit the conversions for each written bound here.
+        if (fd->isThisDeclarationADefinition())
+          for (TypeLoc loc = info->getTypeLoc(); loc; loc = next_decl_type(loc))
+            if (auto array = loc.getAs<VariableArrayTypeLoc>())
+              visit_bound_conversions(array);
         if (auto array = info->getTypeLoc().getAsAdjusted<ArrayTypeLoc>()) {
           Expr *bound = array.getSizeExpr();
           auto modifier = array.getTypePtr()->getSizeModifier();
@@ -1663,10 +1669,22 @@ public:
     return true;
   }
 
+  // Link a read to the operation that needs the value. In `(*p)++`,
+  // one conversion reads `p` to find the object. The increment reads
+  // the old value of `*p` before it writes the new value.
+  void emit_value_read(Expr *operation, Expr *object, const char *kind) {
+    // Remove only the parentheses. In `_Generic(x, int: v)`, the
+    // selection and the selected variable are separate expressions.
+    while (auto *paren = dyn_cast<ParenExpr>(object))
+      object = paren->getSubExpr();
+    writer.row(Rel::value_reads, node_id(operation), node_id(object), kind, enc_func());
+  }
+
   bool VisitBinaryOperator(BinaryOperator *bo) {
     // A compound assignment reads and changes the target. For example,
     // keep the operator in `modifies` for `g += x` and `g |= x`.
     if (bo->isCompoundAssignmentOp()) {
+      emit_value_read(bo, bo->getLHS(), "Update");
       Expr *lhs = bo->getLHS()->IgnoreParenImpCasts();
       Expr *rhs = bo->getRHS()->IgnoreParenImpCasts();
       uint32_t lhs_id = emit_location_by_node_id(lhs);
@@ -1699,6 +1717,7 @@ public:
     if (!uo->isIncrementDecrementOp())
       return true;
 
+    emit_value_read(uo, uo->getSubExpr(), "Update");
     Expr *operand = uo->getSubExpr()->IgnoreParenImpCasts(); // Keep the object that the operator changes.
     uint32_t operand_id = emit_location_by_node_id(operand);
     emit_expr_text(operand_id, operand);
@@ -1720,6 +1739,8 @@ public:
   // `long n = i` converts `i` to `long`. In `f(arr)`, Clang can convert the
   // array arr to a pointer.
   bool VisitImplicitCastExpr(ImplicitCastExpr *cast) {
+    if (cast->getCastKind() == CK_LValueToRValue)
+      emit_value_read(cast, cast->getSubExpr(), "Load");
     writer.row(Rel::casts, node_id(cast), cast->getCastKindName(), node_id(cast->getSubExpr()), 1);
     return true;
   }
@@ -2028,6 +2049,19 @@ private:
       writer.row(Rel::expr_owners, node_id(expr), owner, role);
   }
 
+  // In `int a[n]`, Clang stores the written name `n` in the source type.
+  // The array type also has the conversion that reads the value of `n`.
+  // Visit only the conversions here. The type visitor handles the name.
+  void visit_bound_conversions(VariableArrayTypeLoc array) {
+    for (Expr *e = array.getTypePtr()->getSizeExpr(); e != array.getSizeExpr();) {
+      auto *cast = dyn_cast_or_null<ImplicitCastExpr>(e);
+      if (!cast)
+        break;
+      WalkUpFromImplicitCastExpr(cast);
+      e = cast->getSubExpr();
+    }
+  }
+
   // Assign each array bound to the declaration that contains the bound.
   // In `typedef int Row[N]; Row table[2];` the `typedef` supplies `N` and `table`
   // supplies `2`. Stop at an alias. For a function pointer, follow the return
@@ -2126,16 +2160,7 @@ private:
           continue;
         append(bound);
 
-        // The type visitor handles the expression in the source. Add only
-        // the implicit conversions around the expression, such as the read
-        // of `n` in an array bound `[n]`.
-        for (Expr *e = bound; e != array.getSizeExpr();) {
-          auto *cast = dyn_cast<ImplicitCastExpr>(e);
-          if (!cast)
-            break;
-          WalkUpFromImplicitCastExpr(cast);
-          e = cast->getSubExpr();
-        }
+        visit_bound_conversions(array);
       }
     }
   }
