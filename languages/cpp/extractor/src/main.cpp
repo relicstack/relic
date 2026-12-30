@@ -34,6 +34,7 @@
 #include <ctime>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <unistd.h>
@@ -235,6 +236,146 @@ private:
   const CompileCommand &command;
 };
 
+// A compilation database can use `env` to select a header directory.
+// For example, `env CPATH=debug clang -c unit.c` tells Clang to search
+// `debug` for headers. Pass the compiler arguments to Clang without
+// running the wrapper. Keep the include paths for this command only.
+class CommandIncludes {
+public:
+  // Read only the variables that Clang uses to find headers. Ignore
+  // other settings and omit their values from both argument lists.
+  bool read(CommandLineArguments &args) {
+    if (args.empty())
+      return true;
+    while (prefix < args.size()) {
+      auto name = std::filesystem::path(args[prefix]).filename();
+      if (name == "env") {
+        if (!read_settings(args))
+          return false;
+      } else if ((prefix || (args.size() > 1 && std::filesystem::path(args[1]).filename() == "env")) &&
+                 (name == "ccache" || name == "sccache" || name == "distcc")) {
+        // Clang removes a leading cache wrapper when it reads the build
+        // command. In `env CPATH=debug ccache clang -c unit.c`, the
+        // wrapper follows the setting. The next word names the compiler.
+        ++prefix;
+      } else {
+        return !args[prefix].empty() && (!prefix || args[prefix].front() != '-');
+      }
+    }
+    return false;
+  }
+
+private:
+  // Read one group of settings. A second `env` can replace a setting
+  // from the first group. Apply the groups in command order.
+  bool read_settings(CommandLineArguments &args) {
+    size_t i = prefix + 1;
+    for (; i < args.size(); ++i) {
+      StringRef arg(args[i]);
+      if (arg == "--") {
+        ++i;
+        break;
+      }
+      if (arg == "-i" || arg == "--ignore-environment" || arg == "-") {
+        for (auto &path : paths)
+          path.set(std::nullopt);
+      } else if (arg == "-u" || arg == "--unset") {
+        if (++i == args.size() || args[i].empty() || StringRef(args[i]).contains('='))
+          return false;
+        assign(args[i], std::nullopt);
+      } else if (arg.consume_front("--unset=") || arg.consume_front("-u")) {
+        if (arg.empty() || arg.contains('='))
+          return false;
+        assign(arg, std::nullopt);
+      } else if (arg.starts_with("-")) {
+        return false;
+      } else {
+        break;
+      }
+    }
+    for (; i < args.size(); ++i) {
+      StringRef arg(args[i]);
+      if (!arg.contains('='))
+        break;
+      auto [name, value] = arg.split('=');
+      if (!assign(name, value.str()))
+        args[i] = name.str() + "=<omitted>";
+    }
+    prefix = i;
+    return i < args.size() && !args[i].empty();
+  }
+
+public:
+  // The driver reads these variables when it prepares a command.
+  // Run one command at a time. Restore inherited settings after a
+  // failed command too, so the next file uses its own search path.
+  bool prepare(CommandLineArguments &args) {
+    if (!prefix)
+      return true;
+    args.erase(args.begin(), args.begin() + prefix);
+    auto compiler = args.front();
+    addTargetAndModeForProgramName(args, compiler);
+    for (auto &path : paths) {
+      if (!path.changed)
+        continue;
+      if (auto *old = std::getenv(path.name))
+        path.saved = old;
+      if (!path.apply(path.value))
+        return false;
+      path.restore = true;
+    }
+    return true;
+  }
+
+  ~CommandIncludes() {
+    for (auto &path : paths)
+      if (path.restore && !path.apply(path.saved))
+        llvm::report_fatal_error("cannot restore compiler include paths");
+  }
+
+private:
+  struct Path {
+    const char *name;
+    bool changed = false;
+    bool restore = false;
+    std::optional<std::string> value, saved;
+
+    void set(std::optional<std::string> setting) {
+      changed = true;
+      value = std::move(setting);
+    }
+    // An empty value and an absent variable have different meanings
+    // for the compiler. Preserve that distinction during restoration.
+    bool apply(const std::optional<std::string> &setting) const {
+      return (setting ? ::setenv(name, setting->c_str(), 1) : ::unsetenv(name)) == 0;
+    }
+  };
+  // Only header search paths can change for a command. In particular,
+  // a setting in the input must never change how Relic finds programs.
+  Path paths[10] = {{"CPATH"},
+                    {"C_INCLUDE_PATH"},
+                    {"CPLUS_INCLUDE_PATH"},
+                    {"OBJC_INCLUDE_PATH"},
+                    {"OBJCPLUS_INCLUDE_PATH"},
+                    {"INCLUDE"},
+                    {"EXTERNAL_INCLUDE"},
+                    {"SDKROOT"},
+                    {"VCToolsInstallDir"},
+                    {"VCINSTALLDIR"}};
+  size_t prefix = 0;
+
+  // Keep the last setting for each include path. A name outside
+  // this list tells the caller to omit the value from the facts.
+  bool assign(StringRef name, std::optional<std::string> value) {
+    for (auto &path : paths)
+      if (name == path.name) {
+        path.set(std::move(value));
+        return true;
+      }
+    return false;
+  }
+};
+
 int main(int argc, const char **argv) {
   // Keep the arguments that the build recorded in `compile_commands.json`.
   // Clang expands response files such as `@flags.rsp`. Read the original
@@ -377,7 +518,16 @@ int main(int argc, const char **argv) {
       if (!seen.emplace(directory.string(), command.CommandLine, written).second)
         continue;
       CommandClock start;
-      writer.begin_compilation(path, directory.string(), command.CommandLine, written);
+      auto replay = command;
+      CommandIncludes env;
+      bool valid = env.read(replay.CommandLine) && CommandIncludes().read(written);
+      if (!valid) {
+        // An unsupported wrapper option can change the meaning of the
+        // remaining words. Do not copy possible settings into the database.
+        replay.CommandLine.clear();
+        written.clear();
+      }
+      writer.begin_compilation(path, directory.string(), replay.CommandLine, written);
       // `ClangTool` stops the process if the build directory is inaccessible.
       // Check the original path first. A symbolic link can change the
       // meaning of a parent directory in the path.
@@ -387,8 +537,10 @@ int main(int argc, const char **argv) {
       if (!std::filesystem::is_directory(command.Directory, error) || ::access(command.Directory.c_str(), X_OK) != 0) {
         writer.diagnostic("error", "cannot enter working directory");
         llvm::errs() << "relic: cannot enter working directory '" << command.Directory << "' for " << path << "\n";
+      } else if (!valid || !env.prepare(replay.CommandLine)) {
+        writer.diagnostic("error", "cannot replay the compiler environment");
+        llvm::errs() << "relic: cannot replay the compiler environment for " << path << "\n";
       } else {
-        auto replay = command;
         bool creates_pch = prepare_replay(replay);
         auto syntax = replay;
         // With `/Yc`, Clang plans two frontend jobs for one source file.
@@ -398,7 +550,7 @@ int main(int argc, const char **argv) {
           syntax.CommandLine.insert(syntax.CommandLine.begin() + 1, "/Y-");
         SingleCommand db(syntax);
         std::vector<const char *> argv;
-        for (const auto &arg : command.CommandLine)
+        for (const auto &arg : replay.CommandLine)
           argv.push_back(arg.c_str());
         auto options = CreateAndPopulateDiagOpts(argv);
         CompilationDiagnostics diagnostics(writer, *options);

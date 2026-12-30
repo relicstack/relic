@@ -44,27 +44,41 @@
 .decl compilation_timings(compilation_id:Id, phase:symbol, cpu_seconds:float, elapsed_seconds:float)
 .input compilation_timings
 
-// compilation_args(compilation_id, index, argument): one argument of the
-// command Clang reads before it adjusts the flags for syntax checking.
-//   e.g. `clang -DFLAG=1 -c unit.c` -> (c1, 0, "clang"), (c1, 1, "-DFLAG=1"),
-//        (c1, 2, "-c"), (c1, 3, "unit.c")
-//   index: 0 for the compiler executable, 1 for the first argument after it
+// `compilation_args(compilation_id, index, argument)`: one argument
+// after response file expansion and before Clang adjusts the command
+// for syntax checking. The example shows all four arguments.
+//   e.g. `clang -DFLAG=1 -c unit.c` -> `(c1, 0, "clang")`
+//                                      `(c1, 1, "-DFLAG=1")`
+//                                      `(c1, 2, "-c")`
+//                                      `(c1, 3, "unit.c")`
+//   `index`: count from zero. A command can start with a wrapper.
+//   `argument`: one word of the command. For example, in
+//               `env CPATH=debug clang -c unit.c`, the first word is
+//               `env`. Relic applies `CPATH=debug` to this command only.
+//               For unrelated assignments, Relic replaces the value
+//               with `<omitted>`. An unsupported wrapper option stops
+//               replay before Relic records the arguments.
 // joins:
-//   compilation_id : join compilations(compilation_id, file_id, directory, 1)
-//                    for the file and working directory of a successful run
+//   `compilation_id` : join `compilations(compilation_id, file_id, directory, 1)`
+//                      for the file and working directory of a successful run
 .decl compilation_args(compilation_id:Id, index:number, argument:symbol)
 .input compilation_args
 
-// compilation_original_args(compilation_id, index, argument): compiler
-// arguments before response file expansion. Clang tokenizes command
-// strings and can remove a compiler wrapper. Direct extraction supplies
-// the tool name and source path. Inferred commands have no original rows.
-//   e.g. `clang @flags.rsp -c unit.c` -> (c1, 1, "@flags.rsp")
-//   A second command spelling the same flags directly gets a separate ID.
+// `compilation_original_args(compilation_id, index, argument)`: compiler
+// arguments before response file expansion. Clang splits a command string
+// into words and can remove a compiler wrapper. For example, the next
+// command gets its flags from a file.
+//   e.g. `clang @flags.rsp -c unit.c` -> `(c1, 1, "@flags.rsp")`
+//   `index`: count from zero. One `@file` can supply several flags,
+//            so the indexes can change after expansion.
+//   `argument`: one word before expansion. Relic omits the same values
+//               from `env` assignments as in `compilation_args`.
+//   A command that spells out the same flags gets a separate ID.
+//   Direct extraction supplies the tool name and source path. An inferred
+//   command has no original argument rows.
 // joins:
-//   compilation_id : join compilation_args for the expanded arguments.
-//                    One @file can supply several flags, so their indexes
-//                    can differ. Both lists start at 0.
+//   `compilation_id` : join `compilation_args` for the expanded arguments
+//                      or `compilations` for the main file and outcome
 .decl compilation_original_args(compilation_id:Id, index:number, argument:symbol)
 .input compilation_original_args
 
