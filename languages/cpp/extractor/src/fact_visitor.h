@@ -431,8 +431,7 @@ public:
     }
 
     // Keep both the resolved type and the type name in the declaration.
-    auto tid = type_id(vrd->getType());
-    emit_type(vrd->getType());
+    auto tid = emit_type(vrd->getType());
     emit_written_type(id, vrd->getType());
 
     // Link a variable-length array to the expression that supplies the
@@ -456,6 +455,23 @@ public:
     uint32_t decl_id = node_id(vrd);
     emit_dimensions(decl_id, vrd->getTypeSourceInfo());
     writer.row(Rel::var_decls, decl_id, id, var_def_kind(vrd));
+    // Keep both types on the declaration. For example, in
+    // `extern int a[]; int a[] = {1, 2};`, both declarations specify
+    // `int[]`. The initializer gives only the second declaration the
+    // resolved type `int[2]`. The variable ID is the same for both.
+    auto declared = tid;
+    if (auto *info = vrd->getTypeSourceInfo()) {
+      QualType type = info->getType();
+      // An array parameter such as `int p[3]` becomes `int *` in the
+      // function body. Keep the array type from the parameter list.
+      if (auto *param = dyn_cast<ParmVarDecl>(vrd))
+        type = param->getOriginalType();
+      // Use the type after deduction for `auto`. For `int x __attribute__((mode(DI)));`,
+      // the attribute sets the width of `x`. The source type alone still says `int`.
+      if (!type->isUndeducedType() && !vrd->hasAttr<ModeAttr>() && !ctx.hasSameType(type, vrd->getType()))
+        declared = emit_type(type);
+    }
+    writer.row(Rel::var_decl_types, decl_id, tid, declared);
     tracer.declaration_lines(decl_id, vrd);
     emit_location(decl_id, vrd);
 

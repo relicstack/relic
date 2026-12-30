@@ -99,6 +99,43 @@ from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
 
+## Find the type of a variable declaration
+
+A variable can have more than one declaration. For example, the first
+line below declares an array of unknown length. The second line gives
+the array ten elements.
+
+```c
+extern int values[];
+int values[10];
+```
+
+Both lines refer to the same variable. A join on the variable ID alone
+pairs each line with both types. Use the declaration ID to find the type
+on each line. The query compares the declared type with the type that
+the compiler resolved after it read earlier declarations and initializers.
+
+```datalog
+#include "lib/stdlib.dl"
+
+.decl result(file:symbol, line:number, declared:symbol, resolved:symbol)
+.output result
+result(file, line, declared, resolved) :-
+    var_decls(d, v, _), variables(v, "values", _, _, _),
+    var_decl_types(d, t, original), types(original, declared), types(t, resolved),
+    get_location(d, file, line, _, _, _).
+```
+
+The two types agree on both lines. The first line gives `int[]` and the
+second gives `int[10]`. If you add `extern int values[];` on line 3, the
+declared type is `int[]`. The compiler already knows the length, so the
+resolved type is `int[10]`. Both columns use canonical types. For example,
+`typedef int Count; Count values;` gives `int` in both columns.
+
+The compiler can also supply a length at the end of a C source file.
+If the file contains only `int values[];`, the declared type is `int[]`
+and the resolved type is `int[1]`.
+
 ## Locate a field name
 
 A query can highlight a field name or the expression that contains it.

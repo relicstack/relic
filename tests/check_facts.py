@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 13)
+        self.assertEqual(self.metadata["schema_version"], 14)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -882,6 +882,169 @@ __typeof__(g) h;
         self.assertIn([expr, "4", next(f for d, f, _ in self.rows("func_decls") if d == site)],
                       self.rows("expr_text"))
         self.assertEqual({line for node, _, line, *_ in self.rows("locations") if node == site}, {"3"})
+
+    def test_variable_declaration_types(self):
+        self.load_fixture("var_decl_types")
+        self.extract()
+        declarations = self.rows("var_decls")
+        pairs = self.rows("var_decl_types")
+        self.assertCountEqual([d for d, _, _ in pairs], [d for d, _, _ in declarations])
+        self.assertEqual(len({d for d, _, _ in pairs}), len(declarations))
+        types = dict(self.rows("types"))
+        lines = {d: int(line) for d, _, line, *_ in self.rows("locations")}
+        resolved = {lines[d]: types[t] for d, t, _ in pairs}
+        # The third declaration inherits the length from the second.
+        # The initializer supplies the length of `inferred` on line 7.
+        self.assertEqual(resolved, {
+            3: "int[]", 4: "int[10]", 5: "int[10]", 7: "int[2]",
+            8: "int (*)[]", 9: "int (*)[4]", 11: "int *", 12: "int",
+        })
+        declared = {lines[d]: types[t] for d, _, t in pairs}
+        self.assertEqual(declared, {**resolved, 5: "int[]", 7: "int[]", 11: "int[3]"})
+        self.assertEqual(len({v for d, v, _ in declarations if lines[d] in (3, 4, 5)}), 1)
+        self.assertCountEqual([lines[d] for d, _, _, _, kind in self.rows("array_dimensions")
+                               if kind == "unspecified"], [3, 5, 7, 8])
+
+    def test_variable_declarations_on_one_line(self):
+        # The two declarators start at the same column in `locations`.
+        # The end column identifies which brackets belong to each type.
+        self.source.write_text("extern int a[], a[4];\n")
+        self.extract()
+        ends = {node: int(end) for node, _, _, _, _, end in self.rows("locations")}
+        types = dict(self.rows("types"))
+        pairs = self.rows("var_decl_types")
+        self.assertCountEqual([(ends[d], types[t], types[declared]) for d, t, declared in pairs],
+                              [(14, "int[]", "int[]"), (20, "int[4]", "int[4]")])
+
+    def test_variable_type_per_compilation(self):
+        self.source.write_text("extern int values[LENGTH];\n")
+        self.extract(self.command("-DLENGTH=2"), self.command("-DLENGTH=7"))
+        lengths = {unit: arg.split("=")[1] for unit, _, arg in self.rows("compilation_args")
+                   if arg.startswith("-DLENGTH=")}
+        declarations = self.rows("var_decls")
+        self.assertEqual(len({v for _, v, _ in declarations}), 1)
+        self.assertEqual(len({d for d, _, _ in declarations}), 2)
+        types = dict(self.rows("types"))
+        pairs = self.rows("var_decl_types")
+        self.assertCountEqual([d for d, _, _ in pairs], [d for d, _, _ in declarations])
+        self.assertTrue(all(t == declared for _, t, declared in pairs))
+        members = set(self.membership())
+        self.assertCountEqual([(lengths[unit], types[t]) for d, t, _ in pairs
+                               for unit in lengths if (unit, d) in members],
+                              [("2", "int[2]"), ("7", "int[7]")])
+
+    def test_variable_qualifiers_per_compilation(self):
+        # Both commands see the same line. Only the second command
+        # adds `const` to the type of `value`.
+        self.source.write_text("extern QUALIFIER unsigned value;\n")
+        self.extract(self.command("-DQUALIFIER="), self.command("-DQUALIFIER=const"))
+        declarations = self.rows("var_decls")
+        self.assertEqual(len({v for _, v, _ in declarations}), 1)
+        qualifiers = {u: arg.split("=")[1] for u, _, arg in self.rows("compilation_args")
+                      if arg.startswith("-DQUALIFIER=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(qualifiers[u], types[t]) for d, t, _ in self.rows("var_decl_types")
+                               for u in qualifiers if (u, d) in members],
+                              [("", "unsigned int"), ("const", "const unsigned int")])
+
+    def test_variable_types_from_prior_declarations(self):
+        # The same header follows different declarations in the two files.
+        # Only `client.c` supplies the array length before the include.
+        (self.root / "shared.h").write_text("extern int values[];\nextern T value;\n")
+        self.source.write_text('typedef int T;\n#include "shared.h"\n')
+        unit = self.command()
+        self.source = self.root / "client.c"
+        self.source.write_text('typedef long T;\nint values[3];\n#include "shared.h"\n')
+        self.extract(unit, self.command())
+        files = {f: Path(path).name for f, path in self.rows("files")}
+        sources = {u: files[f] for u, f, *_ in self.rows("compilations")}
+        sites = {d for d, _, kind in self.rows("var_decls") if kind == "declaration"}
+        types = dict(self.rows("types"))
+        pairs = self.rows("var_decl_types")
+        self.assertEqual(len(sites), 4)
+        self.assertCountEqual([d for d, _, _ in pairs if d in sites], sites)
+        members = set(self.membership())
+        self.assertCountEqual([types[t] for d, _, t in pairs if d in sites],
+                              ["int[]", "int[]", "int", "long"])
+        self.assertCountEqual([(source, types[t]) for d, t, _ in pairs if d in sites
+                               for u, source in sources.items() if (u, d) in members],
+                              [("unit.c", "int[]"), ("unit.c", "int"),
+                               ("client.c", "int[3]"), ("client.c", "long")])
+
+    def test_equal_resolved_types_in_two_builds(self):
+        # Both builds produce an array of two elements and a pointer.
+        # Only the second build gives the array length in the declaration.
+        self.source.write_text("int a[LENGTH] = {1, 2};\nvoid f(int PARAM) {}\n")
+        self.extract(self.command("-DLENGTH=", "-DPARAM=p[3]"),
+                     self.command("-DLENGTH=2", "-DPARAM=*p"))
+        lengths = {unit: arg.split("=")[1] for unit, _, arg in self.rows("compilation_args")
+                   if arg.startswith("-DLENGTH=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        pairs = self.rows("var_decl_types")
+        self.assertEqual(len({d for d, _, _ in pairs}), 4)
+        self.assertCountEqual([(bound, types[t], types[original]) for d, t, original in pairs
+                               for unit, bound in lengths.items() if (unit, d) in members],
+                              [("", "int[2]", "int[]"), ("2", "int[2]", "int[2]"),
+                               ("", "int *", "int[3]"), ("2", "int *", "int *")])
+
+    def test_variable_types_after_deduction(self):
+        self.source.write_text("""\
+int wide __attribute__((mode(DI)));
+void f(void) { __auto_type x = 1; }
+""")
+        self.extract(self.command("-std=gnu17"))
+        sizes = {t: int(size) for t, _, size, *_ in self.rows("builtin_types")}
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        sites = {d: names[v] for d, v, _ in self.rows("var_decls")}
+        self.assertCountEqual([(sites[d], sizes[t], sizes[original])
+                               for d, t, original in self.rows("var_decl_types")],
+                              [("wide", 8, 8), ("x", 4, 4)])
+
+    def test_tentative_array_type(self):
+        # Without a later definition, C gives the array one element
+        # at the end of the translation unit.
+        self.source.write_text("int values[];\n")
+        self.extract()
+        (site, _, kind), = self.rows("var_decls")
+        (d, t, original), = self.rows("var_decl_types")
+        types = dict(self.rows("types"))
+        self.assertEqual((d, kind, types[t], types[original]),
+                         (site, "tentative", "int[1]", "int[]"))
+
+    def test_shared_header_variable_types(self):
+        (self.root / "shared.h").write_text("extern int values[];\n")
+        self.source.write_text('#include "shared.h"\nint values[3] = {0};\n')
+        definition = self.command()
+        self.source = self.root / "client.c"
+        self.source.write_text('#include "shared.h"\n')
+        self.extract(definition, self.command())
+        declarations = self.rows("var_decls")
+        self.assertEqual(len({v for _, v, _ in declarations}), 1)
+        sites = {d: kind for d, _, kind in declarations}
+        types = dict(self.rows("types"))
+        members = list(self.membership())
+        self.assertCountEqual([(sites[d], types[t], sum(node == d for _, node in members))
+                               for d, t, _ in self.rows("var_decl_types")],
+                              [("declaration", "int[]", 2), ("definition", "int[3]", 1)])
+
+    def test_cpp_variable_declaration_types(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+namespace ns { extern int a[]; }
+int ns::a[4];
+struct S { static int b[]; };
+int S::b[4];
+""")
+        self.extract()
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        sites = {d: (names[v], kind) for d, v, kind in self.rows("var_decls")}
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(*sites[d], types[t], types[original])
+                               for d, t, original in self.rows("var_decl_types")],
+                              [(name, kind, t, t) for name in ("a", "b")
+                               for kind, t in (("declaration", "int[]"), ("definition", "int[4]"))])
 
     def test_array_dimensions(self):
         self.load_fixture("array_dimensions")
