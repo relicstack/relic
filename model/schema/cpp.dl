@@ -1209,6 +1209,21 @@ compilation_nodes(unit, node) :-
 .decl record_fields(decl_id:Id, field_id:Id)
 .input record_fields
 
+// `record_traits(decl_id, is_pod, is_standard_layout)`: the properties
+// of a complete structure or union under the selected language standard.
+//   e.g. `struct S { int n; };` -> `(<S definition>, 1, 1)`
+//   `is_pod`: `1` if the compiler classifies the record as plain old data,
+//             `0` otherwise.
+//   `is_standard_layout`: `1` if the record meets the standard layout
+//                         rules, `0` otherwise.
+//   A forward declaration such as `struct S;` has no row. A query needs
+//   the definition to check either property.
+// joins:
+//   `decl_id` : join `tag_decls` for the type, `record_layouts` for the
+//               size and alignment or `compilation_nodes` for the command
+.decl record_traits(decl_id:Id, is_pod:number, is_standard_layout:number)
+.input record_traits
+
 // pointer_sizes(type_id, byte_size, alignment): the size in bytes and byte alignment
 // of a pointer type.
 //   e.g. `char *` on a 64-bit target -> (<id of "char *">, 8, 8)

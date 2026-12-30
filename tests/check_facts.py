@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 25)
+        self.assertEqual(self.metadata["schema_version"], 26)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -2079,6 +2079,37 @@ template<class T> struct Flexible { int length; T *tail[]; };
              ("fn", "0"), ("id", "16"), ("length", "0"), ("tail", "8")],
         )
         self.assertEqual(self.rows("record_layouts"), [])
+
+    def test_record_traits(self):
+        self.source.write_text("struct S { int n; }; union U { int n; }; struct Forward;\n")
+        self.extract(self.command("-std=c11"))
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        self.assertCountEqual(
+            [(tags[d], pod, layout) for d, pod, layout in self.rows("record_traits")],
+            [("S", "1", "1"), ("U", "1", "1")],
+        )
+        self.source.write_text("""\
+struct Mixed { int x; private: int y; };
+struct Managed { ~Managed(); int n; };
+template <class T> struct Wrapper { T value; };
+""")
+        self.extract(self.command("-x", "c++", "-std=c++11"))
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        self.assertCountEqual(
+            [(tags[d], pod, layout) for d, pod, layout in self.rows("record_traits")],
+            [("Mixed", "0", "0"), ("Managed", "0", "1")],
+        )
+
+    def test_record_traits_by_standard(self):
+        self.source.write_text("class S { int n; };\n")
+        self.extract(*(self.command("-x", "c++", "-std=" + mode) for mode in ["c++98", "c++11"]))
+        modes = {u: a for u, _, a in self.rows("compilation_args") if a.startswith("-std=")}
+        members = set(self.membership())
+        self.assertCountEqual(
+            [(modes[u], pod, layout) for d, pod, layout in self.rows("record_traits")
+             for u in modes if (u, d) in members],
+            [("-std=c++98", "0", "1"), ("-std=c++11", "1", "1")],
+        )
 
     def test_offset_fields(self):
         self.source.write_text("""\
