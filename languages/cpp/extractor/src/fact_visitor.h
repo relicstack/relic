@@ -673,12 +673,52 @@ public:
         writer.row(Rel::type_decl_functions, site, id);
   }
 
+  // Check the original declaration. A later reference can also set the
+  // standalone flag. In `struct A { int n; } a; struct A const;`, the
+  // declaration of `A` is still part of the declaration of `a`.
+  static bool standalone_tag(const TagDecl *decl) {
+    if (!decl->isFreeStanding())
+      return false;
+    if (!decl->isEmbeddedInDeclarator())
+      return true;
+
+    // An anonymous member has no declarator even when both flags are set.
+    // With `-fms-extensions`, the type of the member can have a name.
+    // In `struct Outer { const struct Inner { int n; }; };`, the implicit
+    // field starts at `const`. Match the position of `Inner` in the field
+    // type to the declaration. A later use of the same type has a different
+    // position, even when both uses refer to the same definition.
+    auto *record = dyn_cast<RecordDecl>(decl);
+    if (!record)
+      return false;
+    if (record->isAnonymousStructOrUnion())
+      return true;
+    if (auto *parent = dyn_cast<RecordDecl>(record->getLexicalDeclContext())) {
+      for (auto *field : parent->fields()) {
+        if (!field->isImplicit())
+          continue;
+        auto *info = field->getTypeSourceInfo();
+        if (!info)
+          continue;
+        // In `_Atomic struct Inner`, the tag is inside the atomic type.
+        for (auto loc = info->getTypeLoc(); loc; loc = loc.getNextTypeLoc())
+          if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getNameLoc() == record->getLocation())
+            return true;
+      }
+    }
+    return false;
+  }
+
   void emit_tag_site(TagDecl *decl, const char *scope) {
     auto type = emit_type(ctx.getCanonicalTagType(decl));
     if (!type)
       return;
     auto site = node_id(decl);
     writer.row(Rel::tag_decls, site, type, decl->getNameAsString(), decl->isThisDeclarationADefinition());
+    // Both `struct A { int n; };` and `struct B { int n; } b;` can have
+    // file scope. Only the first declaration stands alone. Keep the
+    // form separate from the scope so a query can find either property.
+    writer.row(Rel::tag_decl_forms, site, standalone_tag(decl) ? "Standalone" : "Embedded");
     emit_type_site(site, decl, scope);
     emit_location(site, decl);
   }
@@ -3199,6 +3239,9 @@ private:
 
     bool VisitDecl(const Decl *decl) override {
       if (auto *tag = dyn_cast<TagDecl>(decl)) {
+        // A build option can add a variable after the closing brace
+        // without changing the source range of the tag itself.
+        sites.AddBoolean(standalone_tag(tag));
         auto it = visitor.decl_index.scopes.find(tag);
         sites.AddString(it == visitor.decl_index.scopes.end() ? type_scope(tag) : it->second);
         // A macro can change the name of the enclosing function while
