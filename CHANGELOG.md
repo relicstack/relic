@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 18 records ordinary value conversions and reads in updates
+  in `value_reads`. The operation ID identifies the cause of each read.
 - Schema 17 links each written type to its expression in `expr_type_uses`.
   Use this link to distinguish aliases in two casts at the same macro call.
 - Schema 16 records the order of field names and array indexes in

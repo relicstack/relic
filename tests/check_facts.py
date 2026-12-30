@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 17)
+        self.assertEqual(self.metadata["schema_version"], 18)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1616,6 +1616,59 @@ struct Pair { int member; } pair = { .member = (Other)1 };
         # Both casts have the same location. The left operand uses `Count`.
         left = next(child for e, child, pos, _ in self.rows("expr_child") if exprs[e] == "Add" and pos == "0")
         self.assertEqual([uses[u] for e, _, u, _ in parts if e == left], ["Count"])
+
+    def test_value_reads(self):
+        self.source.write_text("""\
+int f(int *p, int x, int a[3]) {
+    int b[4];
+    int v = x;
+    x = 1;
+    x += 2;
+    (*p)++;
+    b[1] = v;
+    return a[1] + x + sizeof(x) + sizeof(x + 1);
+}
+void pointers(int x, int a[3]) {
+    int *p = &x;
+    int *q = &a[x];
+    (x)--;
+    (void)sizeof(x++);
+    (void)sizeof(int[x]);
+}
+""")
+        self.extract()
+        expr = {e: (kind, f) for e, kind, f in self.rows("exprs")}
+        text = {e: value for e, value, _ in self.rows("expr_text")}
+        line = {e: int(row) for e, _, row, *_ in self.rows("locations")}
+        reads = []
+        for operation, obj, kind, func in self.rows("value_reads"):
+            self.assertEqual(expr[operation][1], func)
+            self.assertEqual(expr[obj][1], func)
+            reads.append((line[operation], kind, text[obj]))
+        self.assertCountEqual(
+            reads, [(3, "Load", "x"), (5, "Update", "x"), (6, "Load", "p"),
+                    (6, "Update", "*p"), (7, "Load", "v"), (8, "Load", "a"),
+                    (8, "Load", "a[1]"), (8, "Load", "x"), (8, "Load", "x"),
+                    (12, "Load", "a"), (12, "Load", "x"), (13, "Update", "x"),
+                    (14, "Update", "x"), (15, "Load", "x")],
+        )
+
+    def test_array_bound_reads(self):
+        self.source.write_text("""\
+void f(int n, int a[*]);
+void f(int n, int a[n]) {
+    int b[n];
+    int c[(n)];
+    int d[n + 1];
+}
+""")
+        self.extract()
+        expr = {e: k for e, k, _ in self.rows("exprs")}
+        line = {e: int(row) for e, _, row, *_ in self.rows("locations")}
+        reads = self.rows("value_reads")
+        self.assertCountEqual([line[op] for op, *_ in reads], [2, 3, 4, 5])
+        for op, obj, kind, _ in reads:
+            self.assertEqual((expr[op], expr[obj], kind), ("ImplicitCastExpr", "DeclRefExpr", "Load"))
 
     def test_offset_fields(self):
         self.source.write_text("""\

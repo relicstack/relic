@@ -63,6 +63,7 @@
   X(offset_fields) X(cfg_nodes) X(cfg_decls) X(field_accesses)                \
   X(var_decl_types) X(param_decl_types) X(func_decl_returns) X(decl_names)   \
   X(expr_type_uses)                                                           \
+  X(value_reads)                                                              \
   X(member_decls) X(type_decl_functions) X(predefined_names)
 
 enum class Rel {
