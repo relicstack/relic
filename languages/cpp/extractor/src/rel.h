@@ -50,6 +50,7 @@
   X(generic_selections) X(generic_associations)                               \
   X(extractor_builds)                                                         \
   X(project_roots)                                                            \
+  X(compilation_languages)                                                    \
   X(compilation_timings)                                                      \
   X(tag_decls) X(type_decl_scopes)                                            \
   X(typedef_forms)                                                            \

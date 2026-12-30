@@ -14,6 +14,7 @@
 #include "precompiled_headers.h"
 
 #include "clang/AST/ASTConsumer.h"
+#include "clang/Basic/LangStandard.h"
 #include "clang/Basic/Version.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/CompilerInvocation.h"
@@ -193,10 +194,16 @@ public:
   // uses the frontend error count to determine whether the action failed.
   bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
                      std::shared_ptr<PCHContainerOperations> pch, DiagnosticConsumer *) override {
+    const auto &opts = invocation->getFrontendOpts();
+    // The driver can override the file extension. For example, `-x c++`
+    // selects C++ for `unit.c`. Read the input after the driver has
+    // selected the language and before parsing can fail.
+    if (opts.Inputs.size() == 1)
+      language = opts.Inputs.front().getKind().getLanguage();
+
     // Check both ways to request a precompiled header (PCH). Clang can
     // build a PCH by default for a header. For a source file, the command
     // can request a PCH with `-Xclang -emit-pch`.
-    const auto &opts = invocation->getFrontendOpts();
     may_build_header =
         opts.ProgramAction == frontend::GeneratePCH || (opts.Inputs.size() == 1 && opts.Inputs[0].isHeader());
     if (!pch->getReaderOrNull(invocation->getHeaderSearchOpts().ModuleFormat)) {
@@ -209,6 +216,7 @@ public:
   }
 
   bool may_build_header = false;
+  Language language = Language::Unknown;
 
 private:
   FactWriter &writer;
@@ -374,6 +382,7 @@ int main(int argc, const char **argv) {
       // Check the original path first. A symbolic link can change the
       // meaning of a parent directory in the path.
       bool success = false;
+      FactActionFactory factory(writer);
       std::error_code error;
       if (!std::filesystem::is_directory(command.Directory, error) || ::access(command.Directory.c_str(), X_OK) != 0) {
         writer.diagnostic("error", "cannot enter working directory");
@@ -395,7 +404,6 @@ int main(int argc, const char **argv) {
         CompilationDiagnostics diagnostics(writer, *options);
         ClangTool tool(db, {path}, pch);
         tool.setDiagnosticConsumer(&diagnostics);
-        FactActionFactory factory(writer);
         success = tool.run(&factory) == 0;
         // Clang can infer the `c-header` language for any `.h` file. Use only a
         // recorded build command to associate a PCH output with a source file.
@@ -404,6 +412,10 @@ int main(int argc, const char **argv) {
       }
       CommandClock parsed;
       writer.end_compilation(success, AllowPartial);
+      // Keep the language with the command even when Relic discards
+      // the AST. A driver error can prevent language selection.
+      if (factory.language != Language::Unknown)
+        writer.row(Rel::compilation_languages, writer.compilation_id(), languageToString(factory.language).str());
       CommandClock end;
 
       // `ClangTool` runs the AST visitor during the frontend phase. Subtract
