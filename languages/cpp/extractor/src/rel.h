@@ -59,6 +59,7 @@
   X(linker_symbols)                                                           \
   X(attribute_arg_labels)                                                     \
   X(precompiled_headers)                                                      \
+  X(offset_steps)                                                             \
   X(offset_fields) X(cfg_nodes) X(cfg_decls) X(field_accesses)                \
   X(var_decl_types) X(param_decl_types) X(func_decl_returns) X(decl_names)   \
   X(member_decls) X(type_decl_functions) X(predefined_names)

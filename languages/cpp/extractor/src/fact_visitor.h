@@ -1545,13 +1545,29 @@ public:
     return true;
   }
 
-  // Record the fields in an offsetof expression. For example, in
-  // `offsetof(struct S, rows[i].id)`, `rows` and `id` identify fields without
-  // reading their values. Keep `i` as a child expression.
+  // Record the path that selects a member in an offset calculation.
+  // In `offsetof(struct S, rows[i].id)`, the names `rows` and `id` identify
+  // fields without reading their values. Keep `i` as a child expression.
+  // The field `id` has position `1` in `offset_fields`. Its position in
+  // `offset_steps` is `2` because the index comes before the field.
   bool VisitOffsetOfExpr(OffsetOfExpr *expr) {
     unsigned position = 0;
+    unsigned step = 0;
     for (unsigned i = 0; i < expr->getNumComponents(); ++i) {
       const auto &part = expr->getComponent(i);
+      if (part.getKind() == OffsetOfNode::Array) {
+        auto *index = expr->getIndexExpr(part.getArrayExprIndex());
+        writer.row(Rel::offset_steps, node_id(expr), step++, "Index", node_id(index));
+        continue;
+      }
+      // A template can refer to a field before Clang knows its declaration.
+      // Reserve the position of that name for the steps that follow.
+      if (part.getKind() == OffsetOfNode::Identifier) {
+        ++step;
+        continue;
+      }
+      // Clang can insert an unnamed struct or union before its member.
+      // Only the member name takes a position in the written path.
       if (part.getKind() != OffsetOfNode::Field || !part.getField()->getDeclName())
         continue;
       auto field = usr_id(part.getField());
@@ -1565,8 +1581,10 @@ public:
         tracer.emit_location(site, name);
         emit_macro_arg_location(site, name);
         writer.row(Rel::offset_fields, node_id(expr), position, field, site);
+        writer.row(Rel::offset_steps, node_id(expr), step, "Field", site);
       }
       ++position;
+      ++step;
     }
     return true;
   }

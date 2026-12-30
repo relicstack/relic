@@ -582,6 +582,23 @@ compilation_nodes(unit, node) :-
 .decl offset_fields(expr_id:Id, position:number, field_id:Id, site_id:Id)
 .input offset_fields
 
+// `offset_steps(expr_id, position, kind, node_id)`: each field or array
+// index in the path that selects a member for an offset calculation.
+// The macro `offsetof` comes from `<stddef.h>`.
+//   e.g. `struct S { int a[3]; }; int n = offsetof(struct S, a[2]);` -> `(e, 0, "Field", <a site>)`
+//                                                                      `(e, 1, "Index", <2>)`
+//   `position`: count field names and indexes from zero in source order.
+//               An unnamed container takes no position. A name with no
+//               declaration in a template takes a position but has no row.
+//   `kind`: `Field` | `Index`
+// joins:
+//   `expr_id` : join `exprs` for the `OffsetOfExpr`
+//   `node_id` : for `Field`, join `offset_fields` on `site_id` for the field.
+//               For `Index`, join `exprs` for the index expression. Use
+//               `get_location` for the source range of either step.
+.decl offset_steps(expr_id:Id, position:number, kind:symbol, node_id:Id)
+.input offset_steps
+
 // subscript_refs(ase_id, array_id, index_id, enc_func_id): expression `ase_id` is an
 // array subscript `array[index]`, occurring inside function `enc_func_id`.
 // Parentheses and pointer casts keep the base variable. An expression

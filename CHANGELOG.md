@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 16 records the order of field names and array indexes in
+  `offset_steps`. Use `get_location` to find the name in an argument to
+  `offsetof`. Rebuild existing databases to use the new facts.
 - Schema 15 records [parameter and return types at each declaration](docs/writing-a-query.md#compare-a-prototype-with-its-definition)
   and the source range of each declared name. Queries can also find the
   function that contains a local type and follow uses of predefined
