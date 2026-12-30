@@ -2044,6 +2044,9 @@ struct Next { int n; };
         self.extract(self.command("-x", "c++", "-std=c++11"))
         fields = {f: name for f, name, *_ in self.rows("fields")}
         self.assertCountEqual(fields.values(), ["count", "n", "x"])
+        sites = {site for site, field in self.rows("member_decls") if field not in fields}
+        names = {name for site, *_, name, _ in self.rows("decl_names") if site in sites}
+        self.assertTrue({"value", "bits", "extra", "more", "a", "b", "prefix"} <= names)
         self.assertEqual([(byte, bit) for _, name, _, _, _, byte, bit in self.rows("fields")
                           if name == "x"], [("0", "0")])
         layouts = {d for d, _, _ in self.rows("record_layouts")}
@@ -2161,6 +2164,190 @@ template <class T> struct Wrapper { T value; };
             files = dict(self.rows("files"))
             self.assertEqual([(i, Path(files[f]).name) for _, i, f in self.rows("header_entries")],
                              [("0", "local.h")])
+
+    def test_command_environment_boundary(self):
+        self.source.write_text("int value;\n")
+        commands = []
+        for launcher in [["icecc"], ["gomacc"], ["custom", "-n", "5"], ["cmake", "-E"]]:
+            cmd = self.command()
+            cmd["arguments"][:0] = [*launcher, "env", "DUMMY=discard-me"]
+            commands.append(cmd)
+        self.extract(*commands, self.command("-I", "env", "-D", "VALUE=1"))
+        self.assertCountEqual([row[-1] for row in self.rows("compilations")], ["0"] * len(commands) + ["1"])
+        for relation in ["compilation_args", "compilation_original_args", "diagnostics"]:
+            self.assertNotIn("discard-me", str(self.rows(relation)))
+        self.assertIn("VALUE=1", [arg for _, _, arg in self.rows("compilation_args")])
+
+    def test_driver_without_compiler_name(self):
+        self.source.write_text("int value;\n")
+        for driver in ["ccache", "sccache", "distcc"]:
+            for args in [["-c", str(self.source)], [str(self.source), "-c"]]:
+                with self.subTest(driver=driver, args=args):
+                    cmd = self.command()
+                    cmd["arguments"] = [driver, *args]
+                    self.extract(cmd)
+                    self.assertEqual([row[-1] for row in self.rows("compilations")], ["1"])
+                    self.assertEqual(len(self.rows("var_decls")), 1)
+
+    def test_equals_in_response_file_path(self):
+        self.source.write_text("int value;\n")
+        (self.root / "mode=debug.rsp").write_text("-c unit.c\n")
+        cmd = self.command()
+        cmd["arguments"] = ["clang", "@mode=debug.rsp"]
+        self.extract(cmd)
+        self.assertEqual([row[-1] for row in self.rows("compilations")], ["1"])
+        self.assertEqual(len(self.rows("var_decls")), 1)
+
+    def test_equals_in_extra_input(self):
+        self.source.write_text("int value;\n")
+        (self.root / "mode=debug.o").touch()
+        cmd = self.command()
+        cmd["arguments"] = ["clang", "unit.c", "mode=debug.o", "-o", "app"]
+        self.extract(cmd)
+        self.assertEqual([row[-1] for row in self.rows("compilations")], ["1"])
+        self.assertEqual(len(self.rows("var_decls")), 1)
+
+    def test_command_date(self):
+        self.source.write_text("const char *d = __DATE__; const char *t = __TIME__;\n")
+        dates = {"0": ("Jan  1 1970", "00:00:00"), "86401": ("Jan  2 1970", "00:00:01")}
+        commands = []
+        for epoch in dates:
+            cmd = self.command()
+            cmd["arguments"][:0] = ["env", "SOURCE_DATE_EPOCH=" + epoch]
+            commands.append(cmd)
+        with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "1000000000"}):
+            self.extract(*commands, self.command())
+        values = self.rows("const_values")
+        settings = {unit: arg.split("=")[1] for unit, _, arg in self.rows("compilation_args")
+                    if arg.startswith("SOURCE_DATE_EPOCH=")}
+        self.assertCountEqual(settings.values(), dates.keys())
+        self.assertEqual(len(self.rows("compilations")), 3)
+        for unit, *_, ok in self.rows("compilations"):
+            self.assertEqual(ok, "1")
+            ids = {node for cmd, node in self.membership() if cmd == unit}
+            expected = dates.get(settings.get(unit), ("Sep  9 2001", "01:46:40"))
+            self.assertCountEqual([text for node, text, _ in values if node in ids], expected)
+
+    def test_types_in_shared_header(self):
+        self.source.write_text('#include "shared.h"\n')
+        (self.root / "shared.h").write_text("""
+extern long size;
+extern int *p;
+extern long *items[2];
+long f(long x) { return x; }
+""")
+        targets = {"--target=i386-linux-gnu": "4", "--target=x86_64-linux-gnu": "8"}
+        for order in [list(targets), list(reversed(targets))]:
+            self.extract(*(self.command(t) for t in order), self.command(order[0], "-DUNUSED=1"))
+            args = [(u, a) for u, _, a in self.rows("compilation_args") if a in targets]
+            self.assertEqual(len(args), 3)
+            sizes = {t: size for t, _, size, *_ in self.rows("builtin_types")}
+            sizes.update({t: size for t, size, _ in self.rows("pointer_sizes")})
+            sizes.update({t: size for t, _, size, _ in self.rows("array_sizes")})
+            self.assertEqual(len([t for t, name in self.rows("types") if name == "int"]), 1)
+            self.assertEqual(len(self.rows("func_decl_returns")), 2)
+            for unit, flag in args:
+                ids = {node for cmd, node in self.membership() if cmd == unit}
+                width = targets[flag]
+                for relation in ["func_decl_returns", "param_decl_types", "var_decl_types"]:
+                    expected = [width]
+                    if relation == "var_decl_types":
+                        expected = [width] * 3 + [str(2 * int(width))]
+                    self.assertCountEqual([sizes[t] for site, t, _ in self.rows(relation) if site in ids], expected)
+
+    def test_type_properties_per_command(self):
+        self.source.write_text("char c; enum E { A } e;\n")
+        self.extract(self.command("-fsigned-char", "-fno-short-enums"),
+                     self.command("-funsigned-char", "-fshort-enums"))
+        options = [(unit, arg) for unit, _, arg in self.rows("compilation_args")
+                   if arg in ["-fsigned-char", "-funsigned-char"]]
+        self.assertCountEqual([flag for _, flag in options], ["-fsigned-char", "-funsigned-char"])
+        for unit, arg in options:
+            ids = {node for cmd, node in self.membership() if cmd == unit}
+            types = {t for d, t, _ in self.rows("var_decl_types") if d in ids}
+            signed = arg == "-fsigned-char"
+            self.assertEqual([sign for t, _, _, sign, _ in self.rows("builtin_types") if t in types],
+                             ["Signed" if signed else "Unsigned"])
+            self.assertEqual([size for t, size, _ in self.rows("user_type_sizes") if t in types],
+                             ["4" if signed else "1"])
+
+    def test_equal_pointer_sizes_with_different_targets(self):
+        self.source.write_text("extern long *p; extern long &r; extern int *q; extern long (*f)(long);\n")
+        self.extract(*(self.command("-x", "c++", "--target=" + target)
+                       for target in ["x86_64-linux-gnu", "x86_64-pc-windows-msvc"]))
+        names = dict(self.rows("types"))
+        widths = {t: int(size) for t, _, size, *_ in self.rows("builtin_types")}
+        sizes = {t: int(size) for t, size, _ in self.rows("pointer_sizes")}
+        self.assertEqual(len([t for t, name in names.items() if name == "int *"]), 1)
+        for name in ["long *", "long &"]:
+            parts = [(t, part) for t, _, part in self.rows("derived_types") if names[t] == name]
+            self.assertCountEqual([(sizes[t], widths[part]) for t, part in parts], [(8, 4), (8, 8)])
+        self.assertEqual(len(self.rows("func_ret_types")), 2)
+
+    def test_same_header_with_different_search_paths(self):
+        self.source.write_text("#include <entry.h>\n")
+        folder = self.root / "inc"
+        folder.mkdir()
+        (folder / "entry.h").write_text("extern int x;\n")
+        self.extract(self.command("-Iinc"), self.command("-I", str(folder)))
+        self.assertEqual(len(self.rows("compilations")), 2)
+        self.assertEqual(len(self.rows("var_decls")), 1)
+
+    def test_conditional_type_positions(self):
+        for start, end in [("extern", "x;"), ("int f(void) { return sizeof(", "); }")]:
+            self.source.write_text(f"{start}\n#if X\n int\n#else\n int\n#endif\n {end}\n")
+            self.extract(self.command("-DX=1"), self.command("-DX=0"), self.command("-DX=1", "-DOTHER"))
+            uses = {node for node, *_ in self.rows("type_uses")}
+            lines = {node: line for node, _, line, *_ in self.rows("locations") if node in uses}
+            flags = {unit: flag for unit, _, flag in self.rows("compilation_args") if flag.startswith("-DX=")}
+            self.assertEqual(len(flags), 3)
+            for unit, flag in flags.items():
+                self.assertEqual([lines[node] for cmd, node in self.membership()
+                                  if cmd == unit and lines.get(node) in {"3", "5"}],
+                                 ["3" if flag == "-DX=1" else "5"])
+
+    def test_function_name_ranges(self):
+        code = "struct S { S(int); ~S(); operator bool(); }; S operator+(S, S);"
+        self.source.write_text(code + "\n")
+        self.extract(self.command("-x", "c++"))
+        decls = {d for d, *_ in self.rows("func_decls")}
+        spans = [(name, code[int(begin) - 1:int(end)]) for d, _, _, begin, _, end, name, _
+                 in self.rows("decl_names") if d in decls]
+        self.assertCountEqual(spans, [(name, name) for name in ["S", "~S", "operator bool", "operator+"]])
+
+    def test_destructor_macro(self):
+        code = "struct S { DTOR(S, ~)(); };"
+        self.source.write_text("#define DTOR(name, mark) mark name\n" + code + "\n")
+        self.extract(self.command("-x", "c++"))
+        spans = [(code[int(first) - 1:int(last)], macro) for _, _, _, first, _, last, name, macro
+                 in self.rows("decl_names") if name == "~S"]
+        self.assertEqual(spans, [("DTOR(S, ~)", "1")])
+
+    def test_lambda_name_arrays(self):
+        self.source.write_text("""void f() {
+  (void)__func__;
+  auto a = [n = __func__] {
+    (void)__func__;
+    auto inner = [] { (void)__func__; };
+    (void)__func__;
+  };
+  auto b = [] { (void)__func__; };
+  (void)__func__;
+}
+""")
+        self.extract(self.command("-x", "c++", "-std=c++14"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
+        arrays = {lines[node]: (array, owner) for node, array, _, _, owner in self.rows("predefined_names")}
+        self.assertEqual(set(arrays), {2, 3, 4, 5, 6, 8, 9})
+        self.assertEqual(arrays[2], arrays[3])
+        self.assertEqual(arrays[2], arrays[9])
+        self.assertEqual(arrays[4], arrays[6])
+        self.assertEqual(names[arrays[2][1]], "f")
+        for line in (4, 5, 8):
+            self.assertEqual(names[arrays[line][1]], "operator()")
+        self.assertEqual(len({a for a, _ in arrays.values()}), 4)
+        self.assertEqual(len({f for _, f in arrays.values()}), 4)
 
     def test_command_include_environment(self):
         for number, name in enumerate(["first", "second", "inherited"], 1):
@@ -4283,6 +4470,10 @@ int bytes[] = {
 ,10};
 """)
         self.extract(self.command("-std=c23"))
+        embeds = self.rows("embeds")
+        self.assertEqual(len({entry for entry, *_ in embeds}), 2)
+        self.assertEqual({(name, angled, Path(path).resolve()) for _, name, angled, path in embeds},
+                         {("three.bin", "0", self.root / "three.bin")})
         paths = self.initializer_paths()
         self.assertCountEqual([path for path, _ in paths],
                               ["p[0].a", "p[0].b", "p[1].a", "p[1].b",
