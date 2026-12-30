@@ -69,6 +69,7 @@
   X(param_decl_aliases)                                                       \
   X(return_aliases)                                                           \
   X(tag_decl_forms)                                                           \
+  X(stmt_expr_values)                                                         \
   X(member_decls) X(type_decl_functions) X(predefined_names)
 
 enum class Rel {

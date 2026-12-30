@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 23)
+        self.assertEqual(self.metadata["schema_version"], 24)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1944,6 +1944,30 @@ int value(struct Outer *p) { return p->n; }
         self.assertCountEqual([(fields[f], (f, "Field") in generated, (expr, "Member") in generated)
                                for expr, f, _ in self.rows("member_refs")],
                               [("", True, True), ("n", False, False)])
+
+    def test_statement_expression_values(self):
+        self.source.write_text("""\
+int f(int x) { return ({ x; x + 1; }); }
+void g(int x) { ({ x + 2; ; }); }
+int h(int x) { return ({ label: x + 3; }); }
+void i(int x) { ({ x + 4; if (x) x++; }); }
+void j(int x) { ({ { x + 5; } }); }
+void empty(void) { ({}); ({ ; }); }
+void discard(int x) { ({ (void)x; }); }
+int nested(int x) { return ({ ({ x + 6; }); }); }
+int read(int x) { return ({ x; }); }
+""")
+        self.extract(self.command("-std=gnu11"))
+        exprs = {e: (kind, fn) for e, kind, fn in self.rows("exprs")}
+        names = {fn: name for fn, name, *_ in self.rows("functions")}
+        text = {e: value for e, value, _ in self.rows("expr_text")}
+        values = self.rows("stmt_expr_values")
+        self.assertCountEqual(
+            [(names[exprs[e][1]], text[value]) for e, value in values],
+            [("f", "x + 1"), ("h", "x + 3"), ("nested", "x + 6"),
+             ("nested", "({ x + 6; })"), ("read", "x")],
+        )
+        self.assertTrue(all(exprs[e][0] == "StmtExpr" and value in exprs for e, value in values))
 
     def test_offset_fields(self):
         self.source.write_text("""\

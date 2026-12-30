@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 24 links a GNU statement expression to the expression that
+  supplies its value. Use `stmt_expr_values` to follow the result.
 - Keep unnamed bit-fields in the record layout. Follow accesses through
   anonymous members even when the member type has a name.
 - Schema 23 records the language that Clang selected for each command.
