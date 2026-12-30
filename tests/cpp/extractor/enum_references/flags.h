@@ -1,3 +1,3 @@
-// Test: Give ON and OFF a declaration site in a separate header.
-// Regression: An enum use in the source file loses its link to the header.
+// Test: Record the declarations of `OFF` and `ON` in `flags.h`.
+// Regression: A reference in the source file loses the link to the `enum` constant.
 enum Flag { OFF, ON };

@@ -1,3 +1,3 @@
-// Test: Build a second PCH on top of common.h.
-// Regression: A reader that visits only the latest header misses the first load.
+// Test: Record both loads when a precompiled header depends on `common.h`.
+// Regression: Relic records only the last header in the chain.
 typedef Count Derived;

@@ -1,3 +1,3 @@
-// Test: Expose right when the include search starts in the right directory.
-// Regression: The second command reuses the first command's config.h.
+// Test: Record `right` when the compiler reads `config.h` in the right directory.
+// Regression: The second command uses `config.h` from the `left` directory.
 int right;

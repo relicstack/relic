@@ -1,3 +1,3 @@
-// Test: Resolve cb to the static function in each including file.
-// Regression: Sharing the header body sends both calls to one file's cb.
+// Test: Link the call in `f` to the `static` function `cb` in each source file.
+// Regression: Both calls refer to the same `cb` when two files include `api.h`.
 static inline int f(void) { return cb(); }

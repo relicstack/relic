@@ -1,9 +1,13 @@
-// relic C/C++ extractor: walks the Clang AST and emits relational facts as
-// tab-separated `.facts` files (one per relation), ready for Souffle.
+// Relic reads the Clang abstract syntax tree (AST) for each source file.
+// The extractor writes one `.facts` file per relation for Soufflé.
+// Most files contain rows of tab-separated values. `const_values` uses JSON.
 //
-// Run (once built):
-//   relic-cpp-extractor <file.c> -- <clang flags...>
-//   relic-cpp-extractor -p <dir-with-compile_commands.json> <file.c>
+// To supply compiler options directly, put the options after `--`.
+//   `relic-cpp-extractor <file.c> -- <clang flags...>`
+//
+// To use the build options for the source file, specify the directory
+// that contains `compile_commands.json`.
+//   `relic-cpp-extractor -p <dir-with-compile_commands.json> <file.c>`
 
 #include "fact_visitor.h"
 #include "pp_tracer.h"
@@ -39,21 +43,28 @@ using namespace clang::tooling;
 
 static llvm::cl::OptionCategory RelicCategory("relic-cpp-extractor options");
 
-// Only declarations under this directory are extracted. Declared extern in
-// util.h so FactVisitor::in_project can read it; defined here (non-static,
-// so it has external linkage) since the CLI lives with the driver.
+// `ProjectRoot` limits the declaration search to the project directory.
+// The Rust CLI requires `--project-root`. If a caller runs the extractor
+// directly with an empty `ProjectRoot`, `in_project` accepts all paths.
+// Define `ProjectRoot` with the other command-line options. Keep external
+// linkage because `in_project` in `util.h` reads `ProjectRoot` through an
+// `extern` declaration.
 llvm::cl::opt<std::string> ProjectRoot("project-root", llvm::cl::desc("only extract declarations under this directory"),
                                        llvm::cl::value_desc("dir"), llvm::cl::cat(RelicCategory));
 
 static llvm::cl::opt<bool> AllowPartial("allow-partial", llvm::cl::desc("keep facts from failed compilations"),
                                         llvm::cl::cat(RelicCategory));
 
-// Tell the CLI that all commands ran and the database can be read even
-// though some commands failed. Other errors abort database creation.
+// After all commands finish, return `CompilationErrors` if any compilation
+// failed. The Rust CLI still saves the database. By default, the extractor
+// discards source facts from failed commands. With `--allow-partial`, the
+// extractor keeps those facts. The CLI stops without saving the database
+// if the extractor returns any other error code.
 static constexpr int CompilationErrors = 3;
 
-// A wall clock adjustment during a build must not change its duration.
-// Sample both clocks at phase boundaries so no interval is counted twice.
+// Measure elapsed time and CPU time at each change of phase. Use a steady
+// clock for elapsed time so a change to the system clock cannot affect
+// the duration. Adjacent phases share a boundary to avoid counting time twice.
 struct CommandClock {
   using Micros = std::chrono::microseconds;
   static Micros process_time() {
@@ -71,7 +82,8 @@ public:
       : visitor(ctx, writer, tracer), tracer(tracer), writer(writer) {}
   void HandleTranslationUnit(ASTContext &ctx) override {
     CommandClock start;
-    // The AST can use a macro whose callback was delayed inside an argument.
+    // Clang can delay a callback for a macro inside an argument.
+    // Finish all macro expansions before the visitor looks up their tokens.
     tracer.finish_expansions();
     tracer.index_macro_tokens();
     visitor.extract(ctx.getTranslationUnitDecl());
@@ -105,9 +117,10 @@ private:
   FactWriter &writer;
 };
 
-// A command can fail before the frontend starts. Listen to the driver
-// too. The text printer still reports each diagnostic to stderr and
-// counts errors for ClangTool.
+// Record diagnostics from the Clang driver and the compiler frontend.
+// A command can fail in the driver before the frontend starts.
+// `TextDiagnosticPrinter` also writes each diagnostic to `stderr` and
+// counts the errors for `ClangTool`.
 class CompilationDiagnostics : public TextDiagnosticPrinter {
   FactWriter &writer;
 
@@ -140,16 +153,21 @@ public:
 
     llvm::SmallString<256> message;
     info.FormatDiagnostic(message);
-    // Resolve the path now. The command can change directory and its
-    // SourceManager is gone by the time we commit or discard its facts.
+    // Save the absolute path while Clang still has a `SourceManager`.
+    // The working directory can change before Relic decides which facts
+    // to keep. By then, Clang has destroyed the `SourceManager`.
     if (info.hasSourceManager() && info.getLocation().isValid()) {
       auto &sm = info.getSourceManager();
-      // For ID(missing), Clang points to the argument "missing".
-      // Going straight to the expansion would point to "ID".
+      // Keep the location of the token that caused the diagnostic. For
+      // example, if `ID(x)` expands to `x`, an error in `ID(missing)` concerns
+      // `missing`. `getFileLoc` points to `missing`. `getExpansionLoc` would point
+      // to `ID`. For a token from the macro body, `getFileLoc` points to the
+      // invocation.
       auto loc = sm.getFileLoc(info.getLocation());
       auto pos = sm.getPresumedLoc(loc);
-      // For example, two -D options can produce a warning and a note
-      // in <command line>. Neither message has a file on disk.
+      // Some diagnostics have no file on disk. For example, `-DX=1 -DX=2`
+      // can produce a warning and a note at `<command line>`. Keep both
+      // messages without creating a file for `<command line>`.
       if (pos.isValid() && !sm.isInPredefinedFile(loc) && StringRef(pos.getFilename()) != "<scratch space>" &&
           *pos.getFilename()) {
         llvm::SmallString<256> path(pos.getFilename());
@@ -163,19 +181,21 @@ public:
   }
 };
 
-// Custom factory so each per-file action gets the shared writer injected.
+// Create a `FactAction` for each source file. All actions use the same
+// `FactWriter` so that a shared declaration can keep the same ID.
 class FactActionFactory : public FrontendActionFactory {
 public:
   explicit FactActionFactory(FactWriter &writer) : writer(writer) {}
   std::unique_ptr<FrontendAction> create() override { return std::make_unique<FactAction>(writer); }
 
-  // The driver can report an unsupported option and still run the
-  // frontend. Clang checks the frontend printer's error count to decide
-  // whether extraction succeeded. Keep the two counts separate.
+  // Give the frontend a separate error count. The Clang driver can
+  // report an unsupported option and still start the frontend. Clang
+  // uses the frontend error count to determine whether the action failed.
   bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
                      std::shared_ptr<PCHContainerOperations> pch, DiagnosticConsumer *) override {
-    // A header input can build a PCH by default. A source input can
-    // request one explicitly with -Xclang -emit-pch.
+    // Check both ways to request a precompiled header (PCH). Clang can
+    // build a PCH by default for a header. For a source file, the command
+    // can request a PCH with `-Xclang -emit-pch`.
     const auto &opts = invocation->getFrontendOpts();
     may_build_header =
         opts.ProgramAction == frontend::GeneratePCH || (opts.Inputs.size() == 1 && opts.Inputs[0].isHeader());
@@ -194,9 +214,10 @@ private:
   FactWriter &writer;
 };
 
-// Give ClangTool one complete command at a time. This keeps diagnostics,
-// preprocessor callbacks and AST traversal under the same compilation ID,
-// including commands that fail before Clang creates a frontend action.
+// Give `ClangTool` one command per run. Relic assigns the compilation ID
+// before Clang starts. Diagnostics, preprocessor events and AST nodes
+// then share the same ID. A failure before the frontend starts still
+// has a compilation ID.
 class SingleCommand : public CompilationDatabase {
 public:
   explicit SingleCommand(const CompileCommand &command) : command(command) {}
@@ -207,9 +228,10 @@ private:
 };
 
 int main(int argc, const char **argv) {
-  // The tooling database expands @files before returning a command.
-  // Read the same JSON without the expansion wrapper to keep the argv
-  // written by the build. Stop at -- so a compiler flag cannot select a DB.
+  // Keep the arguments that the build recorded in `compile_commands.json`.
+  // Clang expands response files such as `@flags.rsp`. Read the original
+  // JSON to preserve the file name as well as the expanded options.
+  // Stop at `--` because the compiler options can also include `-p`.
   std::filesystem::path build_dir;
   int separator = argc;
   for (int i = 1; i < argc; ++i) {
@@ -229,12 +251,14 @@ int main(int argc, const char **argv) {
   llvm::SmallVector<const char *, 32> expanded;
   if (separator < argc) {
     direct.assign(argv + separator + 1, argv + argc);
-    // FixedCompilationDatabase drops @files as positional inputs.
-    // Expand only the compiler flags, before it filters those inputs.
+    // Expand response files in the compiler options after `--`.
+    // Otherwise, `FixedCompilationDatabase` removes `@flags.rsp` because
+    // the file name looks like a source input.
     expanded.append(argv + separator + 1, argv + argc);
     llvm::cl::ExpansionContext rsp(storage, llvm::cl::TokenizeGNUCommandLine);
-    // The Rust driver writes facts in the output directory, but a user
-    // supplies --clang @flags.rsp relative to the invocation directory.
+    // The Rust CLI runs the extractor in the output directory.
+    // Resolve `--clang @flags.rsp` relative to the directory where the
+    // user started Relic. `RELIC_RESPONSE_DIR` supplies that directory.
     auto cwd = std::getenv("RELIC_RESPONSE_DIR");
     if (cwd)
       rsp.setCurrentDir(cwd);
@@ -260,8 +284,9 @@ int main(int argc, const char **argv) {
   }
 
   if (expanded.empty()) {
-    // Match the tooling search from -p or the first source directory.
-    // A caller can name a directory below the one containing the database.
+    // Find `compile_commands.json` in the same order as Clang. Start at
+    // `-p` or the directory of the first source file. Search the parent
+    // directories too. A build can keep the database above the source.
     if (build_dir.empty())
       build_dir = std::filesystem::path(parser->getSourcePathList().front()).parent_path();
     if (build_dir.empty())
@@ -279,16 +304,16 @@ int main(int argc, const char **argv) {
     }
   }
 
-  // Resolve the root before Clang changes to a command's directory.
-  // The visitor and the folder facts must use the same path.
+  // Make `ProjectRoot` absolute before Clang enters the build directory.
+  // The visitor and the folder records must use the same project path.
   if (!ProjectRoot.empty())
     ProjectRoot = std::filesystem::absolute(ProjectRoot.getValue()).lexically_normal().string();
 
-  // Absolute so facts land next to our startup dir even though ClangTool
-  // chdir's into each compile entry's own directory while extracting.
+  // Write facts in the directory where the extractor started. Use an
+  // absolute path because `ClangTool` can change directories for each command.
   FactWriter writer(std::filesystem::absolute("facts").string(), ProjectRoot.getValue());
-  // Two builds can write the same schema. Identify the executable
-  // itself, even in a source archive without Git metadata.
+  // Identify the extractor executable by its contents. Two builds can
+  // use the same schema. The file hash also works without Git metadata.
   std::string digest;
   auto path = llvm::sys::fs::getMainExecutable(argv[0], &RelicCategory);
   if (auto binary = llvm::MemoryBuffer::getFile(path, false, false)) {
@@ -299,9 +324,11 @@ int main(int argc, const char **argv) {
   writer.row(Rel::extractor_builds, "relic-cpp-extractor", digest, getClangFullVersion());
 
   auto pch = std::make_shared<PCHContainerOperations>();
-  // -gmodules stores the serialized header inside an object file.
+  // With `-gmodules`, Clang stores the precompiled header in an object
+  // file. Register the reader for the object file format.
   pch->registerReader(std::make_unique<ObjectFilePCHContainerReader>());
-  // A cold module cache also needs the writer for implicit imports.
+  // Clang can build an imported module when the module cache is empty.
+  // Register the writer and its target support before the first import.
   llvm::InitializeAllTargetInfos();
   llvm::InitializeAllTargets();
   llvm::InitializeAllTargetMCs();
@@ -343,8 +370,9 @@ int main(int argc, const char **argv) {
         continue;
       CommandClock start;
       writer.begin_compilation(path, directory.string(), command.CommandLine, written);
-      // ClangTool aborts the process if it cannot enter the build directory.
-      // Check the original path, including any symlinks, before invoking it.
+      // `ClangTool` stops the process if the build directory is inaccessible.
+      // Check the original path first. A symbolic link can change the
+      // meaning of a parent directory in the path.
       bool success = false;
       std::error_code error;
       if (!std::filesystem::is_directory(command.Directory, error) || ::access(command.Directory.c_str(), X_OK) != 0) {
@@ -354,8 +382,9 @@ int main(int argc, const char **argv) {
         auto replay = command;
         bool creates_pch = prepare_replay(replay);
         auto syntax = replay;
-        // /Yc plans two frontend jobs for one source. Parse its includes
-        // normally, then inspect the original PCH job for the build row.
+        // With `/Yc`, Clang plans two frontend jobs for one source file.
+        // Use `/Y-` for the syntax check so Clang reads the included files.
+        // Use the original job to identify the PCH output.
         if (creates_pch)
           syntax.CommandLine.insert(syntax.CommandLine.begin() + 1, "/Y-");
         SingleCommand db(syntax);
@@ -368,8 +397,8 @@ int main(int argc, const char **argv) {
         tool.setDiagnosticConsumer(&diagnostics);
         FactActionFactory factory(writer);
         success = tool.run(&factory) == 0;
-        // An inferred command can give any .h file the c-header language.
-        // Only a recorded build command can identify an output artifact.
+        // Clang can infer the `c-header` language for any `.h` file. Use only a
+        // recorded build command to associate a PCH output with a source file.
         if (success && (creates_pch || factory.may_build_header) && original && command.Heuristic.empty())
           record_header_output(replay, path, pch, writer);
       }
@@ -377,11 +406,12 @@ int main(int argc, const char **argv) {
       writer.end_compilation(success, AllowPartial);
       CommandClock end;
 
-      // The AST walk runs inside ClangTool. Subtract it so the three
-      // phases add up to the whole command, including a failed one.
+      // `ClangTool` runs the AST visitor during the frontend phase. Subtract
+      // the visitor time from the frontend measurement. The three durations
+      // must add up to the command duration, even if the command fails.
       auto record = [&](const char *phase, CommandClock::Micros cpu, CommandClock::Micros elapsed) {
-        // A sum of integer microseconds overflows 32-bit Souffle after
-        // about 36 minutes. Keep subsecond measurements as seconds.
+        // Store fractional seconds. A sum of microseconds exceeds the
+        // 32-bit signed integer limit in Soufflé after about 36 minutes.
         writer.row(Rel::compilation_timings, writer.compilation_id(), phase, cpu.count() / 1e6, elapsed.count() / 1e6);
       };
       record("frontend", parsed.cpu - start.cpu - writer.ast_cpu, parsed.elapsed - start.elapsed - writer.ast_elapsed);

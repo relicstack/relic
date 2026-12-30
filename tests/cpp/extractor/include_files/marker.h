@@ -1,2 +1,2 @@
-// Test: A header can contain only comments and still have a file ID.
-// Regression: File registration depends on finding a declaration.
+// Test: Give `marker.h` a file ID even if the header contains only comments.
+// Regression: An include has no target ID when the header has no declarations.

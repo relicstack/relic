@@ -1,5 +1,5 @@
-// Test: Record the assignment of nullptr to the pointer reference slot.
-// Regression: The C++ null pointer literal disappears from assignment facts.
+// Test: Record `nullptr` as the value that `reset` assigns to `slot`.
+// Regression: The assignment facts omit the C++ null pointer literal.
 void reset(int *&slot) {
     slot = nullptr;
 }

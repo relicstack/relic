@@ -1,8 +1,8 @@
-// relic macro tests: a project header, so find_macro and get_macro_uses see a
-// definition and a use that cross the header boundary. Included by macros.c.
+// The file `macros.c` includes `macros.h`. Use `find_macro` and `get_macro_uses`
+// to check the definition in the header and the use in the source file.
 
-// find_macro HDR_LIMIT: defined here, used in macros.c.
+// For `HDR_LIMIT`, `find_macro` must report the definition in `macros.h`.
 #define HDR_LIMIT 64
 
-// find_macro MAX: a first definition in the header, before macros.c undefines it.
+// Keep the first definition of `MAX` even after `macros.c` uses `#undef MAX`.
 #define MAX 99
