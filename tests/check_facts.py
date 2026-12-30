@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 10)
+        self.assertEqual(self.metadata["schema_version"], 11)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1618,6 +1618,188 @@ int x __attribute__((section("a  b")));
         (_, ref, _), = self.rows("decl_refs_var")
         self.assertIn(ref, params)
         self.assertEqual([text for _, _, _, text in self.rows("attribute_arg_constants")], ["a  b"])
+
+    def pch_command(self, source, *flags):
+        return dict(directory=str(self.root), file=source,
+                    arguments=["clang-22", *flags, source])
+
+    def build_header(self, source="common.h", *flags):
+        self.load_fixture("precompiled_headers")
+        command = self.pch_command(source, "-x", "c-header", *flags)
+        subprocess.run(command["arguments"], cwd=self.root, check=True, timeout=30)
+        return command
+
+    def header_events(self):
+        files = {f: Path(path).relative_to(self.root).as_posix() for f, path in self.rows("files")}
+        commands = {c: (files[f], ok) for c, f, _, ok in self.rows("compilations")}
+        return [(*commands[c], role, files[artifact], files[header])
+                for c, artifact, header, role in self.rows("precompiled_headers")]
+
+    def test_precompiled_headers(self):
+        build = self.build_header("common.h", "-ocommon.pch")
+        artifact = self.root / "common.pch"
+        before = artifact.read_bytes(), artifact.stat().st_mtime_ns
+        # The database need not list the producer before its consumers.
+        first = self.pch_command("unit.c", "-include-pch", "./common.pch", "-c")
+        second = self.pch_command("second.c", "-include-pch", "common.pch", "-c")
+        plain = self.pch_command("unit.c", "-include", "common.h", "-c")
+        self.extract(first, second, build, plain)
+        self.assertEqual((artifact.read_bytes(), artifact.stat().st_mtime_ns), before)
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1"] * 4)
+        self.assertCountEqual(self.header_events(), [
+            ("common.h", "1", "build", "common.pch", "common.h"),
+            ("unit.c", "1", "load", "common.pch", "common.h"),
+            ("second.c", "1", "load", "common.pch", "common.h"),
+        ])
+
+    def test_precompiled_header_failures(self):
+        self.build_header("common.h", "-o", "common.pch")
+        missing = self.pch_command("unit.c", "-include-pch", "missing.pch", "-c")
+        mismatch = self.pch_command("unit.c", "-std=c99", "-include-pch", "common.pch", "-c")
+        later = self.pch_command("later.c", "-include-pch", "common.pch", "-c")
+        for partial in (False, True):
+            with self.subTest(allow_partial=partial):
+                self.extract(missing, mismatch, later, allow_partial=partial)
+                self.assertEqual([ok for *_, ok in self.rows("compilations")], ["0"] * 3)
+                self.assertEqual(self.header_events(), [
+                    ("later.c", "0", "load", "common.pch", "common.h"),
+                ])
+                self.assertEqual("before_error" in {name for _, name, *_ in self.rows("variables")}, partial)
+
+    def test_precompiled_header_outputs(self):
+        build = self.build_header()
+        self.assertTrue((self.root / "common.h.pch").is_file())
+        (self.root / "invalid.pch").write_text("not a PCH")
+        self.extract(build, self.pch_command("common.h", "-fsyntax-only", "-o", "common.h.pch"),
+                     self.pch_command("common.h", "-o", "invalid.pch"),
+                     self.pch_command("common.h", "-o", "missing.pch"),
+                     self.pch_command("derived.h", "-DCount=int", "-o", "common.h.pch"))
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1"] * 5)
+        self.assertEqual(self.header_events(), [
+            ("common.h", "1", "build", "common.h.pch", "common.h"),
+        ])
+        self.assertFalse((self.root / "missing.pch").exists())
+        self.assertEqual((self.root / "invalid.pch").read_text(), "not a PCH")
+
+    def test_precompiled_header_side_outputs(self):
+        self.build_header()
+        outputs = ["step.json", "other.json", "step.d", "step.diag"]
+        for name in outputs:
+            (self.root / name).write_text("original")
+        build = self.pch_command("common.h", "-MJstep.json", "-MJ", "other.json", "-MD", "-MF",
+                                 "step.d", "-serialize-diagnostics", "step.diag")
+        self.extract(build)
+        self.assertEqual(self.header_events(), [
+            ("common.h", "1", "build", "common.h.pch", "common.h"),
+        ])
+        self.assertEqual([arg for _, _, arg in self.rows("compilation_args")], build["arguments"])
+        for name in outputs:
+            self.assertEqual((self.root / name).read_bytes(), b"original", name)
+
+    def test_implicit_precompiled_header(self):
+        self.build_header()
+        # With common.h.pch alongside common.h, Clang selects it for -include.
+        self.extract(self.pch_command("unit.c", "-include", "common.h", "-c"))
+        self.assertEqual(self.header_events(), [
+            ("unit.c", "1", "load", "common.h.pch", "common.h"),
+        ])
+
+    def test_precompiled_header_variants(self):
+        debug = self.build_header("common.h", "-g", "-gmodules", "-o", "debug.pch")
+        release = self.pch_command("common.h", "-o", "release.pch")
+        subprocess.run(release["arguments"], cwd=self.root, check=True, timeout=30)
+        self.extract(debug, release,
+                     self.pch_command("unit.c", "-g", "-gmodules", "-include-pch", "debug.pch", "-c"),
+                     self.pch_command("second.c", "-include-pch", "release.pch", "-c"))
+        self.assertCountEqual(self.header_events(), [
+            ("common.h", "1", "build", "debug.pch", "common.h"),
+            ("common.h", "1", "build", "release.pch", "common.h"),
+            ("unit.c", "1", "load", "debug.pch", "common.h"),
+            ("second.c", "1", "load", "release.pch", "common.h"),
+        ])
+
+    def test_precompiled_header_intermediate(self):
+        build = self.build_header("common.h", "-save-temps", "-o", "common.pch")
+        self.extract(build, self.pch_command("unit.c", "-include-pch", "common.pch", "-c"))
+        # The command starts with common.h. The PCH stores the output
+        # of the preprocessing step, which is also what the consumer sees.
+        self.assertCountEqual(self.header_events(), [
+            ("common.h", "1", "build", "common.pch", "common.i"),
+            ("unit.c", "1", "load", "common.pch", "common.i"),
+        ])
+
+    def test_precompiled_header_compatible_commands(self):
+        build = self.build_header()
+        # The second command never ran. Clang accepts the same PCH for
+        # both commands, so the file alone cannot identify the last writer.
+        self.extract(build, self.pch_command("common.h", "-DEXTRA=1"),
+                     self.pch_command("common.h", "-std=c99"))
+        self.assertEqual(self.header_events(), [
+            ("common.h", "1", "build", "common.h.pch", "common.h"),
+        ] * 2)
+
+    def test_precompiled_header_driver_outputs(self):
+        self.load_fixture("precompiled_headers")
+        (self.root / "flags.cfg").write_text("-MJ config.json\n-DVALUE=1\n")
+        for name in ("config.json", "cl.json", "common.stats"):
+            (self.root / name).write_bytes(b"original")
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.extract(self.pch_command("common.h", "--config=./flags.cfg", "-save-stats"),
+                     self.pch_command("include.c", "--driver-mode=cl", "/clang:-MJcl.json", "/c"))
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1", "1"])
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()
+                          if p != self.db and p.name != "compile_commands.json"}, before)
+
+    def test_precompiled_header_symlink_parent(self):
+        self.load_fixture("precompiled_headers")
+        (self.root / "out" / "sub").mkdir(parents=True)
+        (self.root / "link").symlink_to("out/sub")
+        build = self.pch_command("common.h", "-o", "out/common.pch")
+        subprocess.run(build["arguments"], cwd=self.root, check=True, timeout=30)
+        self.extract(build, self.pch_command("unit.c", "-include-pch", "link/../common.pch", "-c"))
+        self.assertCountEqual(self.header_events(), [
+            ("common.h", "1", "build", "out/common.pch", "common.h"),
+            ("unit.c", "1", "load", "out/common.pch", "common.h"),
+        ])
+
+    def test_precompiled_header_module_cache(self):
+        self.load_fixture("precompiled_headers")
+        (self.root / "module.modulemap").write_text('module Common { header "common.h" }\n')
+        self.extract(self.pch_command("include.c", "-fmodules", "-g", "-gmodules",
+                                      "-fmodules-cache-path=cold", "-c"))
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1"])
+        self.assertEqual(self.header_events(), [])
+
+    def test_precompiled_header_clang_cl(self):
+        self.load_fixture("precompiled_headers")
+        build = self.pch_command("include.c", "--driver-mode=cl", "/Yccommon.h", "/Fpobj.pch", "/c")
+        subprocess.run(build["arguments"], cwd=self.root, check=True, timeout=30)
+        self.extract(build, self.pch_command("include.c", "--driver-mode=cl", "/Yucommon.h", "/Fpobj.pch", "/c"))
+        # clang-cl stores the source file that includes common.h as the input.
+        self.assertCountEqual(self.header_events(), [
+            ("include.c", "1", "build", "obj.pch", "include.c"),
+            ("include.c", "1", "load", "obj.pch", "include.c"),
+        ])
+
+    def test_stale_precompiled_header(self):
+        build = self.build_header()
+        header = self.root / "common.h"
+        header.write_text(header.read_text() + "typedef int Extra;\n")
+        self.extract(build, self.pch_command("unit.c", "-include-pch", "common.h.pch", "-c"))
+        self.assertCountEqual([ok for *_, ok in self.rows("compilations")], ["1", "0"])
+        self.assertEqual(self.header_events(), [])
+
+    def test_chained_precompiled_headers(self):
+        self.build_header()
+        build = self.pch_command("derived.h", "-include-pch", "common.h.pch", "-o", "derived.pch")
+        subprocess.run(build["arguments"], cwd=self.root, check=True, timeout=30)
+        self.extract(build, self.pch_command("unit.c", "-include-pch", "derived.pch", "-c"))
+        self.assertCountEqual(self.header_events(), [
+            ("derived.h", "1", "load", "common.h.pch", "common.h"),
+            ("derived.h", "1", "build", "derived.pch", "derived.h"),
+            ("unit.c", "1", "load", "common.h.pch", "common.h"),
+            ("unit.c", "1", "load", "derived.pch", "derived.h"),
+        ])
 
     def test_response_files(self):
         self.load_fixture("response_files")

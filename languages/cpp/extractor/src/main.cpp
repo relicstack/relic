@@ -7,6 +7,7 @@
 
 #include "fact_visitor.h"
 #include "pp_tracer.h"
+#include "precompiled_headers.h"
 
 #include "clang/AST/ASTConsumer.h"
 #include "clang/Basic/Version.h"
@@ -88,6 +89,11 @@ private:
 class FactAction : public ASTFrontendAction {
 public:
   explicit FactAction(FactWriter &writer) : writer(writer) {}
+  void ExecuteAction() override {
+    record_header_loads(getCompilerInstance(), writer);
+    ASTFrontendAction::ExecuteAction();
+  }
+
   std::unique_ptr<ASTConsumer> CreateASTConsumer(CompilerInstance &ci, StringRef file) override {
     auto tracer = std::make_unique<PPTracer>(writer, ci.getSourceManager(), ci.getLangOpts(), ci.getPreprocessor());
     auto consumer = std::make_unique<FactConsumer>(ci.getASTContext(), writer, *tracer);
@@ -168,9 +174,21 @@ public:
   // whether extraction succeeded. Keep the two counts separate.
   bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
                      std::shared_ptr<PCHContainerOperations> pch, DiagnosticConsumer *) override {
+    // A header input can build a PCH by default. A source input can
+    // request one explicitly with -Xclang -emit-pch.
+    const auto &opts = invocation->getFrontendOpts();
+    may_build_header =
+        opts.ProgramAction == frontend::GeneratePCH || (opts.Inputs.size() == 1 && opts.Inputs[0].isHeader());
+    if (!pch->getReaderOrNull(invocation->getHeaderSearchOpts().ModuleFormat)) {
+      writer.diagnostic("error", "unsupported module format: " + invocation->getHeaderSearchOpts().ModuleFormat);
+      return false;
+    }
+    clear_replay_outputs(*invocation);
     CompilationDiagnostics diagnostics(writer, invocation->getDiagnosticOpts());
     return FrontendActionFactory::runInvocation(invocation, files, std::move(pch), &diagnostics);
   }
+
+  bool may_build_header = false;
 
 private:
   FactWriter &writer;
@@ -280,7 +298,15 @@ int main(int argc, const char **argv) {
   }
   writer.row(Rel::extractor_builds, "relic-cpp-extractor", digest, getClangFullVersion());
 
-  FactActionFactory factory(writer);
+  auto pch = std::make_shared<PCHContainerOperations>();
+  // -gmodules stores the serialized header inside an object file.
+  pch->registerReader(std::make_unique<ObjectFilePCHContainerReader>());
+  // A cold module cache also needs the writer for implicit imports.
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargets();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmPrinters();
+  pch->registerWriter(std::make_unique<ObjectFilePCHContainerWriter>());
 
   int rc = 0;
   std::set<std::string> sources;
@@ -325,15 +351,27 @@ int main(int argc, const char **argv) {
         writer.diagnostic("error", "cannot enter working directory");
         llvm::errs() << "relic: cannot enter working directory '" << command.Directory << "' for " << path << "\n";
       } else {
-        SingleCommand db(command);
+        auto replay = command;
+        bool creates_pch = prepare_replay(replay);
+        auto syntax = replay;
+        // /Yc plans two frontend jobs for one source. Parse its includes
+        // normally, then inspect the original PCH job for the build row.
+        if (creates_pch)
+          syntax.CommandLine.insert(syntax.CommandLine.begin() + 1, "/Y-");
+        SingleCommand db(syntax);
         std::vector<const char *> argv;
         for (const auto &arg : command.CommandLine)
           argv.push_back(arg.c_str());
         auto options = CreateAndPopulateDiagOpts(argv);
         CompilationDiagnostics diagnostics(writer, *options);
-        ClangTool tool(db, {path});
+        ClangTool tool(db, {path}, pch);
         tool.setDiagnosticConsumer(&diagnostics);
+        FactActionFactory factory(writer);
         success = tool.run(&factory) == 0;
+        // An inferred command can give any .h file the c-header language.
+        // Only a recorded build command can identify an output artifact.
+        if (success && (creates_pch || factory.may_build_header) && original && command.Heuristic.empty())
+          record_header_output(replay, path, pch, writer);
       }
       CommandClock parsed;
       writer.end_compilation(success, AllowPartial);

@@ -253,6 +253,34 @@ in `compilation_node_ranges` and expands them when a query uses
 The database stores arguments supplied by Clang tooling. Check them for
 sensitive macro values and private paths before sharing a database.
 
+### Precompiled headers
+
+Suppose a build precompiles `common.h` once and uses `common.pch` to
+compile `a.c` and `b.c`. To find the files that actually loaded the PCH,
+join its compilation ID to the main source file.
+
+```prolog
+#include "schema/cpp.dl"
+
+.decl result(source:symbol, binary_path:symbol, header:symbol, succeeded:number)
+.output result
+
+result(source, binary_path, header, succeeded) :-
+    precompiled_headers(unit, artifact, header_id, "load"),
+    compilations(unit, main, _, succeeded),
+    files(main, source), files(artifact, binary_path), files(header_id, header).
+```
+
+A missing PCH gives no load row. If Clang loads it and then encounters
+a syntax error in `b.c`, the row for `b.c` has `succeeded = 0`.
+
+Use `"build"` to find recorded commands whose output exists and passes
+Clang's validation for that input. Relic reads the existing PCH. Keep
+the build artifacts available during extraction. Two compatible commands
+can name the same output, so a build row cannot prove which command
+created it. With `-save-temps`, the stored input can be a preprocessed
+file such as `common.i`.
+
 ### Failed compilations
 
 By default, Relic discards the source nodes from a failed compilation and
