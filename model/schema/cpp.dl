@@ -1207,6 +1207,24 @@ compilation_nodes(unit, node) :-
 .decl tag_decls(decl_id:Id, type_id:Id, name:symbol, is_definition:number)
 .input tag_decls
 
+// `tag_decl_forms(decl_id, form)`: how the source declares a `struct`,
+// `union` or `enum`. Check the form separately from the scope.
+//   e.g. `struct A; struct B { int n; } b;` -> `(<A>, "Standalone")`
+//                                             `(<B>, "Embedded")`
+//   `form`: `Standalone` for a declaration without a declarator. This
+//           includes an anonymous union member in a record. In
+//           `struct Outer { union { int n; }; };`, the union has scope
+//           `Record` and form `Standalone`. Use `Embedded` when
+//           the declaration is part of another construct, such as a
+//           variable, a parameter, a type alias or a type in `sizeof`.
+//   A later use of `struct A` in `struct A *p;` adds no tag declaration.
+// joins:
+//   `decl_id` : join `tag_decls` for the tag name and type. Join
+//               `type_decl_scopes` for the enclosing scope and
+//               `get_location` for the declaration in the source.
+.decl tag_decl_forms(decl_id:Id, form:symbol)
+.input tag_decl_forms
+
 // type_decl_scopes(decl_id, scope): where a tag or typedef was written.
 //   e.g. `struct A { struct B { int n; } b; };`
 //        -> (<A declaration>, "File"), (<B declaration>, "Record")

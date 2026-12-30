@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 21)
+        self.assertEqual(self.metadata["schema_version"], 22)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1794,6 +1794,95 @@ __typeof_unqual__(Const) unqualified(void);
         lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
         self.assertCountEqual([(lines[d], names[a]) for d, a in self.rows("return_aliases")],
                               [(2, "Count"), (6, "Const")])
+
+    def test_tag_declaration_forms(self):
+        self.source.write_text("""\
+struct Free { int x; };
+struct WithVar { int x; } v;
+typedef struct WithAlias { int y; } Alias;
+typedef struct { int z; } Anonymous;
+struct Later;
+struct Later *ptr;
+void f(void) { struct Local { int x; }; }
+enum Mode { On } mode;
+union U { int n; };
+struct New *pointer;
+int size = sizeof(struct Inline { int n; });
+void use(struct Param *p);
+struct Outer { union { int n; }; };
+""")
+        self.extract()
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        scope = dict(self.rows("type_decl_scopes"))
+        forms = self.rows("tag_decl_forms")
+        self.assertCountEqual([d for d, _ in forms], tags.keys())
+        self.assertCountEqual(
+            [(tags[d], scope[d], form) for d, form in forms],
+            [("Free", "File", "Standalone"), ("WithVar", "File", "Embedded"),
+             ("WithAlias", "Typedef", "Embedded"), ("", "Typedef", "Embedded"),
+             ("Later", "File", "Standalone"), ("Local", "Function", "Standalone"),
+             ("Mode", "File", "Embedded"), ("U", "File", "Standalone"),
+             ("New", "File", "Embedded"), ("Inline", "File", "Embedded"),
+             ("Param", "Prototype", "Embedded"), ("Outer", "File", "Standalone"),
+             ("", "Record", "Standalone")],
+        )
+
+    def test_tag_form_after_qualified_reference(self):
+        self.source.write_text("""\
+struct A { int n; } a;
+struct A const;
+int size = sizeof(struct I { int n; });
+struct I volatile;
+#define DECLARE(tag) struct tag { int n; } variable
+DECLARE(B);
+struct B const;
+""")
+        self.extract()
+        tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+        self.assertCountEqual([(tags[d], form) for d, form in self.rows("tag_decl_forms")],
+                              [(name, "Embedded") for name in ("A", "B", "I")])
+
+    def test_tag_form_across_commands(self):
+        self.source.write_text("""\
+struct T { int n; }
+#ifdef VAR
+v
+#endif
+;
+""")
+        self.extract(self.command("-DVAR"), self.command("-UVAR"))
+        sites = dict(self.rows("tag_decl_forms"))
+        self.assertCountEqual(sites.values(), ["Standalone", "Embedded"])
+        commands = {site: {u for u, n in self.membership() if n == site} for site in sites}
+        self.assertTrue(all(len(units) == 1 for units in commands.values()))
+        self.assertEqual(len(set.union(*commands.values())), 2)
+
+    def test_tag_form_with_anonymous_member(self):
+        self.source.write_text("""\
+struct Outer { struct Inner { int n; }; };
+struct Outer2 { struct Inner2 { int n; } x; };
+struct Inner2 const;
+struct Outer3 { const struct Qualified { int q; }; };
+struct Existing { int m; };
+struct Holder { struct Existing; };
+struct Other { struct Named { int o; } x; struct Named const; };
+struct Last { struct Both { int p; } y; struct Both; };
+struct Atomic { _Atomic struct Direct { int n; }; };
+struct Again { struct Repeated { int n; } x; _Atomic struct Repeated; };
+""")
+        self.extract(self.command("-fms-extensions"))
+        tags = {d: (name, definition) for d, _, name, definition in self.rows("tag_decls")}
+        forms = [(tags[d], form) for d, form in self.rows("tag_decl_forms")]
+        members = {"Inner", "Inner2", "Qualified", "Existing", "Named", "Both", "Direct", "Repeated"}
+        self.assertCountEqual(
+            [row for row in forms if row[0][0] in members],
+            [(("Inner", "1"), "Standalone"), (("Inner2", "1"), "Embedded"),
+             (("Qualified", "1"), "Standalone"), (("Existing", "1"), "Standalone"),
+             (("Existing", "0"), "Standalone"), (("Named", "1"), "Embedded"),
+             (("Both", "1"), "Embedded"), (("Both", "0"), "Standalone"),
+             (("Direct", "1"), "Standalone"), (("Repeated", "1"), "Embedded"),
+             (("Repeated", "0"), "Standalone")],
+        )
 
     def test_offset_fields(self):
         self.source.write_text("""\
