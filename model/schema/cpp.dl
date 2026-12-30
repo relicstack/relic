@@ -1183,6 +1183,32 @@ compilation_nodes(unit, node) :-
 .decl user_type_sizes(type_id:Id, byte_size:number, alignment:number)
 .input user_type_sizes
 
+// `record_layouts(decl_id, byte_size, alignment)`: the size and alignment
+// of one structure or union definition. For the example, an `int` occupies
+// four bytes and requires four-byte alignment.
+//   e.g. `struct S { char flag; int data[3]; };` -> `(<S definition>, 16, 4)`
+//   The compiler adds three bytes after `flag`. Another command can pack
+//   the fields together. Both definitions can have the same type ID.
+//   `byte_size`: the size of the record in bytes, including padding.
+//   `alignment`: the required alignment of the record in bytes.
+// joins:
+//   `decl_id` : join `tag_decls` for the type, `compilation_nodes` for the
+//               command or `record_fields` for the fields in this definition
+.decl record_layouts(decl_id:Id, byte_size:number, alignment:number)
+.input record_layouts
+
+// `record_fields(decl_id, field_id)`: the fields of one record definition.
+//   e.g. `struct S { int a; char b; };` -> `(<S definition>, <a>)`
+//                                         `(<S definition>, <b>)`
+//   If a command changes the type of `b`, a join on the record type alone
+//   can find both versions. Use the declaration ID to select one version.
+// joins:
+//   `decl_id`  : join `record_layouts` for the size and alignment or
+//                `compilation_nodes` for each command that used the definition
+//   `field_id` : join `fields` for the field type, position and offset
+.decl record_fields(decl_id:Id, field_id:Id)
+.input record_fields
+
 // pointer_sizes(type_id, byte_size, alignment): the size in bytes and byte alignment
 // of a pointer type.
 //   e.g. `char *` on a 64-bit target -> (<id of "char *">, 8, 8)

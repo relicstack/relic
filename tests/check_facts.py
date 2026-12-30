@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 24)
+        self.assertEqual(self.metadata["schema_version"], 25)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1968,6 +1968,117 @@ int read(int x) { return ({ x; }); }
              ("nested", "({ x + 6; })"), ("read", "x")],
         )
         self.assertTrue(all(exprs[e][0] == "StmtExpr" and value in exprs for e, value in values))
+
+    def test_record_layouts_by_command(self):
+        (self.root / "shared.h").write_text("""\
+struct S { char flag; int data[LEN]; };
+struct Link { struct Link *next; };
+struct Forward;
+""")
+        self.source.write_text('#include "shared.h"\n')
+        target = "--target=x86_64-linux-gnu"
+        commands = [self.command(target, "-DLEN=1"), self.command(target, "-DLEN=3"),
+                    self.command(target, "-DLEN=3", "-fpack-struct=1")]
+        for order in [commands, commands[::-1]]:
+            with self.subTest(order=order):
+                self.extract(*order)
+                tags = {d: name for d, _, name, _ in self.rows("tag_decls")}
+                members = set(self.membership())
+                layouts = {d: (size, align) for d, size, align in self.rows("record_layouts")}
+                self.assertEqual(set(layouts), {d for d, name in tags.items() if name != "Forward"})
+                args = self.rows("compilation_args")
+                lengths = {u: a[-1] for u, _, a in args if a.startswith("-DLEN=")}
+                packed = {u for u, _, a in args if a == "-fpack-struct=1"}
+                types = dict(self.rows("types"))
+                fields = {f: (name, types[t], off) for f, name, t, _, _, off, _ in self.rows("fields")}
+                self.assertCountEqual(
+                    [(lengths[u], u in packed, *layouts[d], *fields[f][1:])
+                     for d, f in self.rows("record_fields") for u in lengths
+                     if (u, d) in members and fields[f][0] == "data"],
+                    [("1", False, "8", "4", "int[1]", "4"),
+                     ("3", False, "16", "4", "int[3]", "4"),
+                     ("3", True, "13", "1", "int[3]", "1")],
+                )
+                self.assertCountEqual(
+                    [(u in packed, *layouts[d]) for d in layouts for u in lengths
+                     if tags[d] == "Link" and (u, d) in members],
+                    [(False, "8", "8"), (False, "8", "8"), (True, "8", "1")],
+                )
+
+    def test_equal_record_sizes_with_different_field_types(self):
+        (self.root / "shared.h").write_text("struct S { T x; };\n")
+        self.source.write_text('#include "shared.h"\n')
+        target = "--target=x86_64-linux-gnu"
+        self.extract(self.command(target, "-DT=int"), self.command(target, "-DT=float"))
+        selected = {u: a.split("=", 1)[1] for u, _, a in self.rows("compilation_args")
+                    if a.startswith("-DT=")}
+        members = set(self.membership())
+        types = dict(self.rows("types"))
+        names = {f: types[t] for f, _, t, *_ in self.rows("fields")}
+        self.assertCountEqual(
+            [(selected[u], names[f]) for d, f in self.rows("record_fields")
+             for u in selected if (u, d) in members],
+            [("int", "int"), ("float", "float")],
+        )
+        self.assertCountEqual([(sz, align) for _, sz, align in self.rows("record_layouts")],
+                              [("4", "4"), ("4", "4")])
+
+    def test_fields_after_dependent_record(self):
+        self.source.write_text("""\
+template<class T> struct Box { T value; };
+template<int Width> struct Flags { unsigned bits : Width; };
+template<class T> struct Derived : T { int extra; };
+template<class T> struct Outer { struct Inner; T value; };
+template<class T> struct Outer<T>::Inner : Outer<T> { int more; };
+template<int N> struct Aligned { char a; alignas(N) int b; };
+template<int N> struct alignas(N) Header { char prefix; };
+template<class T> struct Fixed { int x; int get() { return x; } };
+template<> struct Box<int> { int count; };
+struct Next { int n; };
+""")
+        self.extract(self.command("-x", "c++", "-std=c++11"))
+        fields = {f: name for f, name, *_ in self.rows("fields")}
+        self.assertCountEqual(fields.values(), ["count", "n", "x"])
+        self.assertEqual([(byte, bit) for _, name, _, _, _, byte, bit in self.rows("fields")
+                          if name == "x"], [("0", "0")])
+        layouts = {d for d, _, _ in self.rows("record_layouts")}
+        self.assertEqual(len(layouts), 2)
+        self.assertCountEqual(
+            [fields[f] for d, f in self.rows("record_fields") if d in layouts],
+            ["count", "n"],
+        )
+        self.assertEqual(self.rows("bit_fields"), [])
+
+    def test_fixed_storage_in_dependent_records(self):
+        self.source.write_text("""\
+template<class T> struct Node { Node *next; int a; };
+template<class T> struct Ref { T *p; int b; };
+template<class T> struct Choice { union { int i; float f; }; int c; };
+template<class T> struct Pair { T *p[2]; int d; };
+template<class T, int N> struct List { T *p[N]; int suffix; };
+template<class T> struct Values { T items[2]; int end; };
+template<class T> struct Outer { struct Inner { int x; } in; int y; };
+template<class T> struct State { enum class E : int { A } e; int n; };
+template<class T> struct Callback { void (T::*fn)(); int id; };
+template<class T, int N> struct Aligned { typedef T *P __attribute__((aligned(N))); P q[2]; };
+template<int N> struct AlignedEnum { enum __attribute__((aligned(N))) E : int { V } e; };
+template<class T> struct Forward {
+    enum E : int;
+    E item;
+    enum __attribute__((aligned(sizeof(T)))) E : int { V };
+    int after;
+};
+template<class T> struct Flexible { int length; T *tail[]; };
+""")
+        self.extract(self.command("-x", "c++", "-std=c++11", "--target=x86_64-linux-gnu"))
+        self.assertCountEqual(
+            [(name, offset) for _, name, _, _, _, offset, _ in self.rows("fields")],
+            [("next", "0"), ("a", "8"), ("p", "0"), ("b", "8"), ("", "0"),
+             ("i", "0"), ("f", "0"), ("c", "4"), ("p", "0"), ("d", "16"),
+             ("in", "0"), ("x", "0"), ("y", "4"), ("e", "0"), ("n", "4"),
+             ("fn", "0"), ("id", "16"), ("length", "0"), ("tail", "8")],
+        )
+        self.assertEqual(self.rows("record_layouts"), [])
 
     def test_offset_fields(self):
         self.source.write_text("""\
