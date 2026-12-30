@@ -230,8 +230,19 @@ public:
     // bound of `a` is two, including the final null byte. Change
     // the owner of `__func__` only when a function body starts.
     auto previous_scope = name_scope;
-    if (s && current_function && current_function != name_scope.body &&
-        current_function->doesThisDeclarationHaveABody() && current_function->getBody() == s)
+    // A lambda capture belongs to the enclosing function. For example,
+    // in `void f() { auto g = [p = __func__] { return __func__; }; }`,
+    // `p` points to `"f"`. The body of `g` returns `"operator()"`.
+    // Change the owner only when the visitor enters the lambda body.
+    auto *previous_lambda = pending_lambda;
+    if (auto *lambda = dyn_cast_or_null<LambdaExpr>(s))
+      pending_lambda = lambda;
+    if (s && pending_lambda && s == pending_lambda->getBody()) {
+      auto *call = pending_lambda->getCallOperator();
+      name_scope = {call, usr_id(call)};
+      pending_lambda = nullptr;
+    } else if (s && current_function && current_function != name_scope.body &&
+               current_function->doesThisDeclarationHaveABody() && current_function->getBody() == s)
       name_scope = {current_function, current_function_id};
 
     // Visit the children while the enclosing block and loop are still
@@ -241,6 +252,7 @@ public:
     bool r = RecursiveASTVisitor::TraverseStmt(s);
     type_operand = previous_operand;
 
+    pending_lambda = previous_lambda;
     name_scope = previous_scope;
     current_block = prev_block;
     if (track)
@@ -849,8 +861,20 @@ public:
 
     // Keep the declaration of a template even when its size is unknown.
     // Wait for a complete layout before asking Clang for field offsets.
-    if (needs_template_layout(rd))
+    if (needs_template_layout(rd)) {
+      // In `template<class T> struct S { T item; int n; };`, the size
+      // of `T` determines the offset of `n`. Keep both names so a
+      // query can find their declarations before the layout is known.
+      for (const auto *field : rd->fields())
+        if (auto id = usr_id(field)) {
+          emit_member_name(id, field);
+          emit_location(id, field);
+          emit_written_type(id, field->getType());
+          emit_attributes(id, field);
+          emit_comment_binding(id, field);
+        }
       return true;
+    }
 
     // Two commands can give the same record type different layouts.
     // Keep the measurements and field IDs on the definition so a query
@@ -1579,6 +1603,8 @@ public:
         // Keep a separate ID for each identifier and body. For example,
         // `__PRETTY_FUNCTION__` can include the parameter types too.
         if (name_scope.body) {
+          if (auto *fn = dyn_cast<FunctionDecl>(name_scope.body))
+            emit_function(name_scope.function, fn);
           auto name = predefined->getIdentKindName().str();
           auto array = label("predefined:" + std::to_string(node_id(name_scope.body)) + ":" + name);
           writer.row(Rel::predefined_names, expr_id, array, name, emit_type(expr->getType()), name_scope.function);
@@ -1774,12 +1800,20 @@ public:
     emit_name_location(id, loc, Rel::field_accesses, field->getNameAsString());
   }
 
-  // Record only the identifier. For example, in `int x, y;`, the range
+  // Locate the name within a declaration. For example, in `int x, y;`, the range
   // of the second declaration starts at `int`. Its name starts at `y`.
   // An unnamed parameter or an anonymous tag has no identifier.
   void emit_decl_name(uint32_t site, const NamedDecl *decl) {
-    if (decl->getIdentifier() && !decl->isImplicit() && decl->getLocation().isValid())
-      emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
+    if (!decl->getDeclName() || decl->isImplicit() || decl->getLocation().isInvalid())
+      return;
+    if (auto *method = dyn_cast<CXXMethodDecl>(decl); method && method->getParent()->isLambda())
+      return;
+    // A C++ function name can contain several tokens. For example,
+    // highlight both `~` and `S` in the destructor declaration `~S();`.
+    SourceRange range(decl->getLocation());
+    if (auto *fn = dyn_cast<FunctionDecl>(decl))
+      range = fn->getNameInfo().getSourceRange();
+    emit_name_location(site, range, Rel::decl_names, decl->getNameAsString());
   }
 
   // Link a field or enumerator to the location of its name in each
@@ -1810,19 +1844,27 @@ public:
   // Record where the author wrote a name in a declaration or field
   // access. A macro can supply the name. Use the invocation range
   // when the caller did not write the name.
-  void emit_name_location(uint32_t id, SourceLocation loc, Rel relation, const std::string &name) {
+  void emit_name_location(uint32_t id, SourceRange source, Rel relation, const std::string &name) {
     auto &sm = ctx.getSourceManager();
-    loc = name_position(loc);
+    // A macro can assemble a name from separate arguments. For example,
+    // `#define DTOR(name, mark) mark name` makes `DTOR(S, ~)` declare
+    // `~S`. The tokens occur in reverse order in the call. Use the
+    // whole invocation unless one argument supplies the complete name.
+    for (auto part = argument_spelling(source); part.isValid(); part = argument_spelling(source))
+      source = part;
+    auto loc = source.getBegin();
+    auto end = source.getEnd();
     // If the definition supplies the name, the caller has no separate
     // field token. For example, `#define GET(p) ((p)->value)` supplies
     // `value` in `GET(p)`. Mark the range as a macro invocation.
     auto &lang = ctx.getLangOpts();
-    auto range = CharSourceRange::getTokenRange(loc, loc);
-    if (loc.isMacroID()) {
+    auto range = CharSourceRange::getTokenRange(loc, end);
+    bool from_macro = loc.isMacroID() || end.isMacroID();
+    if (from_macro) {
       auto written = Lexer::makeFileCharRange(range, sm, lang);
-      range = written.isValid() ? written : sm.getExpansionRange(loc);
+      range = written.isValid() ? written : sm.getExpansionRange(range);
     }
-    ::emit_location(writer, sm, lang, id, range, relation, name, loc.isMacroID());
+    ::emit_location(writer, sm, lang, id, range, relation, name, from_macro);
   }
 
   bool VisitMemberExpr(MemberExpr *me) {
@@ -2724,6 +2766,8 @@ private:
     auto [it, inserted] = enum_ids.try_emplace(ed, 0);
     if (inserted) {
       std::string key = "enum:" + source_site(ed->getLocation()) + macro_position(ed->getLocation());
+      if (auto base = ed->getIntegerType(); !base.isNull() && !base->isDependentType())
+        key += ":base" + std::to_string(type_id(base));
       for (const auto *constant : ed->enumerators()) {
         llvm::SmallString<32> value;
         constant->getInitVal().toString(value, 10);
@@ -2864,6 +2908,27 @@ private:
         if (info.getCmseNSCall())
           suffix += ":cmse_nonsecure_call";
       }
+    }
+    // A header can declare `long *p;` for two targets. The pointer
+    // sizes can agree even when the sizes of `long` differ. The pointer
+    // case above includes the properties of `long`. Add the size and
+    // alignment of the pointer itself here. Use the
+    // built-in kind to distinguish signed and unsigned plain `char`.
+    // Record declarations share an ID with their forward declarations.
+    // Use `record_layouts` to select the layout of a specific definition.
+    if (auto *builtin = type->getAs<BuiltinType>()) {
+      suffix += ":kind" + std::to_string(builtin->getKind());
+      if (type->isRealFloatingType())
+        suffix += ":precision" + std::to_string(llvm::APFloat::semanticsPrecision(ctx.getFloatTypeSemantics(type)));
+    }
+    if (auto *ed = type->getAsEnumDecl(); ed && ed->isFixed() && !ed->getIntegerType().isNull())
+      suffix += ":base" + std::to_string(type_id(ed->getIntegerType()));
+    if (!type->isDependentType() && !type->isSizelessType() && !type->isPlaceholderType() &&
+        (type->isBuiltinType() || !type->getPointeeType().isNull() || type->isConstantArrayType() ||
+         type->isVectorType() || type->isAnyComplexType() || type->isAtomicType() || type->isBitIntType())) {
+      if (auto size = ctx.getTypeSizeInCharsIfKnown(type))
+        suffix += ":layout" + std::to_string(size->getQuantity()) + "," +
+                  std::to_string(ctx.getTypeAlignInChars(type).getQuantity());
     }
     // Two blocks in a macro can each define a `struct` named `Tmp`. Use the
     // first declaration in each block. A forward declaration and the
@@ -3365,10 +3430,17 @@ private:
     void add_span(SourceRange range) {
       // Include the source position. The `#if` and `#else` branches can contain
       // the same code on different lines.
+      // Two commands can spell the same include directory as a
+      // relative path and an absolute path. Normalize the file name
+      // once per file so both commands can share the declaration.
       const auto &sm = visitor.ctx.getSourceManager();
       for (auto loc : {range.getBegin(), range.getEnd()}) {
         auto pl = sm.getPresumedLoc(loc);
         if (pl.isValid()) {
+          auto [entry, first] = visitor.source_paths.try_emplace(pl.getFilename());
+          if (first)
+            entry->second = visitor.absolute_name(pl.getFilename());
+          sites.AddString(entry->second);
           sites.AddInteger(pl.getLine());
           sites.AddInteger(pl.getColumn());
         }
@@ -3431,6 +3503,10 @@ private:
           sites.AddInteger(visitor.usr_id(fn));
       }
       add_span(decl->getSourceRange());
+      // An inferred type can change with the target even when the
+      // declaration has no written type to visit.
+      if (auto *value = dyn_cast<ValueDecl>(decl); value && !value->getType().isNull())
+        sites.AddInteger(visitor.type_id(value->getType()));
       // Include the position of each name before reusing a declaration.
       // A conditional directive can move a parameter name to another
       // line without moving the type or array bound. A macro can move
@@ -3555,6 +3631,10 @@ private:
 
     bool VisitTypeLoc(TypeLoc loc) override {
       if (!loc.isNull()) {
+        // Two branches of `#if` can each supply `int` in `extern int x;`.
+        // The variable keeps its ID. Its type mention must point to the
+        // line that the current command selected.
+        add_span(loc.getSourceRange());
         // Check the original array bound. Two commands can give `N` different
         // values in `int a[N]`. The adjusted parameter type is `int *` in both cases.
         if (auto array = loc.getAs<ArrayTypeLoc>()) {
@@ -3657,18 +3737,20 @@ private:
            std::to_string(deps.sites.ComputeHash());
   }
 
+  // Use the same absolute path as `emit_location`. A header can have
+  // a different relative path in each build directory.
+  std::string absolute_name(StringRef name) const {
+    llvm::SmallString<256> path(name);
+    ctx.getSourceManager().getFileManager().makeAbsolutePath(path);
+    return std::filesystem::path(std::string(path)).lexically_normal().string();
+  }
+
   std::string source_site(SourceLocation loc) const {
     SourceManager &sm = ctx.getSourceManager();
     PresumedLoc pl = sm.getPresumedLoc(loc);
     if (pl.isInvalid())
       return "";
-    // Use the same absolute path as `emit_location`. Commands can start in
-    // different directories and use different relative paths for the same
-    // header. Normalize each path before comparing the declaration sites.
-    llvm::SmallString<256> path(pl.getFilename());
-    sm.getFileManager().makeAbsolutePath(path);
-    return std::filesystem::path(std::string(path)).lexically_normal().string() + ":" + std::to_string(pl.getLine()) +
-           ":" + std::to_string(pl.getColumn());
+    return absolute_name(pl.getFilename()) + ":" + std::to_string(pl.getLine()) + ":" + std::to_string(pl.getColumn());
   }
 
   ASTContext &ctx;
@@ -3676,6 +3758,7 @@ private:
   FactWriter &writer;
   DeclarationIndex decl_index{ctx.getSourceManager()};
   const FunctionDecl *current_function = nullptr;
+  const LambdaExpr *pending_lambda = nullptr;
   struct NameScope {
     const Decl *body = nullptr;
     uint32_t function = 0;
@@ -3695,6 +3778,7 @@ private:
   llvm::DenseMap<const RecordDecl *, bool> pending_layouts;
   llvm::DenseMap<const FieldDecl *, uint32_t> field_ids;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
+  std::unordered_map<std::string, std::string> source_paths;
   std::unordered_map<const void *, std::string> type_suffixes[3];
   std::vector<const Stmt *> loops_switches;
 };

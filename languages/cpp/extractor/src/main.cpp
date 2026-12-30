@@ -239,33 +239,90 @@ private:
 // A compilation database can use `env` to select a header directory.
 // For example, `env CPATH=debug clang -c unit.c` tells Clang to search
 // `debug` for headers. Pass the compiler arguments to Clang without
-// running the wrapper. Keep the include paths for this command only.
-class CommandIncludes {
+// running the wrapper. Apply each setting to one command only.
+class CommandEnvironment {
 public:
-  // Read only the variables that Clang uses to find headers. Ignore
+  explicit CommandEnvironment(const CompileCommand &command)
+      : directory(command.Directory), source((directory / command.Filename).lexically_normal()) {}
+
+  // Read header paths and the time for predefined macros. Ignore
   // other settings and omit their values from both argument lists.
   bool read(CommandLineArguments &args) {
     if (args.empty())
       return true;
     while (prefix < args.size()) {
+      if (assignment(args[prefix]))
+        return false;
       auto name = std::filesystem::path(args[prefix]).filename();
       if (name == "env") {
         if (!read_settings(args))
           return false;
-      } else if ((prefix || (args.size() > 1 && std::filesystem::path(args[1]).filename() == "env")) &&
-                 (name == "ccache" || name == "sccache" || name == "distcc")) {
-        // Clang removes a leading cache wrapper when it reads the build
-        // command. In `env CPATH=debug ccache clang -c unit.c`, the
-        // wrapper follows the setting. The next word names the compiler.
+      } else if (name == "ccache" || name == "sccache" || name == "distcc") {
+        // A wrapper can act as the driver. In `distcc -c unit.c`, keep
+        // `distcc` so that Clang receives a program name. In
+        // `env CPATH=debug ccache clang -c unit.c`, skip `ccache`
+        // because the next word names the compiler.
+        if (prefix + 1 == args.size())
+          return false;
+        StringRef next(args[prefix + 1]);
+        if (next.starts_with("-") || next.starts_with("@") || input_file(next))
+          return !nested_command(args);
         ++prefix;
       } else {
-        return !args[prefix].empty() && (!prefix || args[prefix].front() != '-');
+        return !args[prefix].empty() && (!prefix || args[prefix].front() != '-') && !nested_command(args);
       }
     }
     return false;
   }
 
 private:
+  // Check for a variable assignment before reading a program name.
+  // For example, `DIR=/bin/env` sets `DIR`. It does not start `env`.
+  static bool assignment(StringRef word) {
+    auto [name, value] = word.split('=');
+    return name.size() < word.size() && !name.contains('/');
+  }
+
+  // An input path can contain `=`. For example, `mode=debug.o`
+  // can be an object file beside the source. Check the path in the
+  // build directory. Always check for a nested `env` separately.
+  bool input_file(StringRef word) const {
+    auto input = directory / word.str();
+    if (input.lexically_normal() == source)
+      return true;
+    std::error_code error;
+    return assignment(word) && std::filesystem::is_regular_file(input, error);
+  }
+
+  // Reject a launcher that leaves environment settings in the compiler
+  // inputs. For example, with `icecc env X=value clang -c unit.c`, Clang
+  // can print `X=value` in a diagnostic. Check before writing any facts.
+  // Use the driver options to distinguish inputs from option values.
+  // In `clang -I env -D X=value -c unit.c`, both values are valid.
+  bool nested_command(const CommandLineArguments &args) const {
+    std::vector<const char *> flags;
+    for (size_t i = prefix + 1; i < args.size(); ++i)
+      flags.push_back(args[i].c_str());
+    bool cl = driver::IsClangCL(driver::getDriverMode(args[prefix], flags));
+    auto visibility = llvm::opt::Visibility(cl ? options::CLOption : options::ClangOption);
+    unsigned index, count;
+    auto parsed = getDriverOptTable().ParseArgs(flags, index, count, visibility);
+    for (const auto *arg : parsed) {
+      if (!arg->getOption().matches(options::OPT_INPUT) && !arg->getOption().matches(options::OPT__DASH_DASH))
+        continue;
+      for (StringRef word : arg->getValues()) {
+        // The original command can contain `@mode=debug.rsp`. Clang
+        // expands that file in the other argument list. Check the
+        // expanded arguments separately from the response file name.
+        if (word.starts_with("@") || input_file(word))
+          continue;
+        if (assignment(word) || std::filesystem::path(word.str()).filename() == "env")
+          return true;
+      }
+    }
+    return false;
+  }
+
   // Read one group of settings. A second `env` can replace a setting
   // from the first group. Apply the groups in command order.
   bool read_settings(CommandLineArguments &args) {
@@ -277,8 +334,8 @@ private:
         break;
       }
       if (arg == "-i" || arg == "--ignore-environment" || arg == "-") {
-        for (auto &path : paths)
-          path.set(std::nullopt);
+        for (auto &setting : settings)
+          setting.set(std::nullopt);
       } else if (arg == "-u" || arg == "--unset") {
         if (++i == args.size() || args[i].empty() || StringRef(args[i]).contains('='))
           return false;
@@ -315,26 +372,26 @@ public:
     args.erase(args.begin(), args.begin() + prefix);
     auto compiler = args.front();
     addTargetAndModeForProgramName(args, compiler);
-    for (auto &path : paths) {
-      if (!path.changed)
+    for (auto &setting : settings) {
+      if (!setting.changed)
         continue;
-      if (auto *old = std::getenv(path.name))
-        path.saved = old;
-      if (!path.apply(path.value))
+      if (auto *old = std::getenv(setting.name))
+        setting.saved = old;
+      if (!setting.apply(setting.value))
         return false;
-      path.restore = true;
+      setting.restore = true;
     }
     return true;
   }
 
-  ~CommandIncludes() {
-    for (auto &path : paths)
-      if (path.restore && !path.apply(path.saved))
-        llvm::report_fatal_error("cannot restore compiler include paths");
+  ~CommandEnvironment() {
+    for (auto &setting : settings)
+      if (setting.restore && !setting.apply(setting.saved))
+        llvm::report_fatal_error("cannot restore compiler environment");
   }
 
 private:
-  struct Path {
+  struct Setting {
     const char *name;
     bool changed = false;
     bool restore = false;
@@ -350,26 +407,29 @@ private:
       return (setting ? ::setenv(name, setting->c_str(), 1) : ::unsetenv(name)) == 0;
     }
   };
-  // Only header search paths can change for a command. In particular,
-  // a setting in the input must never change how Relic finds programs.
-  Path paths[10] = {{"CPATH"},
-                    {"C_INCLUDE_PATH"},
-                    {"CPLUS_INCLUDE_PATH"},
-                    {"OBJC_INCLUDE_PATH"},
-                    {"OBJCPLUS_INCLUDE_PATH"},
-                    {"INCLUDE"},
-                    {"EXTERNAL_INCLUDE"},
-                    {"SDKROOT"},
-                    {"VCToolsInstallDir"},
-                    {"VCINSTALLDIR"}};
+  // `SOURCE_DATE_EPOCH` fixes the time for `__DATE__` and `__TIME__`.
+  // For example, `SOURCE_DATE_EPOCH=0` gives `"Jan  1 1970"`.
+  // Never let a command change how Relic finds programs.
+  Setting settings[11] = {{"CPATH"},
+                          {"C_INCLUDE_PATH"},
+                          {"CPLUS_INCLUDE_PATH"},
+                          {"OBJC_INCLUDE_PATH"},
+                          {"OBJCPLUS_INCLUDE_PATH"},
+                          {"INCLUDE"},
+                          {"EXTERNAL_INCLUDE"},
+                          {"SDKROOT"},
+                          {"VCToolsInstallDir"},
+                          {"VCINSTALLDIR"},
+                          {"SOURCE_DATE_EPOCH"}};
+  std::filesystem::path directory, source;
   size_t prefix = 0;
 
-  // Keep the last setting for each include path. A name outside
+  // Keep the last value for each supported variable. A name outside
   // this list tells the caller to omit the value from the facts.
   bool assign(StringRef name, std::optional<std::string> value) {
-    for (auto &path : paths)
-      if (name == path.name) {
-        path.set(std::move(value));
+    for (auto &setting : settings)
+      if (name == setting.name) {
+        setting.set(std::move(value));
         return true;
       }
     return false;
@@ -519,8 +579,8 @@ int main(int argc, const char **argv) {
         continue;
       CommandClock start;
       auto replay = command;
-      CommandIncludes env;
-      bool valid = env.read(replay.CommandLine) && CommandIncludes().read(written);
+      CommandEnvironment env(command);
+      bool valid = env.read(replay.CommandLine) && CommandEnvironment(command).read(written);
       if (!valid) {
         // An unsupported wrapper option can change the meaning of the
         // remaining words. Do not copy possible settings into the database.

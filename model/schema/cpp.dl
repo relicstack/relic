@@ -55,6 +55,8 @@
 //   `argument`: one word of the command. For example, in
 //               `env CPATH=debug clang -c unit.c`, the first word is
 //               `env`. Relic applies `CPATH=debug` to this command only.
+//               With `env SOURCE_DATE_EPOCH=0 clang -c unit.c`,
+//               the macro `__DATE__` expands to `"Jan  1 1970"`.
 //               For unrelated assignments, Relic replaces the value
 //               with `<omitted>`. An unsupported wrapper option stops
 //               replay before Relic records the arguments.
@@ -251,12 +253,17 @@ compilation_nodes(unit, node) :-
 .input return_aliases
 
 // `decl_names(decl_id, file_id, begin_line, begin_column, end_line, end_column, name, from_macro)`:
-// the identifier at a declaration. Use this range to highlight the name
+// the name in a declaration. Use the range to highlight the name
 // when the declaration contains more than one variable.
 //   e.g. `int x, y;` -> `(d1, file, 1, 5, 1, 5, "x", 0)`,
 //                       `(d2, file, 1, 8, 1, 8, "y", 0)`
 //   Lines and byte columns start at `1`. The last byte is included.
-//   `name`: the identifier after expansion. Unnamed declarations have no row.
+//   `name`: the name after expansion. Unnamed declarations have no row.
+//           In C++, Clang can resolve a type alias in the name.
+//           With `using Count = int;`, the name of `operator Count()`
+//           is `operator int`. The range covers the written `operator Count`.
+//           In C++, a name can span several tokens. For the destructor
+//           in `struct S { ~S(); };`, the name covers both `~` and `S`.
 //   `from_macro`: `0` for a written name, including a macro argument.
 //                 If a macro supplies the name, the range covers the
 //                 invocation and `from_macro` is `1`.
@@ -757,6 +764,10 @@ compilation_nodes(unit, node) :-
 //   `type_id`  : join `array_sizes(type_id, count, _, _)` for the length
 //   `func_id`  : join `functions(func_id, name, _, _)` for the enclosing
 //                function. A block outside a function uses `0`.
+//                A lambda body uses its own `operator()`. Its captures
+//                use the function that contains the lambda expression.
+//                The enclosing function in `exprs` still describes
+//                the function that contains the lambda expression.
 .decl predefined_names(expr_id:Id, array_id:Id, name:symbol, type_id:Id, func_id:Id)
 .input predefined_names
 
@@ -1883,6 +1894,11 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 //   `name`: the field name or `""` for an unnamed field.
 //   `index`: count fields from zero. Include unnamed bit-fields, even
 //            though they cannot receive an initializer.
+//   A C++ template can have fields with unknown offsets. For example,
+//   in `template<class T> struct S { T item; int n; };`, the offset
+//   of `n` depends on `T`. Use `member_decls` and `decl_names` to find
+//   both names. The definition has no `fields` rows until the layout
+//   is known.
 //   `byteoffset`: whole bytes from the start of the record.
 //   `bitoffset`: additional bits from the start of that byte.
 // joins:
@@ -1904,7 +1920,7 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 //                    expression after the colon.
 //   `bits`: Relic records the same width as `declared_bits` in C and C++.
 //           In C++, a width can include padding. For example, on a target
-//           with eight-bit bytes, the next field has two padding bits.
+//           with eight-bit bytes, `n` below has two padding bits.
 //   e.g. `struct S { unsigned char n : 10; };` -> `(<n>, 10, 10)`
 //   A width of zero ends the current allocation unit. The next bit-field
 //   starts in a new unit, even if the previous unit still has space.
