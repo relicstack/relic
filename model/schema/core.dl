@@ -1,68 +1,105 @@
 #pragma once
 
-// A branded id type for every node/entity.
+// Use `Id` to join facts about the same entity or syntax node in one database.
+// An ID from a different database can refer to a different object. Some
+// relations use `0` for a missing link. Check the column description before
+// you use `0` in a query.
 .type Id <: number
 
-// extractor_builds(name, sha256, frontend): the extractor that wrote
-// this database. Compare sha256 across machines even when the binary
-// has a different installation path. An unreadable binary has an empty
-// digest. Shared libraries are outside this digest. The frontend
-// column identifies the linked Clang version.
-//   e.g. ("relic-cpp-extractor", "<64 hex digits>", "clang version 22.1.8")
+// `extractor_builds(name, sha256, frontend)`: the extractor that wrote the database.
+//   e.g. `relic-cpp-extractor` with Clang 22 -> `("relic-cpp-extractor", "<64 hex digits>", "<Clang version>")`
+//   `name`: the executable name. Its installation path can differ across machines.
+//   `sha256`: the digest of the executable. An unreadable file gives an empty
+//             string. The digest excludes shared libraries.
+//   `frontend`: the full version string of the linked Clang library. It can
+//               include the distribution and build number. Compare the version
+//               and digest when you check which build produced the facts.
 .decl extractor_builds(name:symbol, sha256:symbol, frontend:symbol)
 .input extractor_builds
 
-// project_roots(folder_id): the directory passed to --project-root.
-//   For /src/lib/unit.c the root can be /src even when the compiler
-//   ran in /build. A direct extractor run without a root has no row.
+// `project_roots(folder_id)`: the directory that `--project-root` selects.
+//   e.g. `--project-root=/src` for `/src/lib/unit.c` -> `(</src>)`
+//   The compiler can run in `/build` and still use `/src` as the project root.
+//   A direct extractor run without a project root has no row.
 // joins:
-//   folder_id : join folders for the absolute path. Follow folder_parents
-//               from a file's directory to check whether it reaches this root.
+//   `folder_id` : join `folders` for the absolute path. Follow `folder_parents`
+//                 to check whether a directory is inside the project.
 .decl project_roots(folder_id:Id)
 .input project_roots
 
-// line_counts(id, total, code, comments): physical lines in a file or
-// in the inclusive line span of a declaration. Blank lines count toward
-// total. Inactive branches and preprocessor directives count as source.
-//   e.g. `int x; /* units */` -> (<x declaration>, 1, 1, 1)
-//   A comment anywhere on a line counts, even after the final token.
+// `line_counts(id, total, code, comments)`: physical lines in a file or
+// in a declaration, including the first and last lines. The example
+// shows the row for the declaration of `x`.
+//   e.g. `int x; /* units */` -> `(<x declaration>, 1, 1, 1)`
+//   `total`: all lines, including blank lines.
+//   `code`: lines with source text, including directives and inactive branches.
+//   `comments`: lines with a comment, even after the last token. The example
+//               counts as both code and a comment. Do not add the two counts.
 // joins:
-//   id : join files for a whole file, func_decls or var_decls for a
-//        declaration site, or enum_constants for an enumerator.
-//        Declarations spanning multiple files have no row.
+//   `id` : join `files` for a file, `func_decls` or `var_decls` for a declaration,
+//          or `enum_constants` for an enumerator. A declaration that spans
+//          several files has no row.
 .decl line_counts(id:Id, total:number, code:number, comments:number)
 .input line_counts
 
-// A source file.
+// `files(file_id, name)`: a file that Relic identifies by path.
+//   e.g. `/src/net/core.c` -> `(file, "/src/net/core.c")`
+//   `name`: the path that identifies the file. A file can be a precompiled
+//           header, an embedded resource or a file in a diagnostic.
+//   Use `compilations` to select main source files.
+// joins:
+//   `file_id` : join `locations` for source positions or `file_folders` for the directory
+//   `name`    : join `includes` on `included_path` for directives that include the file
 .decl files(file_id:Id, name:symbol)
 .input files
 
-// Absolute directory paths. Files in the same directory share a folder
-// ID. Include the ancestors up to the project root. For external files
-// keep only the immediate directory.
+// `folders(folder_id, name)`: a directory that contains a file. The example
+// uses `--project-root=/src`.
+//   e.g. `/src/net/core.c` -> `(net, "/src/net")`
+//                             `(src, "/src")`
+//   `name`: the absolute path of the directory.
+//   Files in the same directory share a folder ID. Relic records the
+//   ancestors up to the project root. For a file outside the project,
+//   Relic keeps only the directory that contains the file.
+// joins:
+//   `folder_id` : join `file_folders` for the files or `folder_parents` for the parent
 .decl folders(folder_id:Id, name:symbol)
 .input folders
 
-// file_folders(file_id, folder_id): the directory containing a file.
-//   e.g. `src/net/core.c` -> (<core.c>, <net>)
+// `file_folders(file_id, folder_id)`: the directory that contains a file.
+//   e.g. `src/net/core.c` under the project root -> `(<core.c>, <net>)`
+//   The file links to `net`. Follow `folder_parents` to reach `src`.
 // joins:
-//   file_id   : join files for the file path
-//   folder_id : join folders for the directory path or folder_parents
-//               to move one level up
+//   `file_id`   : join `files` for the file path
+//   `folder_id` : join `folders` for the directory path
 .decl file_folders(file_id:Id, folder_id:Id)
 .input file_folders
 
-// folder_parents(folder_id, parent_id): one step toward the project root.
-//   e.g. `src/net/core.c` -> (<net>, <src>), (<src>, <project root>)
-//   The project root has no parent row.
+// `folder_parents(folder_id, parent_id)`: one step toward the project root.
+//   e.g. `src/net/core.c` under the project root -> `(<net>, <src>)`
+//                                                   `(<src>, <project root>)`
+//   The path starts at the project root. The root has no parent row.
+//   A directory outside the project has no parent row either.
 // joins:
-//   folder_id, parent_id : join folders for both paths
+//   `folder_id` : join `folders` for the child directory
+//   `parent_id` : join `folders` for the parent directory or `project_roots`
+//                 to check whether the parent is the project root
 .decl folder_parents(folder_id:Id, parent_id:Id)
 .input folder_parents
 
-// The location of an element: a span from (beginLine, beginColumn) to
-// (endLine, endColumn) within `file`. Lines and byte columns start at 1.
-// Both ends are inclusive. In `int x = 123;` the literal spans columns 9
-// through 11. Macro expansions use the invocation in the source file.
+// `locations(node_id, file_id, begin_line, begin_column, end_line, end_column)`:
+// the source range of a node. Lines and byte columns start at `1`.
+// The example shows the row for the literal `123`.
+//   e.g. `int x = 123;` on line 1 of `core.c` -> `(<123>, <core.c>, 1, 9, 1, 11)`
+//   Both ends are inclusive. The literal occupies byte columns `9` to `11`.
+//   For a macro, `locations` covers the invocation. Use `written_locations`
+//   in `cpp.dl` to find an expression inside an argument. A `#line` can change
+//   the reported file name and line number. For example, after
+//   `#line 50 "input.c"`, the next line has number 50 in `input.c`.
+//   If the end is invalid, in another file or before the start, Relic
+//   uses the start for both ends. An invalid start gives no row.
+// joins:
+//   `node_id` : join the relation for the node, such as `exprs` for a literal
+//   `file_id` : join `files(file_id, name)` for the reported path
 .decl locations(node_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
 .input locations

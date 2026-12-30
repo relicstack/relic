@@ -36,10 +36,11 @@ class PPTracer : public PPCallbacks {
   Preprocessor &pp;
   TokenConcatenation concat{pp};
 
-  // With `--allow-partial`, Clang can report `#else` and `#endif` after an
-  // invalid `#ifdef` without reporting the `#ifdef`. Use the location of
-  // the opening directive to identify the block. Otherwise, a directive
-  // in the invalid block could change the enclosing block.
+  // After an invalid `#ifdef`, Clang can report `#else` and `#endif`
+  // without reporting the `#ifdef`. Relic keeps the rows if the user
+  // selects `--allow-partial`. Identify each block by the position of
+  // its opening directive. Otherwise, a directive in the invalid block
+  // could change the enclosing block.
   struct Conditional {
     uint32_t opener = 0;
     bool branch_selected = false;
@@ -47,8 +48,9 @@ class PPTracer : public PPCallbacks {
   llvm::DenseMap<SourceLocation, Conditional> conditionals;
 
   // A skipped range can arrive after Clang closes the block. For example,
-  // if `#if 1` precedes `#elif` and `#else`, the skipped range starts at `#elif`.
-  // Keep the opening directive after `#endif` so the range has a parent.
+  // after `#if 1` the skipped range can start at `#elif 0` and include `#else`.
+  // Save the opening directive ID before `Endif` removes the block so the
+  // later rows in `preproc_conds` can still identify the opening directive.
   SourceLocation skipped_elif;
   uint32_t skipped_opener = 0;
 
@@ -74,20 +76,31 @@ class PPTracer : public PPCallbacks {
   // Keep the offset of each documentation comment. Clang can group
   // adjacent `///` lines into one block. Relic gives each line a comment ID.
   llvm::DenseMap<FileID, std::vector<std::pair<unsigned, uint32_t>>> comments;
-  // The GCC `noreturn` attribute changes the function type. Clang can omit
-  // the `Attr` node. Save the position of `noreturn` in the expanded tokens
-  // so the visitor can still find the attribute.
+  // The GCC `noreturn` attribute changes the function type. Clang can
+  // omit the `Attr` node. Save `name` at the attribute token and `following`
+  // at the first token after a bracketed attribute list. Save the last
+  // declaration separator in `comma` and the enclosing opening brace in
+  // `brace`. The visitor uses these positions to exclude attributes of
+  // other functions and fields. In `void f(void), g(void) __attribute__((noreturn));`,
+  // the comma separates the functions. The trailing attribute belongs to `g`.
   struct NoreturnSite {
     SourceLocation name, following, comma, brace;
   };
   std::vector<NoreturnSite> noreturn_tokens;
+  // Keep the end of each macro that supplies `__attribute__` or
+  // `__declspec`. The visitor can skip the invocation when it looks for
+  // a documentation comment after a field.
   llvm::DenseMap<SourceLocation, SourceLocation> attribute_macros;
   unsigned bracket_depth = 0;
+  // Count names that still need the token after a bracketed list.
+  // The flag `using_gnu` applies the GNU namespace to the entire list.
   size_t pending_sites = 0;
   bool left_bracket = false, using_gnu = false;
-  // Find commas between declarations such as `int a, b`. The AST range
-  // of each variable can exclude the comma. Ignore commas in parameter
-  // lists, attribute arguments and nested type definitions.
+  // Find commas between declarations such as `int a, b;`. Clang can omit
+  // the comma from the source range of each variable. Ignore commas in
+  // parameter lists, attribute arguments and nested type definitions.
+  // The last declaration separator tells the visitor which function
+  // has a trailing attribute.
   struct Scope {
     SourceLocation comma, brace;
     unsigned parens = 0;
@@ -104,10 +117,12 @@ class PPTracer : public PPCallbacks {
 public:
   PPTracer(FactWriter &w, SourceManager &sm, const LangOptions &lang_opts, Preprocessor &pp)
       : writer(w), sm(sm), lang_opts(lang_opts), pp(pp) {
-    // A type qualifier can come from a macro. For example, if `Q` expands
-    // to `const`, Clang records `const` for the cast `(Q int)x` without the
-    // position of `Q`. Keep the macro tokens in type operands so the visitor
-    // can recover the position. Ordinary tokens need no copy.
+    // Save the positions and spellings of macro tokens for
+    // `macro_token_spellings`. Skip annotations and locations outside
+    // the project. The visitor also needs the positions in type operands.
+    // With `#define Q const`, Clang keeps `const` for the cast `(Q int)x`
+    // but can omit the position of `Q`. The saved token identifies `Q`.
+    // Ordinary tokens need no copy.
     pp.setTokenWatcher([this](const Token &token) {
       attribute_token(token);
       auto loc = token.getLocation();
@@ -118,10 +133,17 @@ public:
     });
   }
 
-  // Find the names in a GNU attribute list. For example, the names in
-  // `__attribute__((cold, noreturn))` follow the second opening parenthesis
-  // and the comma. Check the nesting depth. In `aligned(noreturn)`,
-  // `noreturn` is an argument to `aligned`.
+  // Find `noreturn` attributes and the surrounding commas and braces
+  // so the visitor can match each attribute to its declaration. Check
+  // `__attribute__((noreturn))`, `__declspec(noreturn)`, `[[gnu::noreturn]]`
+  // and `[[using gnu: noreturn]]`.
+  //
+  // In `__attribute__((cold, noreturn))`, `name_depth` is `2`. At that
+  // depth the second opening parenthesis and the comma each introduce
+  // a name. In `aligned(noreturn)`, `noreturn` is an argument to `aligned`.
+  // For bracketed lists, `bracket_depth` tracks nesting. Accept the GNU
+  // namespace on the name or on the whole list. Standard `[[noreturn]]`
+  // has its own attribute node. A name inside `__declspec` has depth `1`.
   void attribute_token(const Token &token) {
     auto name = token.is(tok::identifier) ? token.getIdentifierInfo()->getName() : StringRef();
     if (token.is(tok::l_brace))
@@ -137,7 +159,7 @@ public:
       scope.comma = token.getLocation();
 
     // Find the declaration after a sequence of attribute lists. For example,
-    // the range of `[[gnu::noreturn]] void stop()` can start at `void`.
+    // the range of `[[gnu::noreturn]] void stop();` can start at `void`.
     // Save the first token after the last list to identify the declaration.
     if (token.is(tok::l_square)) {
       if (bracket_depth)
@@ -202,9 +224,9 @@ public:
     return flatten_ws(Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts));
   }
 
-  // Record the result of a preprocessor condition. Use `1` for a selected
-  // branch and `0` for a condition that evaluated to `false`. Use `-1` if the
-  // preprocessor did not evaluate the condition.
+  // Classify a preprocessor condition for `preproc_conds`. Use `1` for a
+  // selected branch and `0` for a condition that evaluated to `false`.
+  // Use `-1` if the preprocessor did not evaluate the condition.
   static int cond_taken(ConditionValueKind cvk) { return cvk == CVK_True ? 1 : cvk == CVK_False ? 0 : -1; }
 
   // Test whether the macro definition selects the branch. For `#ifdef` and
@@ -215,8 +237,9 @@ public:
   }
 
   // Distinguish events at the same position in different compilations.
-  // Include the fields that can change with the build options. Replace
-  // tabs and line breaks in argument text before joining fields with tabs.
+  // Include the fields that can change with the build options. Callers
+  // must replace tabs and line breaks in argument text because `loc_id`
+  // uses tabs to separate fields in the key.
   template <class... Fields> uint32_t loc_id(const char *kind, SourceLocation loc, const Fields &...fields) {
     std::ostringstream details;
     ((details << fields << '\t'), ...);
@@ -291,7 +314,9 @@ public:
   //
   // The `taken` column in `preproc_conds` has three values. Use `1` for a
   // selected branch and `0` for a rejected branch. Use `-1` for a condition
-  // that the preprocessor did not evaluate and for `#endif`.
+  // that the preprocessor did not evaluate and for `#endif`. For example,
+  // after `#if 1` the matching `#else` has `0`. An entire nested block in
+  // that inactive branch has `-1` on every directive, including its `#else`.
   uint32_t emit_cond(SourceLocation loc, const char *kind, const std::string &condition, uint32_t opens_id, int taken) {
     if (skip_location(loc))
       return 0;
@@ -319,7 +344,8 @@ public:
 
   // Save the first skipped `#elif` and the opening directive. Read all
   // skipped conditions together from the source. The callback range
-  // can include a comment after the first condition.
+  // can include a comment after the first condition. Reading the source
+  // later lets Relic separate the condition from the comment.
   void remember_skipped_elif(SourceLocation loc, SourceLocation if_loc) {
     skipped_elif = loc;
     skipped_opener = conditionals.lookup(if_loc).opener;
@@ -387,8 +413,10 @@ public:
     conditionals.erase(IfLoc);
   }
 
-  // Read the condition as the author wrote it. Include continuation
-  // lines. Do not evaluate the condition or expand the macros.
+  // Read a skipped condition for `preproc_conds` without evaluating the
+  // expression or expanding macros. Include continuation lines. For an
+  // expression, `cond_text` replaces tabs and line breaks with spaces.
+  // The backslash that continues the line remains in the text.
   std::string skipped_condition(Lexer &lexer, const std::string &kind) {
     Token first;
     lexer.LexFromRawLexer(first);
@@ -419,7 +447,8 @@ public:
     return false;
   }
 
-  // Count lines in the source file, including lines in skipped branches.
+  // Count lines and record `comments`, including those in skipped branches.
+  // Save documentation offsets so `bind_comment` can find each comment.
   // A line with code and a comment contributes to both counts. Save the
   // running totals so each declaration can use the same scan of the file.
   const std::vector<Lines> &count_lines(FileID file) {
@@ -563,9 +592,12 @@ public:
     }
   }
 
-  // Record directives from the source file, including inactive branches.
-  // For example, Clang gives no diagnostic for a suppressed `#warning`.
-  // Use the raw lexer to exclude `#` characters in strings and comments.
+  // Record `#error`, `#warning` and `#line` from the source file, including
+  // inactive branches. For example, Clang issues no diagnostic for
+  // `#warning` under `#if 0`. Use the raw lexer to skip `#` characters
+  // inside strings and comments. Skip `#pragma` here because
+  // `PragmaDirective` handles active pragmas. Use physical positions
+  // in `directives`. The positions in `locations` can change after `#line`.
   void read_directives(FileID file) {
     auto buf = sm.getBufferDataOrNone(file);
     if (!buf)
@@ -604,7 +636,7 @@ public:
       llvm::SmallString<128> text;
       if (!skipped && name != "line") {
         // Read the rest of an active `#error` or `#warning` as a message.
-        // For example, the apostrophe in `"don't"` does not start a literal.
+        // For example, the apostrophe in `#warning don't use x` is ordinary text.
         lexer.ReadToEndOfLine(&text);
       } else {
         // A comment in a `#line` directive or a skipped branch can continue
@@ -622,8 +654,10 @@ public:
         }
       }
 
-      // Read the requested line number from the `#line` mapping. A directive
-      // at the end of the file has no next line to check.
+      // Read the requested number from Clang's line table. A final
+      // `#line 52` can still have a mapping even if no source text
+      // follows the directive. Record that number and the reported
+      // file name in `line_directives`.
       std::optional<unsigned> next_line;
       std::string next_file;
       if (name == "line" && !skipped && sm.getSLocEntry(file).getFile().hasLineDirectives()) {
@@ -697,7 +731,9 @@ public:
   }
 
   // Record a macro name that the preprocessor tests without expansion.
-  // For `#ifdef`, `#ifndef` and `defined`, set the kind in `macro_uses` to `"reference"`.
+  // Use `"reference"` in `macro_uses` for `#ifdef`, `#ifndef`, `#elifdef`,
+  // `#elifndef` and `defined`. Use a definition ID of `0` for a name with
+  // no definition or a definition outside the project. Skip built-ins.
   void emit_macro_ref(const Token &tok, const MacroDefinition &MD) {
     SourceLocation loc = tok.getLocation();
     const MacroInfo *mi = MD.getMacroInfo();
@@ -712,9 +748,13 @@ public:
   }
 
   std::string unexpanded_argument(const Token *first, unsigned len) {
-    // Preserve the comments and spaces when the source contains the full
-    // argument. For example, define `PASS(x)` as `B(x)` and `NUM` as `3`. In
-    // `PASS(NUM)`, the caller wrote `NUM` even though `B` receives `3`.
+    // Preserve comments and spaces between the first and last tokens
+    // when the source contains the full argument. For example, use
+    // `#define PASS(x) B(x)`, `#define B(x) x` and `#define NUM 3`.
+    // In `PASS(NUM)`, `macro_args_pre` records `"NUM"` for `PASS` and
+    // `"3"` for `B` because `PASS` expands the argument first. For
+    // `PASS(NUM /* limit */ + 1)`, the row for `PASS` still contains
+    // `"NUM /* limit */ + 1"`.
     if (std::all_of(first, first + len, [](const Token &t) { return t.getLocation().isFileID(); })) {
       SourceRange r(first[0].getLocation(), first[len - 1].getLocation());
       auto text = Lexer::getSourceText(CharSourceRange::getTokenRange(r), sm, lang_opts);
@@ -723,8 +763,9 @@ public:
     }
 
     // A nested argument can combine tokens from the definition and the
-    // caller. For example, if a macro passes `-x` to `B` and `x` is `-1`, write
-    // `- -1`. Without the space, the two minus signs form the `--` operator.
+    // caller. With `#define SIGN(x) B(-x)` and `#define B(x) x`, `SIGN(-1)`
+    // passes `- -1` to `B`. Keep the space so the two minus signs cannot
+    // form the `--` operator.
     std::string text;
     Token missing;
     missing.startToken();
@@ -751,12 +792,21 @@ public:
     uint32_t index;
   };
 
-  // Keep names and arguments until the outer callback finishes. Later
-  // callbacks usually need only the expansion ID. A directive inside
-  // an argument can change the order. For example, if `#if OBJ` occurs
-  // inside the arguments of `B`, Clang can report a macro in the definition
-  // of `OBJ` before `OBJ` itself. Keep only the expansions with missing
-  // parents until the end of the file.
+  // Keep names and arguments in `pending` until the outer callback
+  // finishes. Later callbacks usually need only the expansion ID.
+  // A directive inside an argument can change the order. For example,
+  // use `#define N 1`, `#define OBJ N` and `#define B(x) x`.
+  // The argument in this example contains a directive.
+  //
+  //   `int v = B(`
+  //   `#if OBJ`
+  //   `1`
+  //   `#endif`
+  //   `);`
+  //
+  // Clang can report `N` before `OBJ`. Store expansions that have no
+  // known parent in `delayed` until `finish_expansions` can link `N`
+  // to `OBJ`.
   std::vector<Expansion> delayed;
   std::vector<Expansion> pending;
   std::vector<uint32_t> expansion_ids{0}; // Index `0` means no parent.
@@ -765,6 +815,8 @@ public:
   llvm::DenseMap<uint32_t, unsigned> expansion_depth;
   std::vector<std::string> spellings;
   std::vector<SourceLocation> macro_tokens;
+  // Both maps hold indexes into `expansion_ids`. A callback can refer
+  // to a parent by index before the parent has an expansion ID.
   llvm::DenseMap<SourceLocation, uint32_t> expansion_at;
   llvm::DenseMap<SourceLocation, uint32_t> argument_at;
 
@@ -787,12 +839,13 @@ public:
   };
   llvm::DenseMap<uint32_t, std::vector<TokenInput>> token_inputs;
 
+  // Find the parent of a nested macro expansion. With `#define PASS(x) x`
+  // and `#define NUM 3`, Clang can report `NUM` in `PASS(NUM)` before
+  // `PASS` has an ID. Check which argument contains `NUM` to link the
+  // expansion to `PASS`. For a call from a macro definition, follow the
+  // expansion locations. A macro name can pass through several parameters
+  // before the call. Return the parent index or `0` if there is no match.
   uint32_t expansion_parent(SourceLocation loc) {
-    // Find the parent of a nested macro expansion. When Clang expands
-    // the argument in `PASS(NUM)`, `NUM` can arrive before `PASS` has an ID.
-    // First check which argument contains `NUM`. For a call from a macro
-    // definition, follow the expansion locations instead. A function name
-    // can pass through several parameters before the call.
     if (auto parent = argument_at.lookup(loc))
       return parent;
     while (loc.isMacroID()) {
@@ -808,10 +861,12 @@ public:
     std::ostringstream details;
     for (const auto &arg : use.args)
       details << arg.index << '\t' << arg.before << '\t' << arg.after << '\t';
-    // Identify repeated macro uses by position. For example, the two
-    // calls in `#define PAIR B(1) + B(1)` need separate IDs. Use the token
-    // offset because a `-D` option can add earlier expansions and change
-    // the order of the callbacks.
+    // Distinguish repeated uses of one macro. With `#define B(x) x` and
+    // `#define PAIR B(1) + B(1)`, expanding `PAIR` produces two calls to `B`
+    // at the same invocation. Use the token offsets to give the calls
+    // separate IDs. A `-D` option can add earlier expansions and change
+    // the order of the callbacks. A callback counter would give an
+    // unchanged invocation a different ID.
     auto loc = use.range.getBegin();
     for (auto token = loc; token.isMacroID(); token = sm.getImmediateExpansionRange(token).getBegin()) {
       // Measure the offset from the start of the expansion. An unrelated
@@ -837,10 +892,11 @@ public:
     }
   }
 
-  // Expand parameters in the order of use in the macro definition.
-  // For example, define `REVERSE(x,y)` as `(y,x)`. In a call with two
-  // `__COUNTER__` arguments, `y` gets the first value. A request to Clang
-  // for the expanded argument can advance the counter.
+  // Expand arguments in the order of use in the macro definition.
+  // For example, define `#define REVERSE(x, y) (y, x)`. In
+  // `REVERSE(__COUNTER__, __COUNTER__)`, `y` gets the first value.
+  // A request to Clang for the expanded argument can advance the
+  // counter. Expand each argument only once, starting with `y`.
   void expand_arguments(const MacroInfo &mi, MacroArgs &args, size_t slot, uint32_t index) {
     std::vector<bool> expanded(args.getNumMacroArguments());
     auto expand = [&](unsigned a) {
@@ -918,8 +974,8 @@ public:
       auto len = MacroArgs::getArgLength(first);
       auto &operands = token_inputs[index];
       if (stringify || (opt.isInVAOpt() && stringify_optional)) {
-        // Every token in the argument contributes to the string. For
-        // example, define `STR(x)` as `#x`, `TEXT(x)` as `STR(x)` and `N` as `7`.
+        // Every token in the argument contributes to the string. Use
+        // `#define STR(x) #x`, `#define TEXT(x) STR(x)` and `#define N 7`.
         // In `TEXT(1 + N + 2)`, the middle token comes from `N`. In
         // `STR(1 + N + 2)`, the preprocessor copies the name `N` as text.
         // A paste can also add a prefix to the string, as in `L ## #x`.
@@ -951,17 +1007,20 @@ public:
       for (unsigned a = 0; a < Args->getNumMacroArguments(); a++) {
         const Token *first = Args->getUnexpArgument(a);
         unsigned len = MacroArgs::getArgLength(first);
-        // Keep empty arguments in both argument tables. For example, in
-        // `SECOND(, 42)`, argument `0` has no tokens before or after expansion.
-        // Argument `1` contains `42`.
+        // Keep empty arguments in `macro_args_pre` and `macro_args_post`.
+        // For example, define `#define SECOND(a, b) b`. In `SECOND(, 42)`,
+        // argument `0` has no tokens before or after expansion. Argument
+        // `1` contains `42` in both rows.
         pending[slot].args.push_back({a, len ? unexpanded_argument(first, len) : "", ""});
       }
       if (mi)
         expand_arguments(*mi, *const_cast<MacroArgs *>(Args), slot, index);
     }
     // The parent ID depends on the expanded arguments. Once the arguments
-    // are available, assign IDs in callback order so each parent gets an
-    // ID before its children.
+    // are available, assign IDs in callback order. If a parent still has
+    // no ID or a macro location has no known parent, delay the whole
+    // expansion. The child ID depends on the parent ID.
+    // The function `finish_expansions` records the parent before its children.
     if (slot == 0) {
       for (auto &use : pending) {
         if (use.parent ? !expansion_ids[use.parent] : use.range.getBegin().isMacroID())
@@ -973,16 +1032,20 @@ public:
     }
   }
 
-  // Find the macro that supplied the token. For example, let `ID(x)`
-  // expand to `x` and `NUM` expand to `3`. In `ID(NUM)`, the value `3` comes
-  // from `NUM`. In `ID(3)`, the caller supplied `3` directly to `ID`.
+  // Find the invocation that supplied a macro token so a query can
+  // distinguish a replacement token from an argument. With `#define ID(x) x`
+  // and `#define NUM 3`, the value `3` in `ID(NUM)` comes from `NUM`.
+  // Return the invocation ID of `NUM` and set `*argument` to `false` if
+  // the caller requested the flag. In `ID(3)` the caller supplied `3`.
+  // Return the invocation ID of `ID` and set the flag to `true`.
   uint32_t expansion_id(SourceLocation loc, bool *argument = nullptr) const {
     if (!loc.isMacroID())
       return 0;
-    // Choose the more deeply nested invocation. For example, `WRAP(ID(3))`
-    // can pass `3` through `ID` before `WRAP`. If `WRAP(x)` expands to `ID(x)`,
-    // `WRAP(3)` passes `3` through `WRAP` before `ID`. The order of substitution
-    // alone cannot identify the inner invocation.
+    // Choose the more deeply nested invocation. For `#define ID(x) x` and
+    // `#define WRAP(x) x`, `WRAP(ID(3))` passes `3` through `ID` before `WRAP`.
+    // With `#define WRAP(x) ID(x)` instead, `WRAP(3)` passes `3` through `WRAP`
+    // before `ID`. The order of substitution changes. In both examples
+    // `ID` is the inner invocation.
     uint32_t best = 0;
     while (loc.isMacroID()) {
       auto call = sm.getImmediateExpansionRange(loc).getBegin();
@@ -991,9 +1054,10 @@ public:
       if (auto index = expansion_at.lookup(call)) {
         uint32_t id = expansion_ids[index];
         if (!sm.isMacroArgExpansion(loc)) {
-          // An outer macro can copy all tokens of an inner expansion. For
-          // example, let `ADD(x)` expand to `x + 1`. In `DUP(ADD(n))`, the plus sign
-          // still comes from `ADD`. Only `n` is an argument of `ADD`.
+          // An outer macro can copy all tokens of an inner expansion.
+          // For `#define ADD(x) x + 1` and `#define DUP(x) ((x) + (x))`,
+          // both copies of `+` from `ADD(n)` in `DUP(ADD(n))` still belong
+          // to `ADD`. Only `n` is an argument of `ADD`.
           if (argument)
             *argument = false;
           return id;
@@ -1010,9 +1074,9 @@ public:
     return best;
   }
 
-  // Collect the macro inputs of each expression. An expression and
-  // its parent can start at the same token. Wait until each expansion
-  // has an ID so the two expressions can share the result for that token.
+  // Cache the macro inputs for each token. An expression and its
+  // parent can start at the same token. Wait until each expansion has
+  // an ID before the first lookup so both expressions get the full set.
   mutable llvm::DenseMap<SourceLocation, llvm::SmallVector<uint32_t, 2>> inputs_by_token;
 
   // Find the expansions that supplied a string or a token made with
@@ -1050,7 +1114,7 @@ public:
         if (it == token_inputs.end())
           continue;
 
-        // Only two tokens take part in each join. For example, define
+        // Only two tokens take part in each join. For example, use
         // `#define A 1 + 2`, `#define JOIN(a, b) a##b` and
         // `#define CAT(a, b) JOIN(a, b)`. In `CAT(A, 3)`, the last token of
         // `A` joins the first token of the right argument. The result is
@@ -1058,7 +1122,8 @@ public:
         auto begin = sm.getSpellingLoc(token);
         auto end = sm.getSpellingLoc(range.getEnd());
         // A definition can produce several strings or pasted tokens.
-        // Start at the first parameter in the range of this token.
+        // The entries in `operands` follow definition order. Use a binary
+        // search to find the first parameter in the range of this token.
         const auto &operands = it->second;
         auto at =
             std::lower_bound(operands.begin(), operands.end(), begin, [&](const TokenInput &op, SourceLocation pos) {
@@ -1076,10 +1141,10 @@ public:
   }
 
   // Save the order of the expanded tokens before sorting by position.
-  // For example, if `ADD(x)` expands to `x + 1`, the caller supplies `n` in
-  // `ADD(n)` and the definition supplies `+`. If `DUP(x)` uses `x` twice, the
-  // two copies of `n` in `DUP(n)` have one source position but two positions
-  // in the expanded text.
+  // For `#define ADD(x) x + 1`, the caller supplies `n` in `ADD(n)` and
+  // the definition supplies `+`. For `#define DUP(x) ((x) + (x))`, the
+  // two copies of `n` in `DUP(n)` have one source position. Keep their
+  // different indexes in `macro_token_spellings`.
   void emit_macro_spellings() {
     llvm::DenseMap<uint32_t, unsigned> positions;
     for (size_t i = 0; i < macro_tokens.size(); ++i) {
@@ -1093,7 +1158,8 @@ public:
       unsigned line = 0, column = 0;
       // Clang creates a temporary token when a macro joins two tokens or
       // converts an argument to a string. Like a definition from `-D`, the
-      // new token has no single position in a source file.
+      // new token has no single position in a source file. Use `0` for
+      // the file ID, line and column in `macro_token_spellings`.
       if (sm.getFileEntryRefForID(sm.getFileID(written))) {
         llvm::SmallString<256> path(sm.getFilename(written));
         sm.getFileManager().makeAbsolutePath(path);
@@ -1138,8 +1204,9 @@ public:
   }
 
   void finish_expansions() {
-    // Resolve delayed callbacks for macro arguments before recording the
-    // nested expansions. A parent outside the project has no use ID.
+    // Resolve delayed callbacks for macro arguments before recording
+    // the nested expansions. A parent outside the project has ID `0`.
+    // The child then has no row in `macro_parents`.
     llvm::DenseMap<uint32_t, Expansion *> waiting;
     for (auto &use : delayed) {
       if (!use.parent)
@@ -1159,7 +1226,7 @@ public:
     emit_expansion(use);
   }
 
-  // Record a `#undef` directive in the project. Set `macro_id` to the ID
+  // Record a `#undef` directive in the project. Set `def_id` to the ID
   // of the definition that `#undef` removes. Use `0` if the definition is
   // outside the project or does not exist.
   void MacroUndefined(const Token &MacroNameTok, const MacroDefinition &MD, const MacroDirective *Undef) override {
@@ -1175,6 +1242,10 @@ public:
     writer.row(Rel::macro_undefs, undef_id, macro_name(MacroNameTok), def_id);
   }
 
+  // Record the pragma text from the reported position to the first
+  // newline. For a continued directive, `pragmas` has only the first
+  // physical line. An operator such as `_Pragma("once") int v;`
+  // can include the following declaration in the recorded text.
   void PragmaDirective(SourceLocation Loc, PragmaIntroducerKind) override {
     if (skip_location(Loc))
       return;

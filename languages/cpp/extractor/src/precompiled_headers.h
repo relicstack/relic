@@ -17,10 +17,13 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
 
-// Remove options that write compilation database fragments. The Clang
-// driver can write fragments while it plans a syntax check or a PCH build.
+// Remove options that write compilation database fragments. A fragment
+// is one JSON entry for the database. The Clang driver can write entries
+// while planning a syntax check or a precompiled header (PCH) build.
 // Remove the file name as well as the option. For example, removing only
 // `-MJ` from `-MJ entry.json` makes Clang read `entry.json` as another input.
+// Remove the joined form `-MJentry.json` too. When `cl` selects
+// `clang-cl`, check only the options passed through `/clang:` or `-clang:`.
 static void strip_fragments(std::vector<std::string> &args, bool cl) {
   std::vector<const char *> flags;
   std::vector<size_t> positions;
@@ -33,6 +36,7 @@ static void strip_fragments(std::vector<std::string> &args, bool cl) {
   }
   unsigned index, count;
   auto parsed = getDriverOptTable().ParseArgs(flags, index, count, llvm::opt::Visibility(options::ClangOption));
+  // Remove later options first so the earlier positions remain valid.
   for (auto *arg : parsed.filtered_reverse(options::OPT_MJ, options::OPT_gen_cdb_fragment_path)) {
     size_t i = arg->getIndex();
     StringRef flag(flags[i]);
@@ -42,10 +46,13 @@ static void strip_fragments(std::vector<std::string> &args, bool cl) {
   }
 }
 
-// Prepare a copy of the build command for extraction. A configuration
-// file can also contain `-MJ`. Use the LLVM configuration reader to keep
-// the meaning of comments, response files and relative paths.
-// Return `true` if `clang-cl` requests a PCH with `/Yc` and does not specify `/Y-`.
+// Prepare `command` for extraction. The caller supplies a copy because
+// this function changes the argument list. A configuration file can also
+// contain `-MJ`. Use the LLVM configuration reader to keep the meaning of
+// comments, response files and relative paths.
+// The result tells the caller when to disable PCH creation for the
+// syntax check. Return `true` if `clang-cl` requests a PCH with `/Yc`
+// without `/Y-`. The options can change even when the result is `false`.
 static bool prepare_replay(tooling::CompileCommand &command) {
   auto &args = command.CommandLine;
   if (args.empty())
@@ -69,6 +76,8 @@ static bool prepare_replay(tooling::CompileCommand &command) {
     llvm::cl::ExpansionContext expansion(storage, llvm::cl::tokenizeConfigFile);
     llvm::SmallVector<const char *, 16> values;
     if (auto error = expansion.readConfigFile(file.string(), values)) {
+      // Leave the option in place. The driver can search other paths
+      // and report a configuration error if it cannot load the file.
       llvm::consumeError(std::move(error));
       continue;
     }
@@ -91,8 +100,8 @@ static bool prepare_replay(tooling::CompileCommand &command) {
   return create;
 }
 
-// Disable output files for the syntax check. Extraction must preserve
-// the statistics, diagnostics and dependency files from the build.
+// Disable statistics, diagnostics and dependency file output for the
+// syntax check. Extraction must preserve those files from the build.
 static void clear_replay_outputs(CompilerInvocation &invocation) {
   invocation.getFrontendOpts().StatsFile.clear();
   invocation.getDiagnosticOpts().DiagnosticSerializationFile.clear();
@@ -116,6 +125,9 @@ static std::filesystem::path absolute_path(FileManager &files, StringRef name) {
 // `-o` and adds `-fsyntax-only`, so the syntax check has no output path.
 // Check the input of the PCH job too. With `-save-temps`, Clang first
 // preprocesses `common.h`. The PCH then names `common.i` as the input.
+// A match identifies a compatible file at the requested path. An earlier
+// build could have created that file. A `"build"` row identifies a
+// compatible command but cannot establish which command wrote the file.
 static void record_header_output(const tooling::CompileCommand &command, const std::string &path,
                                  std::shared_ptr<PCHContainerOperations> pch, FactWriter &writer) {
   llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> fs(llvm::vfs::createPhysicalFileSystem());
@@ -176,11 +188,13 @@ static void record_header_output(const tooling::CompileCommand &command, const s
   }
 }
 
+// Record each precompiled header that Clang loaded, including earlier
+// headers in a chain. A missing or incompatible file after `-include-pch`
+// can stop setup before Clang parses the main file. `FactAction` records
+// loads before parsing so a later syntax error cannot hide a load.
+// Pass `false` for a load. The value `true` identifies a header build.
+// If setup fails before Clang loads the file, the file has no `"load"` row.
 static void record_header_loads(CompilerInstance &ci, FactWriter &writer) {
-  // Record each precompiled header that Clang loaded, including earlier
-  // headers in a chain. A missing or incompatible file after `-include-pch`
-  // can stop setup before Clang parses the main file. Pass `false` for
-  // a load. The value `true` identifies a header build.
   if (auto reader = ci.getASTReader()) {
     auto &files = ci.getFileManager();
     for (const auto &module : reader->getModuleManager())

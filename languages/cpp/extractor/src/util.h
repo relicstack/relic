@@ -1,6 +1,7 @@
 // These functions classify Clang nodes and prepare source text for
 // the `.facts` files. The functions do not read or change the state of
-// `FactWriter` or `FactVisitor`. See `fact_visitor.h` for the AST traversal.
+// `FactWriter` or `FactVisitor`. See `fact_visitor.h` for the traversal
+// of the abstract syntax tree (AST).
 #pragma once
 
 #include "clang/AST/Decl.h"
@@ -20,12 +21,15 @@
 
 using namespace clang;
 
-// `ProjectRoot` limits extraction to declarations in the project directory.
+// `ProjectRoot` limits which declarations and preprocessor events Relic records.
 extern llvm::cl::opt<std::string> ProjectRoot;
 
 // Classify a variable by scope. For example, a `static` variable inside
 // a function keeps its value between calls. The name still has block
-// scope, so Relic records `Local` in `variables`.
+// scope, so Relic records `"Local"` in `variables`. A block declaration
+// such as `extern int x;` also gives `"Local"`, even when the object
+// has external linkage. A `static` data member of a C++ class has no
+// local scope. Relic records `"Global"` for that member.
 inline const char *var_kind(const VarDecl *vd) {
   if (isa<ParmVarDecl>(vd))
     return "Parameter";
@@ -34,10 +38,11 @@ inline const char *var_kind(const VarDecl *vd) {
   return "Global";
 }
 
-// Return `static`, `extern` or `register` when the declaration specifies
-// one of these storage classes. Return an empty string for other
-// values, including `auto`, or when the declaration omits the storage
-// class. Clang records `thread_local` separately.
+// Select the storage class for `decl_specifiers` and `decl_site_specifiers`.
+// Use `static`, `extern` or `register` when the declaration specifies one
+// of these classes. An empty string tells the caller to omit the row
+// for other values, including `auto`, or for an omitted storage class.
+// Clang records `thread_local` separately.
 inline const char *storage_spec(StorageClass sc) {
   switch (sc) {
   case SC_Static:
@@ -52,8 +57,8 @@ inline const char *storage_spec(StorageClass sc) {
 }
 
 // Classify each declaration separately. For example, at file scope in C,
-// `extern int x;` declares `x`. The declaration `int x;` is tentative.
-// The declaration `int x = 1;` defines `x` and supplies an initial value.
+// `extern int x;` gives `"declaration"` and `int x;` gives `"tentative"`.
+// The declaration `int x = 1;` supplies a value and gives `"definition"`.
 inline const char *var_def_kind(const VarDecl *vd) {
   switch (vd->isThisDeclarationADefinition()) {
   case VarDecl::Definition:
@@ -65,8 +70,11 @@ inline const char *var_def_kind(const VarDecl *vd) {
   }
 }
 
-// Classify a call for the `calls` relation. Clang identifies method calls
-// and overloaded operator calls separately from ordinary function calls.
+// Classify a direct call for `calls` so a query can find method and
+// operator calls separately. For example, use the C++ declarations
+// `struct S { void run(); int operator+(int); }; S s; void f();`.
+// In a function body, `s.run()` gives `"Method"`, `s + 1` gives `"Operator"`
+// and `f()` gives `"Function"`.
 inline const char *call_kind(const CallExpr *ce) {
   if (isa<CXXMemberCallExpr>(ce))
     return "Method";
@@ -76,7 +84,9 @@ inline const char *call_kind(const CallExpr *ce) {
 }
 
 // Replace tabs and line breaks with spaces. A source excerpt must fit
-// in one field of a tab-separated fact file.
+// in one field of a tab-separated fact file. For command arguments,
+// `FactWriter` uses its private function `fact_text` so the reader can
+// recover the original tabs and line breaks.
 inline std::string flatten_ws(llvm::StringRef raw) {
   std::string out;
   out.reserve(raw.size());
@@ -86,8 +96,8 @@ inline std::string flatten_ws(llvm::StringRef raw) {
 }
 
 // Use the opening characters to classify a comment. Check documentation
-// markers (`///`, `//!`, `/**` and `/*!`) first. Otherwise, `//` starts a line
-// comment and `/*` starts a block comment.
+// markers (`///`, `//!`, `/**` and `/*!`) first. Even `/**/` and `////`
+// give `"doc"`. Otherwise, `//` gives `"line"` and `/*` gives `"block"`.
 inline const char *comment_kind(llvm::StringRef t) {
   if (t.starts_with("///") || t.starts_with("//!") || t.starts_with("/**") || t.starts_with("/*!"))
     return "doc";
@@ -199,9 +209,10 @@ inline const char *binop_kind(BinaryOperatorKind op) {
 }
 
 // Check the operand types before classifying pointer arithmetic.
-// For pointers `p` and `q` and an integer `i`, `p + i` and `i + p` give `PointerAdd`.
-// The expression `p - i` gives `PointerSub`. The difference `p - q` gives
-// `PointerDiff`. For other cases, use the operator code.
+// For pointers `p` and `q` and an integer `i`, `p + i` and `i + p` give
+// `"PointerAdd"`. The expression `p - i` gives `"PointerSub"`. The difference
+// `p - q` gives `"PointerDiff"`. Use the operator code for other cases.
+// For example, `p += i` gives `"AddAssign"`.
 inline const char *binop_kind(const BinaryOperator *bo) {
   BinaryOperatorKind op = bo->getOpcode();
   bool lhs_ptr = bo->getLHS()->getType()->isPointerType();
@@ -215,7 +226,8 @@ inline const char *binop_kind(const BinaryOperator *bo) {
 
 // Use the unary operator code to select the kind in `exprs`. For example,
 // Clang uses `UnaryOperator` for both `*p` and `&x`. A query needs different
-// kinds for a pointer dereference and the address of an object.
+// kinds for a pointer dereference (`"Deref"`) and the address of an
+// object (`"AddrOf"`).
 inline const char *unop_kind(UnaryOperatorKind op) {
   switch (op) {
   case UO_PostInc:
@@ -250,9 +262,11 @@ inline const char *unop_kind(UnaryOperatorKind op) {
   return "UnaryOperator";
 }
 
-// Record the value category of an expression. An lvalue identifies an
-// object or function. An xvalue identifies an object whose resources
-// can be reused. A prvalue computes a value or initializes an object.
+// Classify an expression for `expr_types`. For example, after `int x = 1;`
+// in C++, `x` is an lvalue. An lvalue identifies an object or function.
+// The xvalue `static_cast<int &&>(x)` identifies an object whose resources
+// another object can reuse. The prvalue `x + 1` computes a value. A prvalue
+// can also initialize an object.
 inline const char *value_cat(const Expr *e) {
   if (e->isLValue())
     return "lvalue";
@@ -261,6 +275,8 @@ inline const char *value_cat(const Expr *e) {
   return "prvalue";
 }
 
+// Classify the outer form of `qt` for `derived_types`. For example,
+// the link from `int *` to `int` has kind `"Pointer"`.
 inline const char *type_kind(QualType qt) {
   // Check the original type node before asking about the underlying type.
   // For example, `typedef int *Ptr;` defines a name for a pointer. A test
@@ -285,7 +301,7 @@ inline const char *type_kind(QualType qt) {
   if (isa<UnaryTransformType>(qt.getTypePtr()))
     return "UnaryTransform";
 
-  // Classify the underlying type after the checks for named types.
+  // Classify the underlying type after the checks for the original form.
   if (qt->isPointerType())
     return "Pointer";
   if (qt->isReferenceType())
@@ -315,6 +331,8 @@ inline const char *type_kind(QualType qt) {
   return qt->getTypeClassName();
 }
 
+// Classify integer types for `builtin_types`. Use `"None"` when neither
+// integer category applies, as for `float`.
 inline const char *type_sign(QualType qt) {
   if (qt->isSignedIntegerType())
     return "Signed";
@@ -325,7 +343,8 @@ inline const char *type_sign(QualType qt) {
 
 // Use the Clang built-in type kind to distinguish types with the same
 // size and sign. For example, `int` and `long` can have the same size.
-// Use `Other` for types outside the list, including some OpenCL and SVE types.
+// All unlisted types share `"Other"`, including some OpenCL and SVE types.
+// Use the type name when a query must distinguish those types.
 inline const char *builtin_kind(const BuiltinType *bt) {
   switch (bt->getKind()) {
   case BuiltinType::Void:
@@ -387,8 +406,8 @@ inline const char *builtin_kind(const BuiltinType *bt) {
   }
 }
 
-// Return the tag name in the form Relic uses for type kinds. For example,
-// convert `struct` to `Struct`. The other names include `Union`, `Class` and `Enum`.
+// Classify a tag declaration for `user_types`. For example, convert
+// `struct` to `Struct`. The other names include `Union`, `Class` and `Enum`.
 // Return an empty string for a type without a tag declaration.
 inline std::string decl_kind(QualType qt) {
   const TagDecl *td = qt->getAsTagDecl();
@@ -400,10 +419,12 @@ inline std::string decl_kind(QualType qt) {
   return kind;
 }
 
-// Check whether a source location belongs to `ProjectRoot`. Compare complete
-// path components so `/src` does not include `/src2`. Allow nodes without a
-// file, such as the translation unit and compiler built-ins. The visitor
-// must be able to reach project declarations below those nodes.
+// Check whether a source location belongs to `ProjectRoot`. An empty
+// `ProjectRoot` accepts all paths. Use the filename that Clang reports
+// after `#line`. Compare complete path components so `/src` excludes `/src2`.
+// Allow nodes without a valid presumed location, such as the translation
+// unit. The visitor must reach project declarations below those nodes.
+// The preprocessor checks built-in files separately.
 inline bool in_project(SourceLocation loc, SourceManager &sm) {
   if (ProjectRoot.empty())
     return true;

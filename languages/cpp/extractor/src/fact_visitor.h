@@ -1,6 +1,6 @@
-// `FactVisitor` reads the Clang abstract syntax tree for one translation
-// unit. The visitor sends facts about declarations, statements and
-// expressions to `FactWriter`.
+// `FactVisitor` reads the Clang abstract syntax tree (AST) for one
+// translation unit. The visitor sends facts about declarations,
+// statements and expressions to `FactWriter`.
 #pragma once
 
 #include "fact_writer.h"
@@ -39,10 +39,16 @@ class FactVisitor : public RecursiveASTVisitor<FactVisitor> {
 public:
   FactVisitor(ASTContext &ctx, FactWriter &writer, PPTracer &tracer) : ctx(ctx), tracer(tracer), writer(writer) {}
 
-  // Find the declaration that contains each type definition before the
-  // main visit. For example, Clang can put a `struct` and the `typedef` that
-  // defines the `struct` at the same level in the AST. Clang can visit the
-  // `struct` first. A callback parameter can have the same ordering problem.
+  // Index declarations before the main visit so the visitor can find
+  // the scope of a type even if Clang visits the type first. For example,
+  // in `typedef struct S { int n; } T;`, Clang can put `S` and the `typedef`
+  // at the same level in the AST. Record `"Typedef"` as the scope of `S`
+  // so queries can distinguish this tag from a separate file declaration.
+  // Also record the enclosing function for tags in callback parameters.
+  //
+  // The index also tracks tags in the declaration list to prevent a
+  // second visit. It collects linker symbols and the positions needed
+  // to match each attribute to the function that declares it.
   class DeclarationIndex : public DynamicRecursiveASTVisitor {
     SourceManager &sm;
 
@@ -55,9 +61,14 @@ public:
     std::vector<const NamedDecl *> symbols;
 
     // Determine which function has an attribute when several functions
-    // share a declaration. For example, in `void a(void) ATTR, b(void) ATTR`,
-    // both ranges start at `void`. An attribute before `void` applies to both
-    // functions. Each trailing `ATTR` applies only to the preceding function.
+    // share a declaration. Clang can store `noreturn` only in the function
+    // type. To find the written attribute, compare the token positions.
+    // For example, define `#define ATTR __attribute__((noreturn))`.
+    // In `void a(void) ATTR, b(void) ATTR;`, both ranges start at `void`.
+    // After both visits, `first` points to `a` and `last` to `b`. The entry
+    // in `preceding` for `b` points to `a`. An attribute before `void` applies
+    // to both functions. Each trailing `ATTR` applies only to the preceding
+    // function.
     struct Declarators {
       SourceLocation first, last;
     };
@@ -95,6 +106,7 @@ public:
         // Follow the parameters that the function declares. For example,
         // in `typedef int (*Get)(int n); Get f(void); Get g(void);`,
         // `n` belongs to the callback. Neither `f` nor `g` declares `n`.
+        // A tag in the parameter list of `Get` also belongs to the callback.
         if (auto *fn = dyn_cast_or_null<FunctionDecl>(param->getDeclContext()))
           parameter_function = fn;
       } else if (isa<TagDecl>(decl))
@@ -108,13 +120,15 @@ public:
     bool VisitTypeLoc(TypeLoc loc) override {
       // Check expressions inside the type too. For example, the array bound
       // in `typedef int A[sizeof(struct T { int n; })];` defines `struct T`.
+      // The recursive visit reaches `T` while the owner is still the alias.
+      // This gives `T` the scope `"Typedef"` in `type_decl_scopes`.
       if (owner)
         if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned()) {
           scopes[tag.getDecl()] = owner;
           // A callback parameter can declare a tag. For example, in
           // `void f(void (*cb)(struct S *));`, Clang can put the declaration
           // of `S` at file scope in the AST. Save the link to `f` while
-          // we visit its parameter list. A use of an existing tag does
+          // visiting its parameter list. A use of an existing tag does
           // not change the function that declared the tag.
           if (parameter_function)
             tag_functions[tag.getDecl()] = parameter_function;
@@ -129,9 +143,11 @@ public:
 
   void extract(TranslationUnitDecl *unit) {
     decl_index.TraverseDecl(unit);
-    // Record linker names for each target before `reuse_decl` can skip a
-    // shared header. For example, Linux and Darwin can use the same header
-    // but give a function different linker names.
+    // Record linker names for C before `reuse_decl` can skip a shared
+    // header. Linux and Darwin can use the same header but give a
+    // function different linker names. This pass records `linker_symbols`
+    // for C commands only. C++ declarations still take part in the main
+    // visit.
     if (!ctx.getLangOpts().CPlusPlus) {
       ASTNameGenerator names(ctx);
       llvm::SmallPtrSet<const NamedDecl *, 32> seen;
@@ -156,7 +172,7 @@ public:
     if (!d)
       return RecursiveASTVisitor::TraverseDecl(d);
 
-    // Skip declarations outside `ProjectRoot`, including system headers.
+    // Skip declarations outside `ProjectRoot`, including external system headers.
     if (!in_project(d->getLocation(), ctx.getSourceManager()))
       return true;
 
@@ -195,19 +211,20 @@ public:
     // control-flow graph.
     emit_cfg(fd);
 
-    // Save the IDs of a declaration and its children together. A later
-    // compilation that reuses the declaration also needs the child IDs.
-    //
-    // A type inside an expression can contain another declaration. In
-    // `sizeof(struct S { int member; })`, the expression defines
-    // `struct S` and its field `member`. In `sizeof(int (*)(long))`, the parameter type
-    // `long` belongs to the function pointer type. Keep the link from
-    // `sizeof` to `long` when visiting the parameter.
+    // Keep the owner of a type operand when visiting a parameter of
+    // a function type. Other declarations can introduce their own operands.
+    // In `sizeof(struct S { int member; })`, the expression defines
+    // `struct S` and its field `member`. The field type has no link to
+    // `sizeof` in `expr_type_uses`. In `sizeof(int (*)(long))`, the parameter
+    // type `long` belongs to the function pointer type. Retain the link
+    // from `sizeof` to `long` when visiting the parameter.
     auto previous_operand = type_operand;
     if (!isa<ParmVarDecl>(d))
       type_operand = {};
-    // A variable initializer can declare another variable. Save the
-    // outer declaration so a nested `auto` cannot replace its owner.
+    // A variable initializer can declare another variable. For example,
+    // in `auto x = ({ auto y = 1; y; });` inside a GNU C++ function, the
+    // second `auto` belongs to `y`. Save the link for `x` before visiting `y`.
+    // Otherwise, `var_decl_autos` could link `x` to the second `auto`.
     auto previous_auto = inferred_variable;
     inferred_variable = {};
     bool r = RecursiveASTVisitor::TraverseDecl(d);
@@ -215,6 +232,8 @@ public:
     current_block = previous_block;
     type_operand = previous_operand;
 
+    // Save the IDs of a declaration and its children together. A later
+    // compilation that reuses the declaration also needs the child IDs.
     if (!key.empty())
       writer.finish_decl(key, start);
     name_scope = previous_scope;
@@ -243,7 +262,7 @@ public:
     // A function prototype can appear inside another function.
     // In `void f(void) { void g(int a[sizeof __func__]); }`, the name
     // `__func__` still refers to the array that contains `"f"`. The
-    // bound of `a` is two, including the final null byte. Change
+    // bound of `a` is two, including the final NUL byte. Change
     // the owner of `__func__` only when a function body starts.
     auto previous_scope = name_scope;
     // A lambda capture belongs to the enclosing function. For example,
@@ -292,8 +311,9 @@ public:
       writer.row(Rel::builtin_functions, func_id);
       // The type of a built-in call can depend on the argument. For example,
       // `__builtin_elementwise_abs` can return `int` or `long` in the same file.
-      // Clang uses `void` as a temporary result type. Use `expr_types` for each
-      // call and omit the incorrect `void` result from the function record.
+      // Clang can use `void` as a placeholder. For implicit built-ins with
+      // custom type checks, record the function in `functions` and omit the
+      // result from `func_ret`. Use `expr_types` for the type of each call.
       if (fd->isImplicit() && ctx.BuiltinInfo.hasCustomTypechecking(builtin))
         return;
     }
@@ -301,14 +321,21 @@ public:
       writer.row(Rel::func_ret, func_id, ret);
   }
 
-  // Find the names that an OpenMP variant introduces. Clang can add
-  // both a base function and a built-in declaration at the same name.
-  // For example, a variant of `abs` can introduce both declarations
-  // without a call to `abs`. Exclude both from the first-use check.
+  // Check whether Clang created `fn` as the base of an OpenMP variant.
+  // A variant is an implementation for a specific execution environment.
+  // For example, a host variant can define `abs` between these directives.
+  //
+  //   `#pragma omp begin declare variant match(device={kind(host)})`
+  //   `int abs(int x) { return x < 0 ? -x : x; }`
+  //   `#pragma omp end declare variant`
+  //
+  // Clang can create a base function and a built-in declaration at the
+  // name `abs`. Neither declaration comes from a call. Exclude both from
+  // the check for an implicit declaration at the first use.
   static bool is_variant_base(const FunctionDecl *fn) {
     // A variant can also apply to a function that a previous call
     // declared. Only a base that Clang creates for the variant starts
-    // at the same token as the variant. Keep an earlier call.
+    // at the same token as the variant. Preserve an earlier call.
     for (auto *attr : fn->specific_attrs<OMPDeclareVariantAttr>())
       if (auto *expr = attr->getVariantFuncRef())
         if (auto *ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts()))
@@ -320,15 +347,20 @@ public:
   // Find implicit function declarations even when Clang removes the
   // expression that introduced the function.
   //
-  // For example, a C90 program can use `sizeof(later())` to specify
-  // the size of a vector before it declares `later`. Clang calculates
-  // the size and can omit the call from the syntax tree. Check the
-  // declarations directly so a query can still find the first use.
+  // For example, this C90 declaration uses the GNU `vector_size` attribute
+  // to set the vector size before the program declares `later`.
+  //
+  //   `typedef int V __attribute__((vector_size(sizeof(later()))));`
+  //
+  // Clang calculates the size and can omit the call from the syntax
+  // tree. Check the declarations directly so a query can still find
+  // the name `later` at its first use.
   void emit_implicit_functions(TranslationUnitDecl *unit) {
     // A vector size can contain a statement expression with a prototype.
-    // Clang can remove the expression after it calculates the size. The
+    // Clang can remove the expression after calculating the size. The
     // enclosing function still lists the prototype among its declarations.
-    // Collect the written names before checking for implicit declarations.
+    // Save the positions of written names and OpenMP variant bases in
+    // `written` so the first-use check can exclude those positions.
     llvm::DenseSet<SourceLocation> written;
     llvm::SmallVector<const DeclContext *, 32> pending{unit};
     while (!pending.empty()) {
@@ -341,10 +373,10 @@ public:
       }
     }
 
-    // Clang keeps file-scope declarations in `unit`. It also keeps a
-    // separate list of names with external linkage that a function
-    // introduces in its body. Check both lists. A later definition
-    // can refer back to the first declaration in the second list.
+    // Clang keeps file-scope declarations in `unit`. The external C
+    // context lists names with external linkage that a function introduces
+    // in its body. A later definition can refer back to the declaration
+    // in that body. Check both lists to find the first declaration.
     for (auto *decl : unit->decls())
       if (auto *fn = dyn_cast<FunctionDecl>(decl); fn && fn->isImplicit())
         emit_implicit_site(fn, written);
@@ -377,16 +409,18 @@ public:
       return;
 
     // Clang can supply a declaration for `printf` when the program
-    // omits `<stdio.h>`. Keep functions that normally need a header.
-    // An intrinsic such as `__builtin_abs` needs no declaration.
+    // omits `<stdio.h>`. Record the implicit declaration in that case.
+    // An intrinsic such as `__builtin_abs` needs no declaration. Omit
+    // the implicit declaration row for that intrinsic.
     auto builtin = fn->getBuiltinID();
     if (builtin && !ctx.BuiltinInfo.isPredefinedLibFunction(builtin) &&
         !ctx.BuiltinInfo.isHeaderDependentFunction(builtin))
       return;
 
     // For `void free(void *);`, Clang can also create a built-in
-    // declaration at the name `free`. Keep only the written prototype.
+    // declaration at the name `free`. Record only the written prototype.
     // Check the position because an overload can have a different ID.
+    // Clang allows overloads in C with `__attribute__((overloadable))`.
     if (written.contains(name))
       return;
 
@@ -416,16 +450,20 @@ public:
     writer.finish_decl(key, start);
   }
 
-  // Find the declaration that specifies `noreturn`. A definition can inherit
-  // `noreturn` from a prototype. Include `noreturn` in the function summary,
-  // but mark only the prototype if the definition omits the attribute.
+  // Check whether the current declaration specifies `noreturn` itself.
+  // A definition can inherit `noreturn` from a prototype. The caller
+  // records `noreturn` in `decl_specifiers` for the function. If only
+  // the prototype specifies the attribute, only the prototype gets
+  // the `noreturn` row in `decl_site_specifiers`.
   static bool written_noreturn(const FunctionDecl *fn) {
     for (auto *attr : fn->attrs())
       if (isa<C11NoReturnAttr, CXX11NoReturnAttr, NoReturnAttr>(attr) && !attr->isInherited() && !attr->isImplicit())
         return true;
-    // A GNU attribute can change the function type. For example, if `die`
-    // has `noreturn`, `typeof(die) stop` can inherit the attribute. Check the
-    // signature at `stop` before reporting an explicit `noreturn` on `stop`.
+    // A GNU attribute can change the function type. For example,
+    // after `void die(void) __attribute__((noreturn));`, the declaration
+    // `typeof(die) stop;` can inherit the attribute. Check the signature
+    // at `stop`. The inherited attribute gives no `noreturn` row for
+    // `stop` in `decl_site_specifiers`.
     if (auto *info = fn->getTypeSourceInfo()) {
       if (auto signature = info->getTypeLoc().getAsAdjusted<FunctionTypeLoc>())
         return signature.getTypePtr()->getNoReturnAttr();
@@ -433,9 +471,11 @@ public:
     return false;
   }
 
-  // The GNU `noreturn` attribute sets a flag on the function type. Check
-  // the position of `noreturn` in the expanded text too. Exclude attributes
-  // on callback parameters and on declarations inside the function body.
+  // Record the `attributes` row and location of each GNU `noreturn`
+  // that applies to `fn`. Clang can keep only a flag on the function
+  // type. Check the position of `noreturn` in the expanded text. Exclude
+  // attributes on callback parameters and on declarations inside the
+  // function body.
   void emit_noreturn(uint32_t function, FunctionDecl *fn) {
     auto *info = fn->getTypeSourceInfo();
     if (!info)
@@ -452,8 +492,12 @@ public:
     if (begin.isInvalid() || end.isInvalid())
       return;
     // A function can return a pointer to a second function. For example,
-    // in `void (*f(int))(Callback cb)`, `f` takes an `int`. The returned function
-    // takes `cb`. Exclude attributes inside both parameter lists when checking `f`.
+    // after `typedef int (*Callback)(void);`, `void (*f(int))(Callback cb);`
+    // declares `f` with an `int` parameter. The returned pointer names a
+    // function that takes `cb`. Exclude attributes in both parameter lists
+    // when checking `f`. For example, define `#define STOP __attribute__((noreturn))`.
+    // In `STOP void (*factory(int a))(void (*cb)(void) STOP);`, only the
+    // first `STOP` applies to `factory`.
     auto in_parameters = [&](SourceLocation loc) {
       for (TypeLoc t = signature; t; t = t.getNextTypeLoc()) {
         if (auto function = t.getAs<FunctionTypeLoc>()) {
@@ -468,19 +512,30 @@ public:
     auto first = decl_index.groups.lookup(begin).first;
     auto previous = decl_index.preceding.lookup(fn);
     // In an old-style C definition, the parameter declarations follow the
-    // closing parenthesis. Exclude their attributes from the function.
+    // closing parenthesis. With `#define STOP __attribute__((noreturn))`,
+    // consider `void f(cb) void (*cb)(void) STOP; { cb(); }`. The attribute
+    // belongs to the callback. Exclude it when checking `f`.
     if (!fn->hasWrittenPrototype() && fn->getNumParams() && fn->doesThisDeclarationHaveABody())
       for (auto *param : fn->parameters())
         if (param->getBeginLoc().isValid() && sm.isBeforeInTranslationUnit(param->getBeginLoc(), end))
           end = param->getBeginLoc();
     if (end.isInvalid())
       return;
+    // For a bracketed attribute, `following` identifies the first token
+    // after the list. A leading attribute can end just before the first
+    // token of the declaration. Include it when `following` equals `begin`.
     for (auto [loc, following, comma, brace] : tracer.noreturn_sites()) {
       // A return type can define a `struct`. A function pointer field inside
-      // the braces can have its own `noreturn` attribute. Exclude the field
-      // when checking the function that returns the `struct`.
+      // the braces can have its own `noreturn` attribute. For example, with
+      // `#define STOP __attribute__((noreturn))`, the declaration
+      // `struct S { void (*cb)(void) STOP; } *h(void) STOP;` has two attributes.
+      // Only the second one belongs to `h`. Exclude the field attribute.
       if (brace.isValid() && sm.isBeforeInTranslationUnit(begin, brace))
         continue;
+      // In `void a(void) ATTR, b(void) ATTR;` with `#define ATTR __attribute__((noreturn))`,
+      // the first `ATTR` lies between `a` and the comma. Exclude an attribute
+      // in that position when checking `b`. An attribute before the first
+      // function name can apply to both functions.
       if (previous.isValid() && first.isValid() && sm.isBeforeInTranslationUnit(first, loc) &&
           (comma.isInvalid() || !sm.isBeforeInTranslationUnit(previous, comma)))
         continue;
@@ -498,7 +553,8 @@ public:
 
   // Keep a summary for the entity and a record for each declaration.
   // For example, `extern int x;` and `int x = 1;` declare the same variable.
-  // Only the first declaration specifies `extern`.
+  // Use `decl_specifiers` to find `extern` on the shared variable ID.
+  // Only the first declaration has `extern` in `decl_site_specifiers`.
   void emit_specifier(uint32_t entity, uint32_t site, const char *spec) {
     writer.row(Rel::decl_specifiers, entity, spec);
     writer.row(Rel::decl_site_specifiers, site, spec);
@@ -524,7 +580,7 @@ public:
     return emit_type(type);
   }
 
-  // Keep the type names from the declaration, including aliases. Use the
+  // Print the return type with the aliases from the declaration. Use the
   // language mode of the command so C23 prints `bool`. Omit the file path
   // that Clang can add to the name of an anonymous record.
   std::string return_spelling(QualType result) const {
@@ -570,8 +626,9 @@ public:
     if (auto *info = fd->getTypeSourceInfo())
       type_operands(node_id(fd), info->getTypeLoc());
 
-    // Record the position, type and location of each parameter. Start
-    // the parameter index at zero.
+    // Record each parameter's type, location and position so a query
+    // can match the parameter to an argument. Both `func_params` and
+    // `call_args` count positions from zero.
     unsigned pos = 0;
     for (ParmVarDecl *param : fd->parameters()) {
       uint32_t param_id = usr_id(param);
@@ -584,7 +641,9 @@ public:
       // A prototype and a definition can use different parameter names.
       // For example, `void f(int x);` followed by `void f(int y) {}` gives
       // `x` and `y` the same parameter ID. Keep each name on its own declaration.
-      // A `typedef` can supply a parameter without a name at the function declaration.
+      // A `typedef` can supply an implicit parameter without a name at the
+      // function declaration. Keep the `func_params` row for that parameter
+      // and omit the `param_decls` row.
       auto tid = emit_type(param->getType());
       if (!param->isImplicit()) {
         uint32_t site = node_id(param);
@@ -592,8 +651,8 @@ public:
         emit_location(site, param);
         emit_decl_name(site, param);
         // A prototype can declare `int a[4]` and the definition can use
-        // `int *a`. Both declarations share a parameter ID. Use the site
-        // ID to keep the array type on the prototype.
+        // `int *a`. Both declarations share a parameter ID. Use the
+        // parameter declaration ID to keep the array type on the prototype.
         writer.row(Rel::param_decl_types, site, tid, declared_type(param, tid));
         if (auto *info = param->getTypeSourceInfo())
           if (auto *alias = written_alias(info->getTypeLoc()))
@@ -609,9 +668,10 @@ public:
 
       emit_written_type(param_id, param->getType());
       // Read the array bound from each declaration. For example, in
-      // `void copy(int n, int a[static n])`, `getType()` gives `int *` for `a`.
-      // Only the brackets show the minimum bound `n`. The definition can
-      // specify a different bound or use a pointer.
+      // `void copy(int n, int a[static n]);`, `getType()` gives `int *` for `a`.
+      // Only the brackets show the minimum bound `n`. A definition can use
+      // another bound or a pointer. Use `param_array_bounds` to keep each
+      // written array bound with the declaration that supplies it.
       if (auto *info = param->getTypeSourceInfo(); info && !param->isImplicit()) {
         // A parameter has no declaration statement. In a function
         // definition, visit the conversions for each written bound here.
@@ -640,7 +700,8 @@ public:
     emit_decl_name(decl_id, fd);
     // Use the return type from each declaration. For example, after
     // `int (*f(void))[4];`, the function type for `int (*f(void))[];`
-    // inherits the bound `4`. The second declaration has no bound.
+    // inherits the bound `4`. The second declaration has no written bound.
+    // Record `int (*)[]` for that declaration.
     auto result = fd->getDeclaredReturnType();
     auto type = result->isUndeducedType() ? fd->getReturnType() : result;
     writer.row(Rel::func_decl_returns, decl_id, emit_type(type), return_spelling(result));
@@ -648,9 +709,11 @@ public:
       writer.row(Rel::return_aliases, decl_id, emit_alias(alias));
     if (auto *alias = function_alias(fd))
       writer.row(Rel::func_decl_typedefs, decl_id, emit_alias(alias));
-    // In C17, a later declaration can inherit a prototype. For example,
-    // after `int f(void);` the declaration `int f();` keeps the prototype.
-    // The empty parentheses alone do not specify a parameter count.
+    // Classify the prototype on each declaration. In C17, `int f(void);`
+    // gives `"written"`. A later `int f();` keeps that prototype and gives
+    // `"inherited"`. Alone, `int f();` specifies no parameter count and gives
+    // `"none"`. For an implicit declaration, `emit_implicit_site` also uses
+    // `"inherited"` for a prototype that the compiler supplies.
     writer.row(Rel::func_prototypes, decl_id,
                fd->hasWrittenPrototype()     ? "written"
                : fd->hasInheritedPrototype() ? "inherited"
@@ -678,8 +741,8 @@ public:
     auto tid = emit_type(vrd->getType());
     emit_written_type(id, vrd->getType());
 
-    // Link a variable-length array to the expression that supplies the
-    // bound at run time. For example, in `int v[n]`, `vla_sizes` links `v` to `n`.
+    // Link a variable-length array to its run-time bound. For example,
+    // in `void f(int n) { int v[n]; }`, `vla_sizes` links `v` to the use of `n`.
     if (const VariableArrayType *vla = ctx.getAsVariableArrayType(vrd->getType()))
       if (Expr *se = vla->getSizeExpr()) {
         // Visit the implicit read of `n` as well as the reference to `n`.
@@ -721,15 +784,18 @@ public:
     if (vrd->getType().isVolatileQualified())
       emit_specifier(id, decl_id, "volatile");
 
-    // Link the variable to the initializer expression. For example,
-    // in `int x = 5`, `var_inits` links `x` to the literal `5`.
+    // Link a variable to its initializer. In `int x = 5;`, `var_inits`
+    // links `x` to the literal `5`.
     if (vrd->hasInit()) {
       Expr *root = vrd->getInit();
       if (auto *list = dyn_cast<InitListExpr>(root); list && list->getSyntacticForm())
         root = list->getSyntacticForm();
-      // A range loop can give a variable an implicit initializer. For example,
-      // in `for (int x : values)`, Clang visits `values` and skips the initializer
-      // of `x`. Omit the link because `exprs` has no row for the initializer.
+      // A range loop can give a variable an implicit initializer. For
+      // example, in `int values[] = {1}; for (int x : values) {}` inside a
+      // function, Clang visits `values` and skips the initializer of `x`.
+      // Omit the `expr_owners` link because `exprs` has no row for that
+      // initializer. The ID in `var_inits` still identifies the implicit
+      // initializer. A join to `exprs` on that ID has no match.
       if (!vrd->isCXXForRangeDecl())
         expression_owner(decl_id, root, "Initializer");
       Expr *init = vrd->getInit()->IgnoreImpCasts();
@@ -748,9 +814,11 @@ public:
     uint32_t stmt_id = node_id(ds);
     int index = 0;
     for (Decl *d : ds->decls()) {
-      // Two local `extern` declarations can refer to one variable. Keep the
-      // declaration in each statement as well as the common variable ID.
-      // Only variable declarations belong in `decl_stmt_vars`.
+      // Two local `extern` declarations can refer to one variable. Use
+      // `decl_stmt_vars` for the shared variable ID and `decl_stmt_decls`
+      // for the declaration in each statement. Only variables have rows
+      // in `decl_stmt_vars`. Both indexes count every declaration in the
+      // statement, including declarations without a variable row.
       if (auto *vd = dyn_cast<VarDecl>(d)) {
         uint32_t var_id = usr_id(vd);
         if (var_id)
@@ -773,9 +841,11 @@ public:
     return true;
   }
 
-  // Record where the author wrote the declaration. In C, a tag inside
-  // a `struct` can also be visible outside the `struct`. Use the lexical
-  // context to identify the enclosing declaration.
+  // Classify the lexical scope for `type_decl_scopes`. In C, a tag
+  // inside a `struct` can also be visible outside the `struct`. Use the
+  // enclosing declaration to record where the author wrote the tag.
+  // Use `"Other"` for a context outside the record, function, method
+  // and file categories.
   static const char *type_scope(const Decl *decl) {
     auto *scope = decl->getLexicalDeclContext();
     if (scope->isRecord())
@@ -834,9 +904,11 @@ public:
         writer.row(Rel::type_decl_functions, site, id);
   }
 
-  // Check the original declaration. A later reference can also set the
-  // standalone flag. In `struct A { int n; } a; struct A const;`, the
-  // declaration of `A` is still part of the declaration of `a`.
+  // Check whether a tag stands alone, as in `struct A { int n; };`.
+  // A later reference can make `isFreeStanding()` true. In
+  // `struct A { int n; } a; struct A const;`, the definition of `A`
+  // remains part of the declaration of `a`. Check the original
+  // declaration before choosing the value for `tag_decl_forms`.
   static bool standalone_tag(const TagDecl *decl) {
     if (!decl->isFreeStanding())
       return false;
@@ -849,8 +921,9 @@ public:
     // `struct Outer { const struct Inner { int n; }; };`.
     // The compiler adds an unnamed field that starts at `const`.
     // Compare the position of `Inner` in the field type with the
-    // position of the declaration. A later use of `Inner` has a
-    // different position even when it refers to the same definition.
+    // position of the declaration. A match gives `"Standalone"` in
+    // `tag_decl_forms`. A later use of `Inner` has a different position
+    // even if the use refers to the same definition.
     auto *record = dyn_cast<RecordDecl>(decl);
     if (!record)
       return false;
@@ -895,9 +968,11 @@ public:
     return rd->isCompleteDefinition() && !rd->isDependentType() && has_tag_site(rd);
   }
 
-  // Check alignment on the record, the field and the type alias. For
-  // example, `alignas(N) int x;` can move `x` even though `int` has a
-  // known size. Clang needs a value for the template argument `N`.
+  // Check whether alignment on `decl` depends on a template argument.
+  // The caller checks the record, each field and its type aliases.
+  // In `template<int N> struct S { char c; alignas(N) int x; };`, the
+  // alignment can move `x` even though `int` has a known size. Clang
+  // needs a value for `N` before it can determine the offset of `x`.
   static bool needs_alignment(const Decl *decl) {
     for (const auto *attr : decl->specific_attrs<AlignedAttr>())
       if (attr->isAlignmentDependent())
@@ -936,8 +1011,9 @@ public:
       return needs_alignment(decl) || base.isNull() || base->isDependentType();
     }
     // A pointer to a member can depend on the inheritance model on
-    // Microsoft targets. The Itanium ABI fixes the size for each kind
-    // of member pointer, even before the class definition is complete.
+    // Microsoft targets. The Itanium application binary interface fixes
+    // the size for each kind of member pointer, even before the class
+    // definition is complete.
     if (type->isMemberPointerType())
       return !ctx.getTargetInfo().getCXXABI().isItaniumFamily();
     return !type->isPointerType() && !type->isReferenceType();
@@ -954,8 +1030,14 @@ public:
     rd = rd->getDefinition();
     if (!rd || rd->isInvalidDecl())
       return true;
-    // A nested record can refer back to a record under examination.
-    // Keep the result unknown until all fields have a known size.
+    // A template can refer to its own type through a nested record.
+    // For example, Clang accepts this template before instantiation.
+    //
+    //   `template<class T> struct A { struct B { A a; } b; };`
+    //
+    // To find the size of `A`, the visitor checks `B`, then `A` again.
+    // Set `pending_layouts` to `true` for `A` before checking `B`. The
+    // second visit then treats the layout as unknown and stops the cycle.
     auto [it, first] = pending_layouts.try_emplace(rd, true);
     if (!first)
       return it->second;
@@ -994,7 +1076,7 @@ public:
     emit_attributes(record_tid, rd);
     emit_comment_binding(record_tid, rd);
 
-    // Keep the declaration of a template even when its size is unknown.
+    // Record the declaration of a template even when its size is unknown.
     // Wait for a complete layout before asking Clang for field offsets.
     if (needs_template_layout(rd)) {
       // In `template<class T> struct S { T item; int n; };`, the size
@@ -1012,8 +1094,9 @@ public:
     }
 
     // Two commands can give the same record type different layouts.
-    // Keep the measurements and field IDs on the definition so a query
-    // can choose the layout for one command through `compilation_nodes`.
+    // Keep the measurements and field IDs on the definition. Join its
+    // declaration ID to `compilation_nodes(compilation_id, node_id)` on
+    // `node_id` to select the layout for one command.
     auto site = has_record_layout(rd) ? node_id(rd) : 0;
     if (site) {
       writer.row(Rel::record_layouts, site, ctx.getTypeSizeInChars(rt).getQuantity(),
@@ -1035,7 +1118,12 @@ public:
       if (field->isImplicit())
         writer.row(Rel::generated_nodes, fid, "Field");
 
-      // For a bit-field such as `unsigned flag : 1`, record the width in bits.
+      // For `unsigned flag : 1;`, both `bits` and `declared_bits` in
+      // `bit_fields` have the value `1`. Use the declared width in bits for
+      // both columns, even when a C++ bit-field includes padding. For
+      // example, on a target with eight-bit bytes, `unsigned char n : 10;`
+      // has two padding bits. Both columns give `10`. Neither column gives
+      // the number of bits available for the value alone.
       if (field->isBitField()) {
         expression_owner(fid, field->getBitWidth(), "Width");
         unsigned width = field->getBitWidthValue();
@@ -1043,8 +1131,9 @@ public:
       }
 
       // Clang measures the offset from the start of the record in bits.
-      // For example, in `struct S { int x; char y; }`, `y` starts at bit 32
+      // For example, in `struct S { int x; char y; };`, `y` starts at bit 32
       // if `x` occupies four 8-bit bytes and no padding precedes `y`.
+      // The row in `fields` has byte offset `4` and bit offset `0`.
       uint64_t bit_offset = ctx.getFieldOffset(field);
 
       // Link each field to the enclosing record. Keep the type, location,
@@ -1097,9 +1186,10 @@ public:
   }
 
   // Check whether a `typedef` supplies the complete function signature.
-  // For example, if `Handler` names a function type, `Handler run;` declares
-  // a function. In `Count run(int)`, `Count` names only the return type.
-  // Stop the search at the function signature.
+  // For example, after `typedef int Handler(int); typedef int Count;`,
+  // `Handler run;` declares a function. In `Count run(int);`, `Count` names
+  // only the return type. Stop at the signature so only `Handler` gives
+  // a `func_decl_typedefs` row.
   const TypedefNameDecl *function_alias(const FunctionDecl *fd) {
     auto *info = fd->getTypeSourceInfo();
     if (!info)
@@ -1108,11 +1198,12 @@ public:
     if (auto alias = loc.getAsAdjusted<TypedefTypeLoc>())
       return alias.getTypePtr()->getDecl();
 
-    // An attribute can hide a function `typedef` in the AST. For example, in
-    // `Task stop __attribute__((noreturn))`, Clang can replace `Task` with a
-    // function type at the same position. Accept only one file-scope name
-    // with a matching signature. A lookup outside a block cannot tell
-    // whether a local declaration hides another name.
+    // An attribute can hide a function `typedef` in the AST. For example,
+    // after `typedef void Task(void);`, Clang can replace `Task` in
+    // `Task stop __attribute__((noreturn));` with a function type at the
+    // same position. Accept only a file-scope name with a matching
+    // signature. A lookup outside a block cannot tell whether a local
+    // declaration hides another name.
     auto signature = loc.getAsAdjusted<FunctionTypeLoc>();
     if (ctx.getLangOpts().CPlusPlus || !fd->getLexicalDeclContext()->isTranslationUnit() || !signature ||
         signature.getBeginLoc().isInvalid() || signature.getBeginLoc() != signature.getEndLoc())
@@ -1122,8 +1213,9 @@ public:
     if (Lexer::getRawToken(sm.getSpellingLoc(signature.getBeginLoc()), token, sm, ctx.getLangOpts()) ||
         !token.is(tok::raw_identifier))
       return nullptr;
-    // Compare the signature in the source before adding calling attributes.
-    // The function can inherit a prototype from an earlier declaration.
+    // A function can inherit a prototype from an earlier declaration.
+    // Compare return and parameter types and the variadic flag to find
+    // the alias. Ignore calling attributes added to the function.
     const auto *fn = signature.getTypePtr();
     auto *name = &ctx.Idents.get(token.getRawIdentifier());
     for (auto *decl : ctx.getTranslationUnitDecl()->lookup(name)) {
@@ -1181,9 +1273,9 @@ public:
         type = block->getPointeeType();
       else if (auto *named = dyn_cast<TypeOfType>(type))
         // The compiler removes qualifiers from the operand of
-        // `typeof_unqual`. In `typedef const int CI; typeof_unqual(CI) n;`,
-        // the type of `n` is `int`. Read the operand before the conversion
-        // so the query can find the name `CI`.
+        // `typeof_unqual`. In `typedef const int CI; typeof_unqual(CI) get(void);`,
+        // the return type is `int`. Read the operand before the conversion
+        // so `return_aliases` links the declaration of `get` to `CI`.
         type = named->getUnmodifiedType();
       else if (auto *atomic = dyn_cast<AtomicType>(type))
         type = atomic->getValueType();
@@ -1193,10 +1285,10 @@ public:
         type = attr->getModifiedType();
       else {
         // Check which kind of name the operand contains. For example,
-        // consider `typedef int Count; Count x; typeof(x) y; typeof(Count) z;`.
-        // The operand in the declaration of `z` names `Count`. The operand
-        // in the declaration of `y` names only `x`. Following `x` would
-        // incorrectly add a use of `Count` to the declaration of `y`.
+        // declare `typedef int Count; Count x;` and then declare the functions
+        // `typeof(x) f(void);` and `typeof(Count) g(void);`. The operand in
+        // `g` names `Count`. The operand in `f` names only `x`. Only `g` has a
+        // link to `Count` in `return_aliases`.
         if (isa<TypeOfExprType, AutoType, DecltypeType>(type))
           break;
         auto inner = type.getSingleStepDesugaredType(ctx);
@@ -1208,10 +1300,10 @@ public:
     return nullptr;
   }
 
-  // Find the first type alias in the declaration. A function pointer
+  // Find the first type alias of a parameter. A function pointer
   // can also name an alias in its parameter list. For example, consider
   // `typedef int Base; typedef Base Count; typedef int Other;` and
-  // `Count (*cb)(Other);`. Follow the pointer to the return type.
+  // `void f(Count (*cb)(Other));`. Follow the pointer to the return type.
   // Stop at `Count` to keep the name in the source. The name `Other`
   // belongs to the parameter. The name `Base` belongs to the definition
   // of `Count`.
@@ -1222,7 +1314,7 @@ public:
     return nullptr;
   }
 
-  // Keep the immediate base of each `typedef`. For example, the following
+  // Find the alias that a `typedef` names directly. For example, these
   // declarations use the name `Count` in two different ways.
   //
   //   `typedef int Count;`
@@ -1230,13 +1322,15 @@ public:
   //   `typedef Count *P;`
   //
   // `Size` has the immediate base `Count` even though both names mean `int`.
-  // The immediate base of `P` is a pointer. In project code, record each
-  // use of `Count` separately.
+  // The immediate base of `P` is a pointer. Only `Size` links directly to
+  // `Count` here. The type visitor records both uses of `Count` separately.
   static const TypedefNameDecl *base_alias(const TypedefNameDecl *decl) {
     QualType base = decl->getUnderlyingType();
-    // Ignore parentheses around a `typedef` name. For example, the base
-    // of `typedef Count (Size);` is `Count`. Stop at a pointer, array or
-    // `typeof` operator because each can change the type.
+    // Ignore parentheses around the name being declared. For example,
+    // after `typedef int Count;`, the base of `typedef Count (Size);` is
+    // `Count`. Follow attributes, type tags and macro qualifiers to the
+    // alias they wrap. Stop at a pointer, array or `typeof` operator
+    // because each can change the type.
     while (!base.isNull()) {
       if (auto *alias = dyn_cast<TypedefType>(base))
         return alias->getDecl();
@@ -1263,12 +1357,16 @@ public:
     auto *base = base_alias(decl);
     uint32_t parent = base ? alias_id(base) : 0;
     std::string site = source_site(decl->getLocation()) + macro_position(decl->getLocation());
-    // A macro can declare two typedefs at one invocation. The location
-    // of the invocation alone cannot distinguish the typedefs.
+    // One macro invocation can declare two aliases. For example, with
+    // `#define TYPES typedef int A; typedef int B;`, both declarations
+    // point to `TYPES`. Keep the positions inside the expansion to
+    // distinguish the declarations.
     auto &sm = ctx.getSourceManager();
     // The `##` operator creates a name in a temporary buffer. Earlier uses
-    // of `##` can change the offset. Include the position of the `typedef`
-    // token in the source to distinguish the declarations.
+    // of `##` can change the offset. For example, define
+    // `#define NAME(x) Count##x`. The declarations `typedef int NAME(A);`
+    // and `typedef int NAME(B);` introduce `CountA` and `CountB`. Use the
+    // position of each `typedef` in the source to distinguish the declarations.
     for (auto loc : {decl->getBeginLoc(), decl->getLocation()}) {
       while (loc.isMacroID()) {
         auto spelling = sm.getSpellingLoc(loc);
@@ -1283,9 +1381,9 @@ public:
     return id;
   }
 
-  // A project declaration can use a `typedef` from a system header.
-  // Keep the chain of aliases. Do not add a project declaration for
-  // a name that occurs only in a system header.
+  // Record the chain of aliases that a declaration uses. A project
+  // declaration can use a `typedef` from a system header. Record the
+  // alias without adding a project declaration for the external name.
   uint32_t emit_alias(const TypedefNameDecl *decl) {
     auto id = alias_id(decl);
     if (emitted_aliases.insert(id).second) {
@@ -1350,7 +1448,7 @@ public:
   // Record each occurrence of a type in the source. Two declarations
   // can use the same type at different positions.
   bool VisitTypeLoc(TypeLoc tl) {
-    // Record the type before linking the occurrence to the type ID.
+    // Record the type first so a query can join `type_uses` to `types`.
     QualType qt = tl.getType();
     emit_type(qt);
 
@@ -1380,9 +1478,9 @@ public:
     if (auto type = tl.getAs<TypedefTypeLoc>())
       writer.row(Rel::typedef_uses, mention_id, emit_alias(type.getTypePtr()->getDecl()));
 
-    // Keep the operand of `typeof` at each use. For example, `typeof(x)` and
-    // `typeof(y)` can both give `int`. The operand tells a query which variable
-    // the author used.
+    // Keep the operand of `typeof` at each use. For example, after
+    // `int x, y;`, `typeof(x)` and `typeof(y)` both give `int`. The operand
+    // tells a query which variable the author used.
     if (auto type = tl.getAs<TypeOfExprTypeLoc>()) {
       if (auto *operand = type.getUnderlyingExpr()) {
         // Keep a `_Generic` expression inside `typeof`. `IgnoreParens` would also
@@ -1410,13 +1508,15 @@ public:
     return true;
   }
 
-  // Identify the macro that supplies the operation. For example, in
-  // `INC(1) + INC(2)`, the first token comes from `INC`. The caller wrote
-  // the plus sign, so neither invocation supplies the addition.
+  // Identify the macro that supplies the operation. For example, with
+  // `#define INC(x) ((x) + 1)`, the first token of `INC(1) + INC(2)` comes
+  // from `INC`. The caller wrote the middle plus sign. The outer addition
+  // has no row in `macro_generated_by`.
   uint32_t generating_macro(const Stmt *stmt) const {
-    // An implicit conversion has no operator in the source. For example,
-    // if `ADD(a,b)` expands to `a + b`, a conversion of `ADD(ONE, 2)` to `long`
-    // applies to the sum. Use `ADD` as the source of the conversion.
+    // An implicit conversion has no operator in the source. With
+    // `#define ADD(a, b) a + b` and `#define ONE 1`, consider the initializer
+    // in `long n = ADD(ONE, 2);`. The first token comes from `ONE`. The
+    // conversion to `long` applies to the sum. Use `ADD` as its source.
     if (auto *cast = dyn_cast<ImplicitCastExpr>(stmt))
       return generating_macro(cast->getSubExpr());
     if (auto *constant = dyn_cast<ConstantExpr>(stmt))
@@ -1440,7 +1540,8 @@ public:
   // A macro can combine two arguments to make a new expression.
   // In that case, the caller did not write the expression in either argument.
   //
-  // For example, the `ADD` macro adds two values.
+  // For example, use the following macro in a function with
+  // parameters `int x` and `int y`.
   //
   //   `#define ADD(a, b) a + b`
   //   `int total = ADD(x, y);`
@@ -1489,7 +1590,8 @@ public:
   // Record the position of an expression or a field name inside a macro argument.
   // A query can then distinguish two calls in the same argument.
   //
-  // For example, `CHECK` passes the result of a test to `sink`.
+  // For example, declare `int f(int); void sink(int);` and use `CHECK`
+  // inside a function with parameters `int x` and `int y`.
   //
   //   `#define CHECK(test) sink(test)`
   //   `CHECK(f(x) || f(y));`
@@ -1505,14 +1607,16 @@ public:
       return;
 
     // A macro can pass its argument to another macro. For example,
-    // `#define FORWARD(x) CHECK(x)` passes `x` to `CHECK`. Continue past
-    // `CHECK` to find the argument that the caller supplied to `FORWARD`.
+    // use `#define FORWARD(x) CHECK(x)` and `#define CHECK(test) sink(test)`.
+    // In `FORWARD(1)`, continue past `CHECK` to find the argument `1` that
+    // the caller supplied to `FORWARD`.
     for (auto next = argument_spelling(range); next.isValid(); next = argument_spelling(range))
       range = next;
 
-    // A macro name can represent a complete expansion. For example,
-    // if `LIMIT` expands to `20`, the source text in `CHECK(n == LIMIT)` is
-    // `n == LIMIT`. Clang cannot give a separate range for part of `LIMIT`.
+    // A macro name can represent a complete expansion. With `#define LIMIT 20`
+    // and `#define CHECK(test) sink(test)`, the caller wrote `n == LIMIT` in
+    // `CHECK(n == LIMIT)`. The literal `20` gets the range of `LIMIT`. Clang
+    // cannot give a separate range for part of that expansion.
     auto &lang = ctx.getLangOpts();
     auto written = Lexer::makeFileCharRange(CharSourceRange::getTokenRange(range), sm, lang);
 
@@ -1526,8 +1630,10 @@ public:
     ::emit_location(writer, sm, lang, id, written, Rel::macro_arg_locations);
   }
 
-  // Include tokens from the type as well as the first and last tokens
-  // of the expression. In `sizeof(T)` and `(T)x`, `T` has no child expression.
+  // Pass each macro use ID to `record` so the caller can link the macro
+  // to the expression in `expr_macro_tokens`. Include type tokens as well
+  // as the first and last tokens. With `#define T int`, neither `sizeof(T)`
+  // nor `(T)x` has a child expression for `T`.
   template <typename Record> void macro_tokens(const Expr *expr, Record record) const {
     auto add = [&](SourceLocation loc) {
       if (auto use = tracer.expansion_id(loc))
@@ -1579,9 +1685,11 @@ public:
       written_types(expr, type);
   }
 
-  // An expression can refer to several types. For a `_Generic` expression,
-  // check the type of each alternative, including the alternatives that
-  // the compiler did not select.
+  // Visit the written types in order. `TraverseTypeLoc` uses each callback
+  // position for `expr_type_uses`. For `_Generic`, visit a controlling type
+  // first if present. Then visit each alternative in source order, even
+  // when the compiler selected another alternative. A `default` alternative
+  // has no type but still takes a position.
   template <typename Visit> static void written_types(const Expr *expr, Visit type) {
     if (auto *op = dyn_cast<UnaryExprOrTypeTraitExpr>(expr)) {
       if (op->isArgumentType())
@@ -1617,8 +1725,8 @@ public:
     auto chosen = expr->isResultDependent() ? 0 : node_id(expr->getResultExpr());
     writer.row(Rel::generic_selections, id, control ? node_id(control) : 0, emit_type(type), chosen);
 
-    // Keep the source order even if default comes before a typed alternative.
-    // The default alternative has no type, so `emit_type` gives an ID of `0`.
+    // Keep the source order even if `default` comes before a typed alternative.
+    // The `default` alternative has no type, so `emit_type` gives an ID of `0`.
     unsigned index = 0;
     for (auto arm : expr->associations())
       writer.row(Rel::generic_associations, id, index++, emit_type(arm.getType()), node_id(arm.getAssociationExpr()),
@@ -1642,9 +1750,10 @@ public:
       return true;
     }
 
-    // Record which type `sizeof` measures. The result type of `sizeof(int)`
-    // and `sizeof x` is `size_t`. If `x` is an array, `sizeof x` measures the
-    // whole array. An ordinary expression can convert `x` to a pointer.
+    // Record which type `sizeof` measures. After `int x[4];`, both
+    // `sizeof(int)` and `sizeof x` have result type `size_t`. An ordinary
+    // expression can convert `x` to a pointer. For `sizeof x`,
+    // `type_trait_operands` keeps the whole array type `int[4]`.
     auto operand = expr->isArgumentType() ? 0 : node_id(expr->getArgumentExpr());
     writer.row(Rel::type_trait_operands, node_id(expr), op, emit_type(expr->getTypeOfArgument()), operand);
     return true;
@@ -1653,9 +1762,10 @@ public:
   bool VisitStmt(Stmt *s) {
     if (auto use = generating_macro(s))
       writer.row(Rel::macro_generated_by, node_id(s), use);
-    // Record the immediate macro name at the start of the node in
-    // `macro_generated`. The first token can come from a different macro
-    // than the operation that `macro_generated_by` identifies.
+    // Record the macro name at the start of the node in `macro_generated`.
+    // For example, with `#define INC(x) ((x) + 1)`, `INC` supplies the first
+    // token of `INC(1) + INC(2)`. The caller supplies the outer plus sign.
+    // That addition has a `macro_generated` row and no `macro_generated_by` row.
     if (s->getBeginLoc().isMacroID()) {
       llvm::StringRef mname = Lexer::getImmediateMacroName(s->getBeginLoc(), ctx.getSourceManager(), ctx.getLangOpts());
       if (!mname.empty())
@@ -1676,19 +1786,21 @@ public:
       // without depending on their positions.
       emit_stmt_roles(s, stmt_id, enc_func());
 
-      // Link each jump to its destination. A `break` exits the nearest loop
-      // or `switch`. A `continue` targets the nearest loop. A `goto` targets the
-      // statement with the specified label.
+      // Link a jump to its target. A `break` exits the nearest loop or
+      // `switch`. A `continue` targets the nearest loop. A direct `goto`
+      // targets the `LabelStmt` itself. A computed jump such as `goto *p;`
+      // has no fixed label and gives no `jump` row.
       emit_jumpinfo(s, stmt_id, enc_func());
 
-      // Link the statement to each child. A child can be a statement or an
-      // expression, such as the condition of an `if` statement. The visitor
-      // records the child's text and location separately with the same ID.
+      // Link the statement to each child. A child can be a statement or
+      // an expression, such as the condition of an `if` statement. Use the
+      // child ID for the location and, for expressions, the available text.
       //
-      // Keep the index of each child even when the source omits a clause.
-      // For example, `for (;;)` omits three clauses. Each empty position
-      // advances the index without adding a row. A `return` without a value
-      // also has an empty position.
+      // Count every child position that Clang supplies. In `for (;;) {}`,
+      // Clang reserves positions for the initializer, condition variable,
+      // condition and increment. All four are empty. The body has index
+      // `4` in `stmt_child`. A bare `return;` has no children. Use `stmt_role`
+      // to find the body without depending on the index.
       uint32_t index = 0;
       for (Stmt *child : s->children()) {
         if (child)
@@ -1714,7 +1826,10 @@ public:
     uint32_t expr_id = node_id(expr);
     // A cast can include an implicit conversion. For example, in `(double)x`,
     // Clang can add a conversion to read `x`. Mark the read as implicit.
-    // Keep the cast to `double` as an explicit operation.
+    // Record the cast to `double` as an explicit operation.
+    // A `"Constant"` node wraps an expression that Clang checks as a
+    // constant. A `"Reuse"` node reuses a value without another evaluation.
+    // A `"Value"` node initializes an object without a written value.
     if (isa<ImplicitCastExpr>(expr))
       writer.row(Rel::generated_nodes, expr_id, "Conversion");
     else if (isa<ConstantExpr>(expr))
@@ -1724,21 +1839,30 @@ public:
     else if (isa<ImplicitValueInitExpr>(expr))
       writer.row(Rel::generated_nodes, expr_id, "Value");
     else if (auto *literal = dyn_cast<CompoundLiteralExpr>(expr); literal && literal->getLParenLoc().isInvalid()) {
-      // Clang can insert `(U){p}` when a function accepts a transparent `union`
-      // and the caller supplies `p`. Check for the opening parenthesis in the
-      // source to distinguish a compound literal that the caller wrote.
+      // A transparent `union` lets a caller pass a member value directly.
+      // Clang can insert a compound literal for that argument.
+      // For example, use the following declarations.
+      //
+      //   `typedef union { int *p; void *q; } U __attribute__((transparent_union));`
+      //   `void take(U);`
+      //
+      // For `int *p;`, a call to `take(p)` can supply `(U){p}`. Check for the
+      // opening parenthesis in the source to distinguish a literal written
+      // by the caller from the one Clang supplied.
       writer.row(Rel::generated_nodes, expr_id, "Literal");
       if (auto *list = dyn_cast<InitListExpr>(literal->getInitializer()))
         writer.row(Rel::generated_nodes, node_id(list), "Initializer");
     }
-    // In `return __func__`, the source contains an identifier. Clang
+    // In `return __func__;`, the source contains an identifier. Clang
     // supplies the string for the function name.
     if (auto *predefined = dyn_cast<PredefinedExpr>(expr))
       if (auto *value = predefined->getFunctionName()) {
         writer.row(Rel::generated_nodes, node_id(value), "Literal");
         // Two uses of `__func__` in one body refer to the same array.
-        // Keep a separate ID for each identifier and body. For example,
-        // `__PRETTY_FUNCTION__` can include the parameter types too.
+        // Assign an array ID to each combination of body and identifier
+        // name. In the C++ function `int f(int n) { return n; }`, adding a
+        // use of `__func__` gives `"f"`. A use of `__PRETTY_FUNCTION__` can
+        // include the parameter type. Keep those two arrays separate.
         if (name_scope.body) {
           if (auto *fn = dyn_cast<FunctionDecl>(name_scope.body))
             emit_function(name_scope.function, fn);
@@ -1764,9 +1888,10 @@ public:
     emit_const_value(expr_id, expr);
 
     // A GNU conditional can omit the middle operand. For example,
-    // `next() ?: 7` calls `next` only once. The test and the true branch use
-    // the same result. Link the placeholder to the result, including any
-    // promotions. A second child link would suggest a second evaluation.
+    // after `int next(void);`, `next() ?: 7` calls `next` only once. The
+    // test and the true branch use the same result. Link the placeholder
+    // to the result, including any promotions. A second child link
+    // would suggest a second evaluation.
     if (auto *conditional = dyn_cast<BinaryConditionalOperator>(expr))
       writer.row(Rel::expr_reuse, node_id(conditional->getOpaqueValue()), node_id(conditional->getCommon()));
 
@@ -1844,7 +1969,8 @@ public:
 
   bool VisitCallExpr(CallExpr *ce) {
     // Use the enclosing function as the caller. Use `0` outside a function
-    // or when Clang supplies no unique symbol reference (USR) for the caller.
+    // or when Clang cannot supply a Unified Symbol Resolution (USR) string
+    // to identify the caller.
     uint32_t caller_id = enc_func();
     FunctionDecl *callee = ce->getDirectCallee();
     uint32_t callee_id = 0;
@@ -1886,7 +2012,7 @@ public:
 
   bool VisitDeclRefExpr(DeclRefExpr *dre) {
     // Use the declaration to identify an `enum` constant. For example,
-    // in `enum E { V = 1, ALIAS = V }`, both names have value `1`. Link a use
+    // in `enum E { V = 1, ALIAS = V };`, both names have value `1`. Link a use
     // of `ALIAS` to `ALIAS`. Do not count the use as a variable read.
     if (auto *constant = dyn_cast<EnumConstantDecl>(dre->getDecl())) {
       emit_enum_reference(dre, constant);
@@ -1955,10 +2081,13 @@ public:
 
   // Locate the name within a declaration. For example, in `int x, y;`, the range
   // of the second declaration starts at `int`. Its name starts at `y`.
-  // An unnamed parameter or an anonymous tag has no identifier.
+  // An unnamed parameter or an anonymous tag has no identifier and
+  // therefore no row in `decl_names`.
   void emit_decl_name(uint32_t site, const NamedDecl *decl) {
     if (!decl->getDeclName() || decl->isImplicit() || decl->getLocation().isInvalid())
       return;
+    // A lambda has no written name for its generated call operator.
+    // Omit that method from `decl_names`.
     if (auto *method = dyn_cast<CXXMethodDecl>(decl); method && method->getParent()->isLambda())
       return;
     // A C++ function name can contain several tokens. For example,
@@ -2000,9 +2129,10 @@ public:
   void emit_name_location(uint32_t id, SourceRange source, Rel relation, const std::string &name) {
     auto &sm = ctx.getSourceManager();
     // A macro can assemble a name from separate arguments. For example,
-    // `#define DTOR(name, mark) mark name` makes `DTOR(S, ~)` declare
-    // `~S`. The tokens occur in reverse order in the call. Use the
-    // whole invocation unless one argument supplies the complete name.
+    // with `#define DTOR(name, mark) mark name`, the declaration
+    // `struct S { DTOR(S, ~)(); };` names the destructor `~S`. The tokens
+    // occur in reverse order in the call. Use the whole invocation
+    // unless one argument supplies the complete name.
     for (auto part = argument_spelling(source); part.isValid(); part = argument_spelling(source))
       source = part;
     auto loc = source.getBegin();
@@ -2022,8 +2152,10 @@ public:
 
   bool VisitMemberExpr(MemberExpr *me) {
     ValueDecl *vd = me->getMemberDecl();
-    // A member access such as `w->n` can pass through an unnamed `union`.
-    // Only the access to the unnamed field is implicit. The caller wrote `n`.
+    // A member access can pass through an unnamed `union`. For example,
+    // after `struct W { union { int n; }; } *w;`, the expression `w->n`
+    // names `n` directly. Mark only the access to the unnamed field
+    // as implicit.
     if (auto *field = dyn_cast<FieldDecl>(vd); field && field->isImplicit() && !field->getIdentifier())
       writer.row(Rel::generated_nodes, node_id(me), "Member");
     // C++ permits two ways to refer to the same `enum` constant. For example,
@@ -2069,7 +2201,8 @@ public:
         continue;
       }
       // A template can refer to a field before Clang knows its declaration.
-      // Reserve the position of that name for the steps that follow.
+      // Reserve a step in `offset_steps` for the unresolved name. Only
+      // resolved fields count toward the position in `offset_fields`.
       if (part.getKind() == OffsetOfNode::Identifier) {
         ++step;
         continue;
@@ -2098,11 +2231,13 @@ public:
   }
 
   bool VisitArraySubscriptExpr(ArraySubscriptExpr *ase) {
-    // Find the variable that supplies the base of a subscript. For example,
-    // in `((char *)p)[i]`, the cast changes the size of each step but `p`
-    // still supplies the base. Keep the cast in `expr_child`. Follow only
-    // conversions between arrays or pointers. An integer address does not
-    // identify an array variable.
+    // Find the variable that supplies the base of a subscript. For
+    // `int *p; int i;`, the cast in `((char *)p)[i]` changes the size of
+    // each step. Keep the cast in `expr_child` and use `p` as the base.
+    // Follow only conversions between arrays or pointers. An integer
+    // address does not identify an array variable. For
+    // `struct S { int items[3]; } s;`, `s.items[i]` has no `subscript_refs`
+    // row because the base is a member access.
     Expr *array = ase->getBase()->IgnoreParenImpCasts();
     while (auto *cast = dyn_cast<ExplicitCastExpr>(array)) {
       auto source = cast->getSubExpr()->getType();
@@ -2121,7 +2256,8 @@ public:
     }
 
     // Use `const_values(index_id, value, _)` to find a constant index.
-    // For a variable index, join `index_id` to `exprs` and `decl_refs_var`.
+    // For a direct variable reference, join `index_id` to `exprs` and
+    // `decl_refs_var`. Other indexes can require a walk through `expr_child`.
     uint32_t index_id = node_id(ase->getIdx()->IgnoreImpCasts());
     // Link the complete subscript expression to the base and index.
     uint32_t ase_id = emit_location_by_node_id(ase);
@@ -2130,9 +2266,10 @@ public:
     return true;
   }
 
-  // Link a read to the operation that needs the value. In `(*p)++`,
-  // one conversion reads `p` to find the object. The increment reads
-  // the old value of `*p` before it writes the new value.
+  // Link a read to the operation that needs the value. For `int *p;`,
+  // the conversion in `(*p)++` reads `p` to find the object. Record
+  // `"Load"` for that conversion. The increment reads the old value
+  // of `*p` before writing the new value. Record `"Update"` for that read.
   void emit_value_read(Expr *operation, Expr *object, const char *kind) {
     // Remove only the parentheses around the object. For example,
     // in `int x = 0, v = 1; int n = _Generic(x, int: v);` inside a function,
@@ -2201,6 +2338,10 @@ public:
     return true;
   }
 
+  // Record a C-style cast and its operand so a query can separate a
+  // written conversion from a load. In `(char)big` with `long big;`,
+  // the `is_implicit` column of `casts` gives `0` for the written cast
+  // and `1` for the read of `big`.
   bool VisitCStyleCastExpr(CStyleCastExpr *cast) {
     uint32_t cast_id = node_id(cast);
     uint32_t operand = node_id(cast->getSubExpr());
@@ -2210,9 +2351,10 @@ public:
     return true;
   }
 
-  // Record conversions that Clang adds. For example, if `i` has type `int`,
-  // `long n = i` converts `i` to `long`. In `f(arr)`, Clang can convert the
-  // array arr to a pointer.
+  // Record implicit conversions for `casts` so a query can find operations
+  // that have no written operator. For example, after `int i = 1;` inside
+  // a function, `long n = i;` converts `i` to `long`. With `void f(int *);`
+  // and `int arr[2];`, `f(arr)` converts the array `arr` to a pointer.
   bool VisitImplicitCastExpr(ImplicitCastExpr *cast) {
     if (cast->getCastKind() == CK_LValueToRValue)
       emit_value_read(cast, cast->getSubExpr(), "Load");
@@ -2221,8 +2363,9 @@ public:
   }
 
   // Link each initializer to the field or element that receives the value.
-  // For example, `int arr[3] = {5, 6, 7}` uses positions. The declaration
-  // `struct S s = {.x = 1, .y = 2}` selects the fields by name.
+  // For example, `int arr[3] = {5, 6, 7};` uses positions. After
+  // `struct S { int x, y; };`, the declaration `struct S s = {.x = 1, .y = 2};`
+  // selects the fields by name.
   bool VisitInitListExpr(InitListExpr *ile) {
     // Use the list in the source. In `{.a = 1, .a = 2}`, the second value
     // replaces the first, but a query must still find both entries.
@@ -2234,8 +2377,8 @@ public:
       return true;
 
     // Check the element type before assigning a string to an array.
-    // In `char s[] = {"abc"}`, the string initializes the entire array.
-    // In `char *s[] = {"abc"}`, the string supplies one pointer element.
+    // In `char s[] = {"abc"};`, the string initializes the entire array.
+    // In `char *s[] = {"abc"};`, the string supplies one pointer element.
     if (type->isArrayType() && ile->isStringLiteralInit())
       return true;
 
@@ -2253,17 +2396,19 @@ public:
       if (!entry || isa<ImplicitValueInitExpr>(entry))
         continue;
       if (auto *de = dyn_cast<DesignatedInitExpr>(entry)) {
-        // Start each new field selection at the opening brace of the source
-        // list. For example, `.tail` selects a field of the outer `struct`.
+        // Return to the outermost list for each new field selection.
+        // For example, `.tail` selects the field of the outer `struct` even
+        // if the preceding initializer supplied a field of `obj`.
         lists.erase(lists.begin() + 1, lists.end());
         uint32_t shared_value = 0;
         emit_designators(lists, de, 0, shared_value, true);
         continue;
       }
 
-      // Assign values without a field name or index in order. Examples
-      // include `struct S s = {1, 2}` and `int arr[3] = {5, 6}`. One `#embed`
-      // expression can supply several consecutive values.
+      // Assign values without a field name or index in order. For
+      // `struct S { int x, y; };`, `struct S s = {1, 2};` sets `x` then `y`.
+      // In `int arr[3] = {5, 6};` the values go to elements `0` and `1`.
+      // One `#embed` expression can supply several consecutive values.
       auto *embed = dyn_cast<EmbedExpr>(entry->IgnoreImpCasts());
       size_t count = embed ? embed->getDataElementCount() : 1;
       for (size_t i = 0; i < count; ++i) {
@@ -2276,7 +2421,7 @@ public:
   }
 
 private:
-  // Keep the source position separate from the destination index.
+  // Track the source position of an initializer and the index it sets.
   // For example, in `{[2] = 9, 8}`, the value `8` has position `1` in the
   // list but goes to array element `3`.
   struct InitCursor {
@@ -2311,9 +2456,11 @@ private:
     QualType target_type() const { return record ? field->getType() : element; }
   };
 
-  // Braces can enclose one value. In `int x = {5}`, the value initializes
-  // `x`. In `char buf[] = {"abc"}`, the string initializes the entire array.
-  // Do not give the string to `buf[0]` alone.
+  // Select the written initializer so `var_inits` and the aggregate
+  // relations can use the same expression ID. Braces can enclose one
+  // value. In `int x = {5};`, use `5`. In `char buf[] = {"abc"};`, the string
+  // initializes the entire array. Do not assign the string to `buf[0]`
+  // alone. Keep the written list for other aggregate initializers.
   Expr *written_initializer(Expr *entry, QualType target) {
     while (auto *list = dyn_cast<InitListExpr>(entry)) {
       if (auto *written = list->getSyntacticForm())
@@ -2333,13 +2480,20 @@ private:
     return array && array->getElementType()->isIntegerType() && isa<StringLiteral>(entry->IgnoreParenImpCasts());
   }
 
-  // An array of structs can omit inner braces. For example, use the
-  // following declaration for both initializers.
+  // Decide whether an initializer needs an inner list for braces that
+  // the author omitted. Reconstruct the inner lists only for C. In C++,
+  // the visitor uses the written list. For a list without inner braces,
+  // `element_inits` can omit the values of individual fields.
+  //
+  // For example, use the following declaration inside a function.
   //
   //   `struct Pair { int a, b; } other;`
   //
-  // In `struct Pair p[] = {1, 2}`, both numbers initialize `p[0]`.
-  // In `struct Pair p[] = {other}`, one copy of `other` initializes `p[0]`.
+  // In `struct Pair p[] = {1, 2};`, both numbers initialize `p[0]`.
+  // Return `true` for the first number so the caller starts an inner
+  // list. In `struct Pair p[] = {other};` after assigning both fields
+  // of `other`, one copy initializes `p[0]`. Return `false` because that
+  // value supplies the whole pair.
   bool needs_inner_list(QualType target, Expr *entry) {
     if (isa<InitListExpr>(entry) || entry->getType().isNull() || ctx.getLangOpts().CPlusPlus)
       return false;
@@ -2350,9 +2504,11 @@ private:
     return target->isArrayType() && !initializes_string(target, entry);
   }
 
-  // Represent `.obj.a = 1` in the same way as `.obj = { .a = 1 }`. Use the
-  // inner list ID as the value of obj in the first row and as the parent
-  // of a in the second row.
+  // Create an initializer list ID for omitted braces so a query can
+  // follow the same links as for an explicit list. For example, treat
+  // `.obj.a = 1` like `.obj = { .a = 1 }`. Use the inner list ID as the
+  // value of `obj` in the first `field_inits` row and as the parent
+  // of `a` in the second row.
   uint32_t inner_list(QualType type, SourceLocation begin, SourceLocation end) {
     uint32_t id = writer.fresh_id();
     writer.row(Rel::generated_nodes, id, "Initializer");
@@ -2373,9 +2529,11 @@ private:
       uint32_t child = inner_list(target, entry->getBeginLoc(), entry->getEndLoc());
       emit_init(list, child, designated);
       lists.emplace_back(child, target, ctx);
-      // An explicit array index can precede fields without names. For
-      // example, in `struct Pair p[2] = { [1] = 4, 5 }`, the index selects `p[1]`.
-      // The value `4` goes to the first field of `p[1]`.
+      // An explicit index can precede fields without names. After
+      // `struct Pair { int a, b; };`, `struct Pair p[2] = { [1] = 4, 5 };`
+      // selects `p[1]`. Mark the row for `p[1]` as designated. Clear the
+      // flag for the row that assigns `4` to `a` because the author did
+      // not name the field.
       designated = false;
     }
   }
@@ -2395,8 +2553,16 @@ private:
     ++list.position;
   }
 
-  // A range can occur inside a longer selection, such as `[1 ... 2][0].a`.
-  // Use the last destination to find the position of the next entry.
+  // Follow each field or index in a designated initializer. Keep the
+  // last destination so the next initializer goes to the correct field
+  // or element. For example, in `[1 ... 2][0].a`, `depth` selects the
+  // range, then the index `0`, then the field `a`.
+  //
+  // Use `shared_value` for the ID of an inner list that supplies the same
+  // value to several elements. Only the last destination of every range
+  // has `last_path` set. For `[1 ... 2].a = 7, 8` in an array of pairs
+  // with fields `a` and `b`, keep the list for element `2` open so `8`
+  // goes to its field `b`.
   void emit_designators(std::vector<InitCursor> &lists, DesignatedInitExpr *de, unsigned depth, uint32_t &shared_value,
                         bool last_path) {
     if (depth >= de->size() || !de->getInit())
@@ -2407,7 +2573,7 @@ private:
     uint64_t first = 0, last = 0;
     if (d->isFieldDesignator()) {
       // Keep the selected field for a named initializer. For example,
-      // `struct S s = {.x = 1}` selects the field `x`.
+      // after `struct S { int x; };`, `struct S s = {.x = 1};` selects `x`.
       auto *field = d->getFieldDecl();
       if (!list.record || !field || field->getParent()->getCanonicalDecl() != list.record->getCanonicalDecl())
         return;
@@ -2424,12 +2590,12 @@ private:
         return;
       if (d->isArrayRangeDesignator()) {
         // A GNU range can use one value for several elements. For example,
-        // in `int arr[5] = {[1 ... 3] = 7}`, elements `1`, `2` and `3` share one
+        // in `int arr[5] = {[1 ... 3] = 7};`, elements `1`, `2` and `3` share one
         // source position.
         if (!index(de->getArrayRangeStart(*d), first) || !index(de->getArrayRangeEnd(*d), last))
           return;
       } else {
-        // Keep the selected element index. For example, `int arr[3] = {[2] = 5}`
+        // Keep the selected element index. For example, `int arr[3] = {[2] = 5};`
         // puts `5` in element `2`.
         if (!index(de->getArrayIndex(*d), first))
           return;
@@ -2439,12 +2605,12 @@ private:
 
     unsigned position = list.position;
     QualType target = list.target_type();
-    // A range can select whole structs or one field in each `struct`.
+    // A range can select whole structures or one field in each `struct`.
     // For example, let `table` have the following type.
     //
     //   `struct Pair { int a, b; } table[3];`
     //
-    // With `[1 ... 2] = 7, 8`, both structs receive the list `{7, 8}`.
+    // With `[1 ... 2] = 7, 8`, both structures receive the list `{7, 8}`.
     // With `[1 ... 2].a = 7, 8`, both fields named `a` receive `7`. Only
     // `table[2].b` receives `8` because the range ends at the field `a`.
     Expr *value = de->getInit();
@@ -2474,7 +2640,10 @@ private:
     }
   }
 
-  // Return the ID of the enclosing function. Use `0` outside a function.
+  // Identify the function or block literal that owns the current facts.
+  // Use `0` outside a function or block literal. In a C++ lambda, the
+  // visitor changes the owner of `__func__` only. A `return` in that
+  // lambda can still link to the enclosing function in `returns`.
   uint32_t enc_func() const { return current_function_id; }
 
   void emit_enum_constants(const EnumDecl *ed, uint32_t enum_tid, bool in_project_file) {
@@ -2519,14 +2688,20 @@ private:
     }
   }
 
+  // Link the root expression to the declaration or type that needs it.
+  // Use `"Initializer"`, `"Width"`, `"Condition"`, `"Message"` or `"EnumValue"`
+  // for declaration values. Use `"Bound"`, `"TypeOf"` or `"Alignment"`
+  // for bounds, type operands and alignment expressions. The role tells
+  // a query which owner to follow in `expr_owners`.
   void expression_owner(uint32_t owner, const Expr *expr, const char *role) {
     if (expr)
       writer.row(Rel::expr_owners, node_id(expr), owner, role);
   }
 
-  // In `int a[n]`, Clang stores the written name `n` in the source type.
-  // The array type also has the conversion that reads the value of `n`.
-  // Visit only the conversions here. The type visitor handles the name.
+  // Visit the implicit conversions of a variable array bound so the
+  // query can find the read. In `void f(int n) { int a[n]; }`, Clang
+  // stores the name `n` in the written type and the conversion that
+  // reads `n` in the array type. The type visitor handles the name.
   void visit_bound_conversions(VariableArrayTypeLoc array) {
     for (Expr *e = array.getTypePtr()->getSizeExpr(); e != array.getSizeExpr();) {
       auto *cast = dyn_cast_or_null<ImplicitCastExpr>(e);
@@ -2537,10 +2712,12 @@ private:
     }
   }
 
-  // Assign each array bound to the declaration that contains the bound.
-  // In `typedef int Row[N]; Row table[2];` the `typedef` supplies `N` and `table`
-  // supplies `2`. Stop at an alias. For a function pointer, follow the return
-  // type and handle each parameter as a separate declaration.
+  // Link the expressions in a type to their owner in `expr_owners`.
+  // Use `"Bound"` for an array bound and `"TypeOf"` for an expression
+  // inside `typeof`. In `enum { N = 4 }; typedef int Row[N]; Row table[2];`,
+  // the `typedef` supplies `N` and `table` supplies `2`. Stop at an alias.
+  // For a function pointer, follow the return type and handle each
+  // parameter as a separate declaration.
   void type_operands(uint32_t owner, TypeLoc loc) {
     for (; loc; loc = next_decl_type(loc)) {
       if (auto array = loc.getAs<ArrayTypeLoc>())
@@ -2550,9 +2727,11 @@ private:
     }
   }
 
-  // Read the type from the name outwards. For example, in `int (*rows[n])[m]`,
-  // `n` counts the pointers and `m` counts the elements in each row. Stop at
-  // a `typedef` because the `typedef` declaration owns its bounds.
+  // Record array dimensions from the name outwards. For example, in
+  // `void f(int n, int m) { int (*rows[n])[m]; }`, `rows` has `n` pointer elements.
+  // The pointer count in `array_dimensions` is `0` for `n`. The next bound
+  // `m` counts the elements in each row. Its pointer count is `1`.
+  // Stop at a `typedef` because the alias declaration owns its bounds.
   void emit_dimensions(uint32_t site, TypeSourceInfo *info) {
     if (!info)
       return;
@@ -2567,7 +2746,10 @@ private:
         Expr *bound = array.getSizeExpr();
         // Check the bound expression before classifying a dimension. In
         // `int a[3][m]`, the byte size of the whole array can vary. The outer
-        // bound `3` remains constant even when `m` changes.
+        // bound `3` remains constant even when `m` changes. A parameter
+        // with `[*]` has kind `"star"`. Empty brackets `[]` give `"unspecified"`.
+        // In a C++ template, a bound that depends on a template argument
+        // has kind `"dependent"` until Clang knows the argument.
         const char *kind;
         if (!bound)
           kind = array.getTypePtr()->getSizeModifier() == ArraySizeModifier::Star ? "star" : "unspecified";
@@ -2590,10 +2772,12 @@ private:
     return loc.getNextTypeLoc();
   }
 
-  // Keep the child positions that Clang supplies. For example, in
-  // `int (*p)[n] = q`, `DeclStmt::children()` includes `q` but omits `n`.
-  // Append the missing bounds after `q`. Stop at typedefs because a use
-  // of a `typedef` does not evaluate the bounds again.
+  // Keep the child positions that Clang supplies. Inside a function
+  // with parameters `int n` and `int (*q)[n]`, the declaration
+  // `int (*p)[n] = q;` has `q` in `DeclStmt::children()`. Clang omits `n`.
+  // Append the missing bounds after `q` in `stmt_child`. Stop at a
+  // `typedef` because a use of the alias does not evaluate its bounds
+  // again.
   void emit_decl_type_children(DeclStmt *ds, uint32_t stmt_id, uint32_t index) {
     llvm::SmallPtrSet<const Stmt *, 8> seen;
     auto append = [&](Expr *expr) {
@@ -2648,9 +2832,11 @@ private:
     if (!cfg)
       return;
 
-    // Give each step of a split declaration a separate ID. Clang splits
-    // `int x = a(), y = b(x);` into two steps. If both steps used the same
-    // `DeclStmt` ID, the edge from `a()` to `b(x)` would look like a loop.
+    // Give each step of a split declaration a separate ID. For
+    // `int a(void); int b(int);`, Clang splits `int x = a(), y = b(x);`
+    // inside a function into two steps. If both steps used one `DeclStmt`
+    // ID, the path from the declaration of `x` through `b(x)` to the
+    // declaration of `y` would look like a loop.
     std::unordered_map<const Stmt *, const DeclStmt *> split;
     for (const auto &[step, source] : cfg->synthetic_stmts())
       split.emplace(step, source);
@@ -2721,10 +2907,11 @@ private:
     return 0;
   }
 
-  // Give each part of a control statement a role in `stmt_role`. Use
-  // `init`, `cond`, `then`, `else`, `body` or `inc` as applicable. A query can then
-  // find the condition of an `if` statement or the body of a loop without
-  // relying on a child index.
+  // Identify the parts of a control statement in `stmt_role`. A query
+  // can select `"init"`, `"cond"`, `"then"`, `"else"`, `"body"` or `"inc"`
+  // without a child index. For a C++ range loop, only the body has a
+  // role here. The visitor records `"unevaluated"` separately for
+  // operands in a declaration.
   void emit_stmt_roles(Stmt *s, uint32_t parent_id, uint32_t enc) {
     auto role = [&](const char *r, const Stmt *child) {
       if (child)
@@ -2786,7 +2973,7 @@ private:
   // Decide whether `VisitVarDecl` must skip a parameter. A function
   // definition or block literal introduces variables for its body. A prototype
   // can use different names. A function pointer declaration such as
-  // `void (*fp)(int x)` also names a parameter without defining a variable `x`.
+  // `void (*fp)(int x);` also names a parameter without defining a variable `x`.
   // Keep ordinary variables and the parameters of a function or block body.
   static bool skip_prototype_param(const VarDecl *vrd) {
     const auto *p = dyn_cast<ParmVarDecl>(vrd);
@@ -2802,8 +2989,8 @@ private:
     return !fd || !fd->isThisDeclarationADefinition();
   }
 
-  // Use the same ID for each key in the shared `FactWriter`. The ID stays
-  // the same across translation units in one extraction.
+  // Assign the same ID to an entity in different translation units.
+  // The shared `FactWriter` maps each `key` to one ID during extraction.
   uint32_t label(const std::string &key) { return writer.label(key); }
 
   // Assign one ID to each AST node, such as a statement, expression or
@@ -2819,9 +3006,9 @@ private:
     return id;
   }
 
-  // Identify the same declaration across translation units. Start with
-  // Clang's unique symbol reference (USR). Add information when the USR
-  // alone would combine different entities.
+  // Identify the same entity across translation units. Start with
+  // Clang's Unified Symbol Resolution (USR) string when available.
+  // Add information when the USR alone would combine different entities.
   uint32_t usr_id(const Decl *d) {
     auto *field = dyn_cast<FieldDecl>(d);
     if (!field)
@@ -2854,12 +3041,12 @@ private:
     // Position `0` links `x` and `y` even if an earlier declaration omitted the
     // name or had no parameter list.
     if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
-      // A block literal has one parameter list. Give the variable a
-      // separate ID from the site that declares it in `var_decls`.
+      // A block literal has one parameter list. Give the variable its own
+      // ID so `var_decls` can link the declaration ID to the variable ID.
       if (isa_and_nonnull<BlockDecl>(param->getDeclContext()))
         return label("block-param:" + std::to_string(node_id(param)));
       // A parameter in a function pointer type belongs to the pointed-to
-      // function. In `void (*fp)(int x)`, `x` has no position in the enclosing
+      // function. In `void (*fp)(int x);`, `x` has no position in the enclosing
       // function's parameter list.
       if (const auto *fd = dyn_cast_or_null<FunctionDecl>(param->getDeclContext())) {
         unsigned index = param->getFunctionScopeIndex();
@@ -2870,13 +3057,12 @@ private:
     }
     llvm::SmallString<128> usr;
     if (index::generateUSRForDecl(d, usr)) {
-      // Use the declaration position to identify an unnamed field. For
-      // example, in `struct S { union { int a, b; }; };` the path to `.b` passes
-      // through the unnamed `union` field.
-      // An unnamed bit-field such as `unsigned : 0;` also has no USR.
-      // Keep its index because a macro can put several fields at one
-      // source position. The type of an implicit field can have a name
-      // with `-fms-extensions`, even when the field has none.
+      // Identify an unnamed field by its declaration position. For
+      // `struct S { union { int a, b; }; } s;`, `s.b` first selects the
+      // unnamed `union` field. An unnamed bit-field such as `unsigned : 0;`
+      // also has no USR. Keep the field index because a macro can put
+      // several fields at one position. With `-fms-extensions` an implicit
+      // field can have a named type. Test the field name itself.
       if (const auto *field = dyn_cast<FieldDecl>(d); field && !field->getIdentifier())
         return label("anonymous-field:" + std::to_string(usr_id(field->getParent())) + ":" +
                      source_site(field->getLocation()) + ":" + std::to_string(field->getFieldIndex()));
@@ -2888,8 +3074,9 @@ private:
     }
     // Two files with the same base name can define separate `static` helpers.
     // For example, Clang can give helpers in `left/io.c` and `right/io.c` the
-    // same USR. Local variables can also have the same offset. Include the
-    // file of the definition even if both files share a prototype.
+    // same USR. Two local variables can also have the same byte offset
+    // in their respective source files. Include the file of the function
+    // definition even when both files share a prototype.
     const Decl *site = nullptr;
     if (const auto *fd = dyn_cast<FunctionDecl>(d)) {
       // Two lambdas in one `inline` function can have the same signature and
@@ -2921,10 +3108,11 @@ private:
     return label("usr:" + usr.str().str());
   }
 
-  // Identify the `enum` definition that each `switch` uses. Two files can
-  // declare `enum E { V };` with the same USR. Even in one header, a build
-  // option can add an enumerator or change the value of `V`. Keep the
-  // constants for each definition together.
+  // Give each `enum` definition an ID so a `switch` and its constants
+  // refer to the same definition. Two files can declare `enum E { V };`
+  // with the same USR. Even in one header, a build option can add an
+  // enumerator or change the value of `V`. Keep the constants for each
+  // definition together.
   uint32_t enum_definition_id(const EnumDecl *ed) {
     auto [it, inserted] = enum_ids.try_emplace(ed, 0);
     if (inserted) {
@@ -2942,10 +3130,12 @@ private:
     return it->second;
   }
 
-  // A macro can create two variables with the same name at one location.
-  // For example, `SCOPE` can declare a local `n` in each block.
+  // Distinguish two variables with the same name at one macro invocation.
+  // For example, `SCOPE` declares a local `n` in each block.
   //
+  //   `#define SCOPE(x) { int n = (x); }`
   //   `#define BOTH SCOPE(a) SCOPE(b)`
+  //   `void f(int a, int b) { BOTH }`
   //
   // Both copies of `n` point to `BOTH`. Trace each token through the
   // expansions to distinguish the two uses of `SCOPE`.
@@ -2954,9 +3144,10 @@ private:
     std::string position;
     while (loc.isMacroID()) {
       // Keep the source position of each inner invocation. For example,
-      // `ID(SCOPE(a) SCOPE(b))` supplies one argument to ID. Clang can split
-      // the argument into two parts. Both tokens can have offset `0` in their
-      // own part, even though the calls start at different positions.
+      // with `#define ID(x) x` and `#define SCOPE(x) { int n = (x); }`,
+      // `ID(SCOPE(a) SCOPE(b))` supplies one argument to `ID`. Clang can
+      // split the argument into two parts. Both tokens can have offset
+      // `0` in their own part. Their call positions distinguish them.
       if (sm.isMacroArgExpansion(loc)) {
         auto spelling = sm.getImmediateSpellingLoc(loc);
         position += ":arg(" + source_site(sm.getExpansionLoc(spelling)) + macro_position(spelling) + ")";
@@ -2968,10 +3159,15 @@ private:
     return position;
   }
 
-  // An `enum` pointer can occur in a header before the `enum` definition.
-  // The field must still link a write in one file to a read in another.
-  // Keep the `enum` definition in the type facts. After a pointer, exclude
-  // the definition from the field ID. Apply the rule to callbacks too.
+  // Choose how much type information to include in a key. For example,
+  // a C header can declare `enum E; struct S { enum E *p; };` before a
+  // definition of `E`. A write to `p` in one file must still match a read
+  // in another file that has no definition of `E`.
+  //
+  // Use `Fact` for type facts and keep the available definition. Use
+  // `Field` for a field ID. After a pointer in the field type, use
+  // `FieldPointee` to exclude the definition. Apply the same rule to
+  // callback signatures.
   enum class TypeUse { Fact, Field, FieldPointee };
 
   // Include C type information that Clang can omit from a type USR.
@@ -3002,11 +3198,11 @@ private:
     } else if (const auto *array = ctx.getAsArrayType(type)) {
       if (const auto &part = type_suffix(array->getElementType(), use); !part.empty())
         suffix = ":array(" + part + ")";
-      // Distinguish array parameters that have the same compiler type ID.
-      // For example, the declarations `void f(int a[4]);`,
-      // `void f(int a[const 4]);` and `void f(int a[static 4]);` can have
-      // one type ID. Keep the qualifier `const` and the minimum length
-      // that `static` requires on the type at each declaration.
+      // Distinguish array parameters with a common type USR. For example,
+      // `void f(int a[4]);`, `void f(int a[const 4]);` and
+      // `void f(int a[static 4]);` can share a USR for the array type.
+      // Keep the qualifier `const` and the minimum length that `static`
+      // requires on the type at each declaration.
       if (array->getIndexTypeCVRQualifiers() || array->getSizeModifier() != ArraySizeModifier::Normal)
         suffix += ":brackets(" + std::to_string(array->getIndexTypeCVRQualifiers()) + ":" +
                   std::to_string(static_cast<unsigned>(array->getSizeModifier())) + ")";
@@ -3035,9 +3231,11 @@ private:
       suffix = bits->isUnsigned() ? ":unsigned:" : ":signed:";
       suffix += std::to_string(bits->getNumBits());
     } else if (const auto *fn = type->getAs<FunctionType>()) {
-      // In C before C23, the declaration `int f();` has no prototype. The type
-      // USR can omit the return type. Include the return type ID that
-      // `func_ret_types` uses so functions with different results stay separate.
+      // In C before C23, `int f();` has no prototype. The type USR can
+      // omit the return type. Include its ID to distinguish functions
+      // with different results. For `TypeUse::Fact`, use the ID in
+      // `func_ret_types`. For a callback field, `TypeUse::FieldPointee`
+      // can omit an `enum` definition from the return type key.
       if (const auto *proto = dyn_cast<FunctionProtoType>(fn)) {
         const auto &ret = type_suffix(fn->getReturnType(), use);
         if (!ret.empty())
@@ -3079,8 +3277,8 @@ private:
     // A header can declare `long *p;` for two targets. The pointer
     // sizes can agree even when the sizes of `long` differ. The pointer
     // case above includes the properties of `long`. Add the size and
-    // alignment of the pointer itself here. Use the
-    // built-in kind to distinguish signed and unsigned plain `char`.
+    // alignment of the pointer itself here. Use the built-in kind
+    // to distinguish signed and unsigned plain `char`.
     // Record declarations share an ID with their forward declarations.
     // Use `record_layouts` to select the layout of a specific definition.
     if (auto *builtin = type->getAs<BuiltinType>()) {
@@ -3097,9 +3295,11 @@ private:
         suffix += ":layout" + std::to_string(size->getQuantity()) + "," +
                   std::to_string(ctx.getTypeAlignInChars(type).getQuantity());
     }
-    // Two blocks in a macro can each define a `struct` named `Tmp`. Use the
-    // first declaration in each block. A forward declaration and the
-    // corresponding definition then share one ID.
+    // Two blocks in one macro can each define a `struct` named `Tmp`.
+    // Use `#define BLOCK { struct Tmp; struct Tmp { int n; }; }` and
+    // `#define BOTH BLOCK BLOCK`. In `void f(void) { BOTH }` use the first
+    // declaration in each block. Each forward declaration then shares
+    // an ID with its own definition.
     if (auto *tag = type->getAsTagDecl(); tag && tag->getDeclContext()->isFunctionOrMethod()) {
       auto loc = tag->getCanonicalDecl()->getLocation();
       suffix += ":local(" + source_site(loc) + macro_position(loc) + ")";
@@ -3145,8 +3345,8 @@ private:
         Lexer::getSourceText(CharSourceRange::getTokenRange(e->getSourceRange()), sm, ctx.getLangOpts());
     // A macro can combine tokens from different source positions. If the
     // macro adds parentheses around an argument, use the original argument
-    // text when possible. Otherwise, print the AST with the values of the
-    // arguments in place of the parameters.
+    // text when possible. Otherwise, print the AST with the argument
+    // expressions in place of the parameters.
     std::string expanded;
     if (raw.empty() && (e->getBeginLoc().isMacroID() || e->getEndLoc().isMacroID())) {
       Expr *inner = e->IgnoreParens();
@@ -3166,7 +3366,7 @@ private:
     writer.row(Rel::expr_text, id, flatten_ws(raw), enc_func());
   }
 
-  // Evaluate a constant expression and record the result as text.
+  // Record the value as text when Clang can calculate the value.
   // A query can then compare values without parsing the source text.
   void emit_const_value(uint32_t id, Expr *e) {
     if (auto *sl = dyn_cast<StringLiteral>(e)) {
@@ -3174,6 +3374,9 @@ private:
       if (sl->getCharByteWidth() == 1) {
         content = sl->getString().str();
       } else {
+        // For a wider string, keep ASCII code units and replace each
+        // other code unit with `?`. Different strings can then have the
+        // same text in `const_values`.
         for (unsigned i = 0; i < sl->getLength(); i++) {
           uint32_t cu = sl->getCodeUnit(i);
           content.push_back(cu < 0x80 ? static_cast<char>(cu) : '?');
@@ -3218,7 +3421,7 @@ private:
       return 0;
 
     // Keep each qualifier on the type that the qualifier changes. For
-    // example, in `const volatile int *restrict p`, `restrict` applies to the
+    // example, in `const volatile int *restrict p;`, `restrict` applies to the
     // pointer. The recursive call records `const` and `volatile` on `int`. Clang
     // can also copy element qualifiers to the array type. Record each
     // qualifier once on the element at the end of the `Array` link.
@@ -3308,7 +3511,7 @@ private:
       }
     }
 
-    // Record the kind of each `struct`, class, `union` and `enum`. A forward
+    // Record the kind of each `struct`, `class`, `union` and `enum`. A forward
     // declaration can identify the kind before the size is available.
     if (auto decl_type = qt->getAsTagDecl()) {
       writer.row(Rel::user_types, id, decl_kind(qt));
@@ -3340,8 +3543,9 @@ private:
     return id;
   }
 
-  // Keep the type name from the declaration when the name differs from
-  // the canonical type. For example, a `typedef` can give `int` a second name.
+  // Keep the type spelling that Clang prints when it differs from
+  // the canonical type. In `typedef int Count; Count n;`, `written_type`
+  // can give `"Count"` for `n` even though its type ID refers to `int`.
   void emit_written_type(uint32_t id, QualType qt) {
     if (qt.isNull())
       return;
@@ -3350,8 +3554,9 @@ private:
       writer.row(Rel::written_type, id, written);
   }
 
-  // Keep both the source text and the value of an attribute argument.
-  // For example, in `format(printf, FMT, 2)`, `FMT` can be a macro for `1`.
+  // Read the value of an attribute argument so a query can compare
+  // the value with the source text. For example, with `#define FMT 1`,
+  // `format(printf, FMT, 2)` has value `1` for its second argument.
   // Read the value from the attribute even if the expanded tokens have
   // no single source range.
   void emit_attribute_values(uint32_t id, const Attr *a) {
@@ -3380,8 +3585,9 @@ private:
       writer.row(Rel::attribute_arg_constants, id, 0, "String", flatten_ws(alias->getAliasee()));
     } else if (auto *alignment = dyn_cast<AlignedAttr>(a)) {
       // Distinguish a type from an expression in an alignment attribute.
-      // `_Alignas(double)` names a type. For `aligned(sizeof(double))`, visit
-      // the expression and record the value that Clang calculated.
+      // `_Alignas(double)` names a type. For `aligned(sizeof(double))`,
+      // link the attribute to its expression in `attribute_arg_exprs`. A query can
+      // then use `const_values` to find the size that Clang calculated.
       if (alignment->isAlignmentExpr()) {
         if (auto *expr = alignment->getAlignmentExpr()) {
           expression_owner(id, expr, "Alignment");
@@ -3395,7 +3601,8 @@ private:
     }
   }
 
-  // Record each attribute that the author wrote on a declaration.
+  // Record an explicit declaration or statement attribute so a query
+  // can find its owner, source text and arguments.
   void emit_attr(uint32_t id, const Attr *a) {
     if (a->isImplicit())
       return;
@@ -3420,8 +3627,8 @@ private:
       return;
     std::string source = text.str();
     auto begin = source.c_str();
-    // An attribute can come from a macro argument. Check for the full
-    // argument list in the source file even if Clang reports a macro location.
+    // The raw lexer needs a file position even when a macro argument
+    // supplies the attribute. Map the attribute location to its file.
     auto file_loc = ctx.getSourceManager().getFileLoc(a->getLocation());
     Lexer lexer(file_loc, ctx.getLangOpts(), begin, begin, begin + source.size());
     unsigned depth = 0, pos = 0;
@@ -3468,24 +3675,29 @@ private:
     if (!d->hasAttrs())
       return;
     for (const Attr *a : d->attrs()) {
-      // Earlier declarations already supply the explicit attributes of
-      // functions and variables. For a tag, the visitor processes only the
-      // definition. Keep alignment that the definition inherits from a
-      // forward declaration.
+      // An earlier project declaration supplies the explicit attributes
+      // of a function or variable. Keep inherited attributes from outside
+      // the project because the visitor can skip the earlier declaration.
+      // For a tag, the visitor processes attributes on the definition.
+      // Keep alignment inherited from a forward declaration too.
       if (a->isInherited() && !isa<TagDecl>(d) && in_project(a->getLocation(), ctx.getSourceManager()))
         continue;
       emit_attr(id, a);
     }
   }
 
-  // Find the end of a field before looking for a documentation comment.
-  // For example, a field can have an attribute on the type.
+  // Check whether a comment can describe a field or enumerator.
+  // Allow intervening attributes. For a trailing comment, also allow
+  // a final comma or, for a field, a final semicolon.
+  //
+  // For example, consider a field with a type attribute.
   //
   //   `int v __attribute__((vector_size(16))); ///< lanes`
   //
   // Clang can end the field range before the attribute and omit the
-  // declaration `Attr`. Read the tokens to find the end of the list.
-  // Ignore comments and commas inside the arguments.
+  // `Attr` node. Read to the end of the attribute list. Ignore comments
+  // and commas inside the arguments. The trailing comment can then
+  // describe `v`.
   bool member_gap(FileID file, StringRef buf, unsigned start, unsigned stop, bool trailing, bool field) {
     auto &sm = ctx.getSourceManager();
     Lexer lexer(sm.getLocForStartOfFile(file), ctx.getLangOpts(), buf.begin(), buf.begin() + start, buf.end());
@@ -3499,8 +3711,10 @@ private:
         return !next();
       auto close = tok::r_square;
       if (tok.is(tok::raw_identifier)) {
-        // A macro can supply a type attribute. For example, `VEC(16)` can expand
-        // to `vector_size(16)` without a separate `Attr` node.
+        // A macro can supply a type attribute. With
+        // `#define VEC(n) __attribute__((vector_size(n)))`, `VEC(16)` can
+        // set the vector size without a separate `Attr` node. Skip the
+        // whole invocation when checking the gap before the comment.
         auto end = tracer.attribute_macro_end(tok.getLocation());
         if (end.isValid()) {
           while (tok.getLocation() != end)
@@ -3530,6 +3744,7 @@ private:
     return true;
   }
 
+  // Select the documentation comment for a field or enumerator.
   // A trailing comment can follow several members on one line. For
   // example, in `enum E { A, B }; ///< docs for E`, the closing brace
   // separates the comment from `A` and `B`. The comment describes `E`.
@@ -3553,7 +3768,8 @@ private:
     if (next != comments->end() && next->second->isTrailingComment() &&
         sm.getSpellingLineNumber(end) == sm.getSpellingLineNumber(next->second->getBeginLoc())) {
       // If a declaration ends in a macro, use the end of the invocation.
-      // For example, in `int x ATTR;` the search for a comment starts after `ATTR`.
+      // With `#define ATTR __attribute__((aligned(8)))`, start the search
+      // for a comment in `int x ATTR;` after `ATTR`.
       for (auto *attr : d->attrs()) {
         if (!attr->getLocation().isMacroID())
           continue;
@@ -3579,6 +3795,8 @@ private:
     return doc;
   }
 
+  // Remember which declarations already have a leading comment.
+  // For `/** first */ int a, b;`, only `a` can claim the comment.
   llvm::DenseSet<std::pair<const DeclContext *, SourceLocation>> documented_starts;
 
   // Link each documentation comment to the entity that the declaration
@@ -3589,9 +3807,11 @@ private:
       tracer.bind_comment(rc->getSourceRange(), entity_id);
   }
 
-  // Check the declarations and values that a function uses. For example,
-  // the text `return K;` can have the same `ODRHash` in two builds. A build
-  // option can change the value of `K` or select a different declaration.
+  // Check the declarations and values a function uses before reusing
+  // its facts. Clang uses `ODRHash` to compare definitions. For example,
+  // `return K;` can have the same hash in two builds. A build option can
+  // change the value of `K` or select a different declaration. Include
+  // those differences in the reuse key.
   class Dependencies : public ConstDynamicRecursiveASTVisitor {
     FactVisitor &visitor;
     ODRHash &hash;
@@ -3604,13 +3824,13 @@ private:
     void add_span(SourceRange range) {
       // Include the source position. The `#if` and `#else` branches can contain
       // the same code on different lines.
-      // Two commands can spell the same include directory as a
-      // relative path and an absolute path. Normalize the file name
-      // once per file so both commands can share the declaration.
       const auto &sm = visitor.ctx.getSourceManager();
       for (auto loc : {range.getBegin(), range.getEnd()}) {
         auto pl = sm.getPresumedLoc(loc);
         if (pl.isValid()) {
+          // Two commands can spell the same include directory as a
+          // relative path and an absolute path. Normalize each file name
+          // once so both commands can share the declaration.
           auto [entry, first] = visitor.source_paths.try_emplace(pl.getFilename());
           if (first)
             entry->second = visitor.absolute_name(pl.getFilename());
@@ -3623,7 +3843,7 @@ private:
 
     void add_attributes(const Decl *decl) {
       if (const auto *fn = dyn_cast<FunctionDecl>(decl)) {
-        // A shared header can declare `static int f(int)`. Each source file can
+        // A shared header can declare `static int f(int);`. Each source file can
         // define a separate `f`. Keep a prototype for each definition.
         if (fn->getFormalLinkage() == Linkage::Internal)
           sites.AddInteger(visitor.usr_id(fn));
@@ -3633,7 +3853,7 @@ private:
         sites.AddBoolean(fn->isNoReturn());
         sites.AddBoolean(fn->hasWrittenPrototype());
         sites.AddBoolean(fn->hasInheritedPrototype());
-        // Include the spelling of the type in the declaration ID.
+        // Include the return type spelling in the key for declaration reuse.
         // The same header can use `_Bool` in C17 and `bool` in C23.
         sites.AddString(visitor.return_spelling(fn->getDeclaredReturnType()));
       }
@@ -3653,7 +3873,9 @@ private:
     bool VisitDecl(const Decl *decl) override {
       if (auto *tag = dyn_cast<TagDecl>(decl)) {
         // A build option can add a variable after the closing brace
-        // without changing the source range of the tag itself.
+        // without changing the source range of the tag itself. Compile
+        // `struct S { int n; } NAME;` with `-DNAME=` and with `-DNAME=x`.
+        // Only the first build gives a standalone tag.
         sites.AddBoolean(standalone_tag(tag));
         // With `-fpack-struct=1`, the only field in `struct S { int n; };`
         // still starts at byte zero. The alignment of `S` can change even
@@ -3678,7 +3900,9 @@ private:
       }
       add_span(decl->getSourceRange());
       // An inferred type can change with the target even when the
-      // declaration has no written type to visit.
+      // declaration has no written type to visit. In C23, compile
+      // `auto n = 0x100000000;` on x86 Linux with `-m32` and `-m64`.
+      // The first target selects `long long` and the second selects `long`.
       if (auto *value = dyn_cast<ValueDecl>(decl); value && !value->getType().isNull())
         sites.AddInteger(visitor.type_id(value->getType()));
       // Include the position of each name before reusing a declaration.
@@ -3743,14 +3967,16 @@ private:
       return true;
     }
 
-    // Follow the fields and array elements of an aggregate. An initializer
-    // can omit the inner braces. For example, a build option can change
-    // the order of the fields in `Pair`.
+    // Check the fields and array elements of an aggregate before reusing
+    // an initializer that omits inner braces. For example, a build option
+    // can change the order of the fields in `Pair`.
     //
+    //   `struct Pair { int a, b; };`
     //   `struct Outer { struct Pair obj; } x = {1, 2};`
     //
-    // The declaration of Outer and the initializer stay the same. The new
-    // order in `Pair` changes which fields receive `1` and `2`.
+    // With `struct Pair { int b, a; };` instead, the declaration of `Outer`
+    // and the initializer stay the same. The value `1` now goes to `b`
+    // and `2` goes to `a`. Keep the two sets of field links separate.
     llvm::SmallPtrSet<const RecordDecl *, 8> init_records;
 
     void add_init_fields(QualType type) {
@@ -3814,8 +4040,9 @@ private:
         // The variable keeps its ID. Its type mention must point to the
         // line that the current command selected.
         add_span(loc.getSourceRange());
-        // Check the original array bound. Two commands can give `N` different
-        // values in `int a[N]`. The adjusted parameter type is `int *` in both cases.
+        // Check the original array bound. Two commands can give `N`
+        // different values in `void f(int a[N]);`. The adjusted parameter
+        // type is `int *` in both cases. Keep the two bounds separate.
         if (auto array = loc.getAs<ArrayTypeLoc>()) {
           sites.AddInteger(static_cast<unsigned>(array.getTypePtr()->getSizeModifier()));
           if (auto *bound = array.getSizeExpr())
@@ -3853,9 +4080,10 @@ private:
   // Different `-D` options can change the code on one header line. Use
   // `ODRHash` for the structure of the declaration. For example, a variable
   // contributes the type and the initializer, if present. Identical
-  // structures give the same hash. A matching hash alone cannot establish
-  // that two declarations have the same meaning. Check the full key,
-  // including the resolved dependencies and their source positions.
+  // structures give the same hash. A match alone cannot establish
+  // that two declarations have the same meaning. The key also includes
+  // a hash of the dependencies and their positions. A collision in
+  // both hashes can still hide a difference at the same name and position.
   std::string decl_key(const Decl *d) {
     ODRHash hash;
     const char *kind;
@@ -3870,9 +4098,10 @@ private:
       if (vd->hasInit())
         hash.AddStmt(vd->getInit());
     } else if (const auto *rd = dyn_cast<RecordDecl>(d)) {
-      // A field type can contain a large expression. For example, in
-      // `BYTE b[MAX_SIZE]`, the macro `MAX_SIZE` can expand to thousands of nodes.
-      // Only a complete definition has fields. Skip forward declarations.
+      // Only a complete definition has fields. Skip the key for a forward
+      // declaration. For a definition, include each field type even when
+      // a macro such as `MAX_SIZE` in `BYTE b[MAX_SIZE];` expands to thousands
+      // of nodes. A change to the bound can change the layout.
       if (!rd->isCompleteDefinition())
         return "";
       kind = "record";
@@ -3887,7 +4116,8 @@ private:
       hash.AddQualType(td->getUnderlyingType());
     } else if (const auto *sa = dyn_cast<StaticAssertDecl>(d)) {
       // A static assertion has no name. For example, identify
-      // `_Static_assert(cond, "...")` by the source position and the condition.
+      // `_Static_assert(sizeof(int) >= 2, "int too small");` by the
+      // source position and the condition.
       kind = "assert";
       hash.AddStmt(sa->getAssertExpr());
     } else if (const auto *cd = dyn_cast<ConceptDecl>(d)) {
@@ -3916,8 +4146,8 @@ private:
            std::to_string(deps.sites.ComputeHash());
   }
 
-  // Use the same absolute path as `emit_location`. A header can have
-  // a different relative path in each build directory.
+  // Resolve a file name to the absolute path that `emit_location` uses.
+  // A header can have a different relative path in each build directory.
   std::string absolute_name(StringRef name) const {
     llvm::SmallString<256> path(name);
     ctx.getSourceManager().getFileManager().makeAbsolutePath(path);
@@ -3962,6 +4192,8 @@ private:
   llvm::DenseMap<const FieldDecl *, uint32_t> field_ids;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
   std::unordered_map<std::string, std::string> source_paths;
+  // Keep one cache for each `TypeUse` value. Update the array size
+  // if a new value needs a different key.
   std::unordered_map<const void *, std::string> type_suffixes[3];
   std::vector<const Stmt *> loops_switches;
 };
