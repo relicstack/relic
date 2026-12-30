@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2156,6 +2158,72 @@ template <class T> struct Wrapper { T value; };
             files = dict(self.rows("files"))
             self.assertEqual([(i, Path(files[f]).name) for _, i, f in self.rows("header_entries")],
                              [("0", "local.h")])
+
+    def test_command_include_environment(self):
+        for number, name in enumerate(["first", "second", "inherited"], 1):
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "chosen.h").write_text(f"#define VALUE {number}\n")
+        self.source.write_text("#include <chosen.h>\n_Static_assert(VALUE == EXPECTED, \"path\");\n")
+
+        def command(number, *prefix):
+            cmd = self.command(f"-DEXPECTED={number}")
+            cmd["arguments"][:0] = prefix
+            return cmd
+
+        commands = [command(1, "/usr/bin/env", "C_INCLUDE_PATH=first", "UNRELATED=discard-me"),
+                    command(2, "env", "-i", "CPATH=first", "CPATH=second"),
+                    command(3), command(2, "env", "-u", "C_INCLUDE_PATH", "CPATH=second"),
+                    command(2, "env", "-uC_INCLUDE_PATH", "CPATH=second", "ccache"),
+                    command(1, "env", "CPATH=second", "env", "CPATH=first", "NESTED=discard-me")]
+        with patch.dict(os.environ, {"C_INCLUDE_PATH": str(self.root / "inherited"), "CPATH": ""}):
+            for order in [commands, commands[::-1]]:
+                self.extract(*order)
+                self.assertCountEqual([ok for *_, ok in self.rows("compilations")], ["1"] * len(commands))
+                for relation in ["compilation_args", "compilation_original_args"]:
+                    args = [arg for _, _, arg in self.rows(relation)]
+                    self.assertIn("C_INCLUDE_PATH=first", args)
+                    self.assertIn("UNRELATED=<omitted>", args)
+                    self.assertIn("NESTED=<omitted>", args)
+                    self.assertFalse(any("discard-me" in arg for arg in args))
+                self.assertNotIn("discard-me", str(self.rows("diagnostics")))
+                self.assertFalse(any(row[2] == "error" for row in self.rows("diagnostics")))
+
+    def test_failed_command_include_environment(self):
+        (self.root / "chosen.h").write_text("int ok;\n")
+        self.source.write_text("#include <chosen.h>\n")
+        missing = self.command()
+        missing["arguments"][:0] = ["env", "-i"]
+        invalid = self.command()
+        invalid["arguments"][:0] = ["env", "-S", "clang"]
+        with patch.dict(os.environ, {"CPATH": str(self.root)}):
+            self.extract(missing, invalid, self.command())
+        self.assertCountEqual([ok for *_, ok in self.rows("compilations")], ["0", "0", "1"])
+        self.assertEqual([name for _, name, *_ in self.rows("variables")], ["ok"])
+
+    def test_command_cl_header_paths(self):
+        (self.root / "local").mkdir()
+        (self.root / "local" / "chosen.h").write_text("int selected;\n")
+        self.source.write_text("#include <chosen.h>\n")
+        for variable in ["INCLUDE", "EXTERNAL_INCLUDE"]:
+            with self.subTest(variable=variable):
+                cmd = self.command()
+                cmd["arguments"] = ["env", "-i", variable + "=local", "clang-cl", "/c", str(self.source)]
+                self.extract(cmd)
+                self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1"])
+                self.assertIn("selected", [name for _, name, *_ in self.rows("variables")])
+
+    def test_command_sdk_header(self):
+        sdk = self.root / "sdk"
+        folder = sdk / "usr" / "include"
+        folder.mkdir(parents=True)
+        (folder / "chosen.h").write_text("int from_sdk;\n")
+        self.source.write_text("#include <chosen.h>\n")
+        cmd = self.command("--target=arm64-apple-macos13")
+        cmd["arguments"][:0] = ["env", "-i", "SDKROOT=" + str(sdk)]
+        self.extract(cmd)
+        self.assertEqual([ok for *_, ok in self.rows("compilations")], ["1"])
+        self.assertIn("from_sdk", [name for _, name, *_ in self.rows("variables")])
 
     def test_offset_fields(self):
         self.source.write_text("""\

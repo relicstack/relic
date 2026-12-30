@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Replay include paths set by `env` in a compilation command. Relic now
+  restores the previous search paths before the next command. It omits
+  values of unrelated environment assignments from the argument facts.
 - Schema 27 records the order in which the preprocessor reads project
   headers. Use `header_entries` to distinguish repeated reads from
   directives that the compiler skips.
