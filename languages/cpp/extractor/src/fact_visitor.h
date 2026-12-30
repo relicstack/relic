@@ -492,6 +492,8 @@ public:
     auto result = fd->getDeclaredReturnType();
     auto type = result->isUndeducedType() ? fd->getReturnType() : result;
     writer.row(Rel::func_decl_returns, decl_id, emit_type(type), return_spelling(result));
+    if (auto *alias = return_alias(fd, result))
+      writer.row(Rel::return_aliases, decl_id, emit_alias(alias));
     if (auto *alias = function_alias(fd))
       writer.row(Rel::func_decl_typedefs, decl_id, emit_alias(alias));
     // In C17, a later declaration can inherit a prototype. For example,
@@ -821,6 +823,58 @@ public:
           std::equal(a->param_type_begin(), a->param_type_end(), b->param_type_begin(),
                      [&](QualType x, QualType y) { return ctx.hasSameType(x, y); }))
         return alias;
+    }
+    return nullptr;
+  }
+
+  // Find the first alias in the declared return type. The declaration
+  // can name a whole function type. For example, in
+  // `typedef int Count; typedef Count Getter(void); Getter read_value;`,
+  // the function alias is `Getter` and the return alias is `Count`.
+  // Use the declared return type so a later prototype cannot change it.
+  const TypedefNameDecl *return_alias(const FunctionDecl *fn, QualType type) const {
+    // In `typeof(get) other;`, the source names another function. An
+    // alias in the declaration of `get` is not a type name in `other`.
+    if (auto *info = fn->getTypeSourceInfo())
+      for (auto signature = info->getType(); !signature.isNull() && !isa<FunctionType>(signature);) {
+        if (isa<TypeOfExprType>(signature))
+          return nullptr;
+        auto inner = signature.getSingleStepDesugaredType(ctx);
+        if (inner == signature)
+          break;
+        signature = inner;
+      }
+    while (!type.isNull()) {
+      if (auto *alias = dyn_cast<TypedefType>(type))
+        return alias->getDecl();
+      if (auto *pointer = dyn_cast<PointerType>(type))
+        type = pointer->getPointeeType();
+      else if (auto *array = dyn_cast<ArrayType>(type))
+        type = array->getElementType();
+      else if (auto *function = dyn_cast<FunctionType>(type))
+        type = function->getReturnType();
+      else if (auto *block = dyn_cast<BlockPointerType>(type))
+        type = block->getPointeeType();
+      else if (auto *named = dyn_cast<TypeOfType>(type))
+        // In `typeof_unqual(CI)`, removing `const` can also remove
+        // the name `CI`. Read the operand before that conversion.
+        type = named->getUnmodifiedType();
+      else if (auto *atomic = dyn_cast<AtomicType>(type))
+        type = atomic->getValueType();
+      else if (auto *vector = dyn_cast<VectorType>(type))
+        type = vector->getElementType();
+      else if (auto *attr = dyn_cast<AttributedType>(type))
+        type = attr->getModifiedType();
+      else {
+        // The name in `typeof(x)` belongs to the declaration of `x`.
+        // Follow `typeof(Count)`, which names the type directly.
+        if (isa<TypeOfExprType, AutoType, DecltypeType>(type))
+          break;
+        auto inner = type.getSingleStepDesugaredType(ctx);
+        if (inner == type)
+          break;
+        type = inner;
+      }
     }
     return nullptr;
   }

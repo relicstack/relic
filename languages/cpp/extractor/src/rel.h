@@ -66,6 +66,7 @@
   X(value_reads)                                                              \
   X(compound_types)                                                           \
   X(param_decl_aliases)                                                       \
+  X(return_aliases)                                                           \
   X(member_decls) X(type_decl_functions) X(predefined_names)
 
 enum class Rel {
