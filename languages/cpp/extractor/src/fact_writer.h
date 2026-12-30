@@ -119,6 +119,10 @@ public:
 
   uint32_t compilation_id() const { return compilation; }
 
+  void precompiled_header(std::filesystem::path artifact, std::filesystem::path header, bool created) {
+    headers.push_back({std::move(artifact), std::move(header), created});
+  }
+
   void diagnostic(const char *severity, std::string message, std::filesystem::path path = {}, unsigned line = 0,
                   unsigned column = 0) {
     diagnostics.push_back({severity, std::move(message), std::move(path), line, column});
@@ -171,6 +175,11 @@ public:
       if (d.next_line)
         row(Rel::line_directives, compilation, i, *d.next_line, d.next_file);
     }
+    // A syntax error after a PCH load discards the AST. Keep the load
+    // and allocate both file IDs here so they survive the rollback.
+    for (const auto &h : headers)
+      row(Rel::precompiled_headers, compilation, file_id(h.artifact), file_id(h.header), h.created ? "build" : "load");
+    headers.clear();
     directives.clear();
     diagnostics.clear();
     // A shared header can contribute thousands of nodes to every command.
@@ -334,6 +343,11 @@ private:
     return out;
   }
 
+  struct PrecompiledHeader {
+    std::filesystem::path artifact, header;
+    bool created;
+  };
+  std::vector<PrecompiledHeader> headers;
   struct Directive {
     std::filesystem::path path;
     unsigned line, column;

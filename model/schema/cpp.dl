@@ -54,6 +54,22 @@
 .decl compilation_original_args(compilation_id:Id, index:number, argument:symbol)
 .input compilation_original_args
 
+// precompiled_headers(compilation_id, pch_file_id, header_id, role):
+//   "build" : a build command names an existing PCH that passes Clang's
+//             validation for its input. Two compatible commands can name
+//             the same output. This does not prove which command ran.
+//   "load"  : Clang loaded the PCH before parsing the main file. A later
+//             syntax error keeps this row. A rejected PCH has no load row.
+//   e.g. `clang -x c-header common.h -o common.pch` -> (c1, <common.pch>, <common.h>, "build")
+//        `clang -include-pch common.pch -c a.c`    -> (c2, <common.pch>, <common.h>, "load")
+// joins:
+//   compilation_id : join compilations for the main file and outcome
+//   pch_file_id    : join files for the binary path shared by build and load
+//   header_id      : join files for the input stored in the PCH. With
+//                    -save-temps this can be common.i instead of common.h
+.decl precompiled_headers(compilation_id:Id, pch_file_id:Id, header_id:Id, role:symbol)
+.input precompiled_headers
+
 // diagnostics(compilation_id, index, severity, message, file_id, line, column):
 // a compiler message in emission order, starting at index 0. Relic keeps
 // these rows even when it discards nodes from a failed compilation.

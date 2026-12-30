@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 11 links [precompiled headers](docs/writing-a-query.md#precompiled-headers)
+  to compatible build commands and the source files that loaded them.
+  Rebuild existing databases to use these facts.
 - Schema 7 records the extractor build, project root, compilation times
   and physical line counts. Queries can distinguish generated nodes,
   follow expressions to their owners, and inspect tag declarations,

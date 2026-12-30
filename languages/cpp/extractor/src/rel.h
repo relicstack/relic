@@ -57,6 +57,7 @@
   X(expr_owners)                                                              \
   X(linker_symbols)                                                           \
   X(attribute_arg_labels)                                                     \
+  X(precompiled_headers)                                                      \
   X(offset_fields) X(cfg_nodes) X(cfg_decls)
 
 enum class Rel {
