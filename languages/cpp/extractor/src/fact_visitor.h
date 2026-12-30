@@ -1680,6 +1680,18 @@ public:
     writer.row(Rel::value_reads, node_id(operation), node_id(object), kind, enc_func());
   }
 
+  // A compound assignment can calculate the result in a wider type.
+  // For example, in `unsigned char x = 1; x += 2;`, the addition uses
+  // `int`. The assignment converts the sum back to `unsigned char`.
+  // Keep the calculation types so a query can find that conversion.
+  bool VisitCompoundAssignOperator(CompoundAssignOperator *op) {
+    auto left = emit_type(op->getComputationLHSType());
+    auto result = emit_type(op->getComputationResultType());
+    if (left && result)
+      writer.row(Rel::compound_types, node_id(op), left, result);
+    return true;
+  }
+
   bool VisitBinaryOperator(BinaryOperator *bo) {
     // A compound assignment reads and changes the target. For example,
     // keep the operator in `modifies` for `g += x` and `g |= x`.
