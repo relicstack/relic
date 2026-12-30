@@ -1153,8 +1153,9 @@ void outer(void) {
         self.extract(self.command("-std=c17"))
         functions = {f: name for f, name, *_ in self.rows("functions")}
         uses = self.rows("predefined_names")
-        # Only the body of `f` has a function name. Both uses inside
-        # `outer` refer to its array, including the use in the prototype.
+        # The parameter list of `f` occurs outside its body. Only the use
+        # in the body refers to the array for `f`. The prototype of `g`
+        # occurs inside `outer`. Both uses there refer to the array for `outer`.
         self.assertCountEqual([functions[f] for *_, f in uses], ["f", "outer", "outer"])
         self.assertEqual(len({a for _, a, *_ in uses}), 2)
 
@@ -1615,7 +1616,9 @@ struct Pair { int member; } pair = { .member = (Other)1 };
              (15, "UnaryExprOrTypeTraitExpr", "0", "Count", "0"),
              (16, "CStyleCastExpr", "0", "Other", "1")],
         )
-        # Both casts have the same location. The left operand uses `Count`.
+        # Both casts expand at the same macro call. Check the left
+        # operand separately. That operand uses `Count`. A join on
+        # the location alone would give the left operand both type names.
         left = next(child for e, child, pos, _ in self.rows("expr_child") if exprs[e] == "Add" and pos == "0")
         self.assertEqual([uses[u] for e, _, u, _ in parts if e == left], ["Count"])
 

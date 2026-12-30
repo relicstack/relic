@@ -1,5 +1,5 @@
-// Test: Keep the names and types at each declaration of `read_count`.
-// Regression: A join on the function ID gives both sites the same return name and loses the array bound.
+// Test: Keep `Count` and `values[4]` on the prototype of `read_count`.
+// Regression: A join on the function ID loses the type at each declaration.
 typedef int Count;
 Count
 read_count(int values[4]);

@@ -1,5 +1,5 @@
-// Test: Link local tags and aliases to the function that declares them.
-// Regression: An inner tag can belong to a record and have no declaration statement of its own.
+// Test: Link each local `struct Item` and alias `Value` to its function.
+// Regression: A search for declaration statements misses the tag inside `struct Outer`.
 struct Global { int x; };
 void first(void) {
     struct Outer { struct Item { int x; } item; };
