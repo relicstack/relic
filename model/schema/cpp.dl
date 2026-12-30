@@ -312,6 +312,20 @@ compilation_nodes(unit, node) :-
 .decl param_decl_types(site_id:Id, type_id:Id, declared_type_id:Id)
 .input param_decl_types
 
+// `param_decl_aliases(site_id, alias_id)`: the alias in the parameter type
+// at one declaration. The prototype can use an alias even if the definition
+// uses the underlying type.
+//   e.g. `typedef int Count; void f(Count x); void f(int x) {}` -> `(<prototype x>, <Count>)`
+//   In `Count *p` or `Count a[4]`, the alias is `Count`. For a callback,
+//   follow the return type. In `void (*cb)(Count)`, the nested parameter
+//   uses `Count`. The outer parameter `cb` has no row.
+// joins:
+//   `site_id`  : join `param_decls` for the parameter name, function declaration
+//                and index. Join `param_decl_types` for the complete type.
+//   `alias_id` : join `typedefs` for the name and the underlying type
+.decl param_decl_aliases(site_id:Id, alias_id:Id)
+.input param_decl_aliases
+
 // param_array_bounds(decl_id, index, expr_id, modifier): the outer
 // brackets written on a function parameter, before conversion to a pointer.
 //   e.g. `void copy(int n, int a[static n]);` -> (d, 1, <n>, "static")
