@@ -109,21 +109,31 @@ CHECK(check(a) ||
       check(b));
 ```
 
-Use `get_location` to highlight the whole `CHECK` invocation. Use
-`written_locations` to point to each `check` call inside the argument.
-The call to `sink` comes from the macro body, so its location stays at
-`CHECK`. Both relations use inclusive end positions.
+Use `get_location` to highlight each call to `check`. Use
+`get_expansion_location` to highlight the full `CHECK` invocation.
+The macro definition supplies the call to `sink`, so both helpers
+return the range of `CHECK` for that call. Both ranges include the
+last character.
+
+The following query shows both positions for each call. The helpers
+return both line numbers before the two columns.
 
 ```souffle
-#include "schema/cpp.dl"
+#include "lib/stdlib.dl"
 
-.decl result(call_id:Id, name:symbol, file:symbol, line:number, col:number)
+.decl result(call_id:Id, name:symbol, file:symbol, line:number, col:number, outer_line:number, outer_col:number)
 .output result
 
-result(call_id, name, file, line, col) :-
+result(call_id, name, file, line, col, outer_line, outer_col) :-
     calls(call_id, _, target, _), functions(target, name, _, _),
-    written_locations(call_id, f, line, col, _, _), files(f, file).
+    get_location(call_id, file, line, _, col, _),
+    get_expansion_location(call_id, file, outer_line, _, outer_col, _).
 ```
+
+The schema relation `written_locations` supplies the range for
+`get_location`. The relation `locations` supplies the range for
+`get_expansion_location`. Both relations use a file ID and put each
+column immediately after the corresponding line.
 
 Use `macro_arg_locations` alone to select only expressions with a
 written argument range. Keep the expression ID when counting calls.
