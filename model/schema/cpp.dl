@@ -1336,6 +1336,47 @@ compilation_nodes(unit, node) :-
 .decl macro_token_spellings(compilation_id:Id, use_id:Id, index:number, text:symbol, file_id:Id, line:number, column:number, is_argument:number)
 .input macro_token_spellings
 
+// `macro_arg_locations(expr_id, file_id, begin_line, begin_column, end_line, end_column)`:
+// Use `macro_arg_locations` to find an expression inside a macro argument.
+// The `locations` table gives the range of the full macro invocation.
+//
+// For example, a single argument can contain two calls to `f`.
+//   `#define CHECK(test) sink(test)`
+//   `CHECK(f(x) || f(y));`
+// In `macro_arg_locations`, one row covers `f(x)` and a second row covers `f(y)`.
+// The definition of `CHECK` supplies the call to `sink`. The call to `sink`
+// has no row in `macro_arg_locations`.
+//
+// If a macro uses an argument twice, two expression IDs can have the
+// same range. Keep `expr_id` to count both expressions.
+//   `expr_id` : join `exprs` for the expression or `calls` for a direct call
+//   `file_id` : join `files` for the path. Lines and byte columns start at `1`.
+//             The range includes the last byte.
+.decl macro_arg_locations(expr_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
+.input macro_arg_locations
+
+// `written_locations`: use the range in the argument if one exists.
+// Otherwise, use the range from `locations`. In the `CHECK` example above,
+// a query can find each call to `f` and still find the call to `sink` at `CHECK`.
+//
+// A nested macro can add parentheses around a call. The parentheses
+// change which expression covers the full expansion of the nested macro.
+//   `#define CHECK(test) sink(test)`
+//   `#define GET(n) f(n)`
+//   `#define WRAP(n) (f(n))`
+//   `CHECK(GET(x));`
+//   `CHECK(WRAP(x));`
+// `GET(x)` expands to exactly `f(x)`. For the call to `f`, `written_locations`
+// gives the range of `GET(x)`. `WRAP(x)` expands to `(f(x))`. Only the expression
+// with the parentheses covers all of `WRAP(x)`. For the call inside the
+// parentheses, `written_locations` uses the full range of `CHECK(WRAP(x))`.
+.decl written_locations(node_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
+written_locations(id, file, line, col, last, end_col) :-
+    macro_arg_locations(id, file, line, col, last, end_col).
+written_locations(id, file, line, col, last, end_col) :-
+    locations(id, file, line, col, last, end_col),
+    !macro_arg_locations(id, _, _, _, _, _).
+
 // macro_generated_by(node_id, use_id): the expansion that supplied
 // the expression's main token or the first token of a statement.
 //   e.g. `#define PAIR INC(1) + INC(2)` -> the outer + belongs to PAIR.

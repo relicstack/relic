@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Schema 12 keeps [expression ranges inside macro arguments](docs/writing-a-query.md#find-a-call-inside-a-macro-argument).
+  Rebuild existing databases to query the written range alongside the
+  macro invocation.
 - Schema 11 links [precompiled headers](docs/writing-a-query.md#precompiled-headers)
   to compatible build commands and the source files that loaded them.
   Rebuild existing databases to use these facts.

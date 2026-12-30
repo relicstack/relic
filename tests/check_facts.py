@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 11)
+        self.assertEqual(self.metadata["schema_version"], 12)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1933,6 +1933,120 @@ int x __attribute__((section("a  b")));
         parents = dict(self.rows("folder_parents"))
         folder = dict(self.rows("file_folders"))[header]
         self.assertEqual(parents[parents[folder]], root)
+
+    def test_macro_arg_locations(self):
+        self.load_fixture("macro_arg_locations")
+        self.extract(self.command())
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        calls = {c: names[target] for c, _, target, _ in self.rows("calls")}
+        files = dict(self.rows("files"))
+        spans = {e: tuple(map(int, coords)) for e, _, *coords in self.rows("locations")}
+        written = {}
+        for e, f, *coords in self.rows("macro_arg_locations"):
+            self.assertEqual(files[f], str(self.source))
+            self.assertNotIn(e, written)
+            written[e] = tuple(map(int, coords))
+
+        # The first `CHECK` argument contains two calls on different lines.
+        # Each call must have its own range inside the same invocation.
+        self.assertCountEqual([written[c] for c in calls if c in written], [
+            (12, 11, 12, 18), (13, 11, 13, 18), (14, 13, 14, 20), (15, 16, 15, 23),
+            (16, 16, 16, 23), (16, 16, 16, 23), (17, 15, 17, 22), (17, 25, 17, 32),
+        ])
+        self.assertCountEqual([spans[c] for c in calls if c in written and written[c][0] in (12, 13)],
+                              [(12, 5, 13, 19)] * 2)
+        self.assertEqual([written[e] for e, k, _ in self.rows("exprs") if k == "LOr"],
+                         [(12, 11, 13, 18)])
+        # The definitions of `TWICE` and `JOIN` supply the plus signs.
+        # No argument contains the sum, so neither sum can have a row.
+        self.assertFalse(any(e in written for e, k, _ in self.rows("exprs") if k == "Add"))
+        self.assertTrue(all(calls[c] == "check" for c in calls if c in written))
+
+        result = json.loads(self.relic("query", self.root / "calls.dl", "--db", self.db, "--format", "json"))
+        self.assertCountEqual([(str(r["id"]), r["callee"], r["file"], r["line"], r["col"],
+                                r["last_line"], r["last_col"]) for r in result["result"]],
+                              [(c, name, str(self.source), *written.get(c, spans[c])) for c, name in calls.items()])
+
+    def test_nested_macro_arg_ranges(self):
+        self.source.write_text("""\
+#define ID(x) x
+#define SUM 1 + 2
+#define LIMIT 20
+#define AGAIN(x) ID(x)
+#define CAT(x,y) x##y
+int check(int);
+int f(int n) {
+    return ID(SUM * 3) + (AGAIN(check(n) == LIMIT)) + ID(CAT(che,ck)(n));
+}
+""")
+        self.extract(self.command())
+        lines = self.source.read_text().splitlines()
+        kinds = {e: kind for e, kind, _ in self.rows("exprs")}
+        ranges = []
+        for e, _, line, col, last, end in self.rows("macro_arg_locations"):
+            self.assertEqual(line, last)
+            ranges.append((kinds[e], lines[int(line) - 1][int(col) - 1:int(end)]))
+        # The macro `SUM` changes the meaning of the multiplication.
+        # Clang reads `SUM * 3` as `1 + 2 * 3`. The source has no separate
+        # text for `2`, so only the full sum has a source range.
+        self.assertNotIn("Mul", [kind for kind, _ in ranges])
+        self.assertIn(("Add", "SUM * 3"), ranges)
+        self.assertIn(("EQ", "check(n) == LIMIT"), ranges)
+        self.assertIn(("IntegerLiteral", "LIMIT"), ranges)
+        self.assertCountEqual([text for kind, text in ranges if kind == "CallExpr"],
+                              ["check(n)", "CAT(che,ck)(n)"])
+
+    def test_macro_arg_rescan(self):
+        # The two macros differ only in the use of `##` before `__VA_ARGS__`.
+        # The `##` operator can change when Clang expands `NAME`. The calls
+        # to `check` in `LOG` and `LOG2` must still point to `NAME(n)`.
+        self.source.write_text("""\
+#define LOG(f, ...) sink(f, ##__VA_ARGS__)
+#define LOG2(f, ...) sink(f, __VA_ARGS__)
+#define NAME check
+#define LIMIT 20
+#define JOIN(a, b) a + b
+#define GET(n) check(n)
+#define WRAP(n) (check(n))
+int check(int);
+void sink(int, ...);
+void f(int n) {
+    LOG(n, NAME(n), check(n) == LIMIT, JOIN(n, n), GET(n), WRAP(n));
+    LOG2(n, NAME(n), check(n) == LIMIT, JOIN(n, n), GET(n), WRAP(n));
+}
+""")
+        self.extract(self.command())
+        lines = self.source.read_text().splitlines()
+        kinds = {e: kind for e, kind, _ in self.rows("exprs")}
+        ranges = []
+        for e, _, line, col, last, end in self.rows("macro_arg_locations"):
+            self.assertEqual(line, last)
+            if kinds[e] in ("CallExpr", "EQ", "Add", "ParenExpr"):
+                ranges.append((int(line), kinds[e], lines[int(line) - 1][int(col) - 1:int(end)]))
+
+        # `GET` expands to `check(n)`. `WRAP` adds parentheses around `check(n)`.
+        # The range of `WRAP(n)` includes the parentheses. The call inside
+        # the parentheses has no separate range in the argument.
+        expected = [("CallExpr", "NAME(n)"), ("EQ", "check(n) == LIMIT"),
+                    ("CallExpr", "check(n)"), ("Add", "JOIN(n, n)"),
+                    ("CallExpr", "GET(n)"), ("ParenExpr", "WRAP(n)")]
+        self.assertCountEqual(ranges, [(line, kind, text) for line in (11, 12) for kind, text in expected])
+
+    def test_macro_arg_in_header(self):
+        header = self.root / "check.h"
+        header.write_text("""\
+#define PASS(x) x
+int check(int);
+static int f(int n) { return PASS(check(n)); }
+""")
+        self.source.write_text('#include "check.h"\n#ifdef BAD\n#error bad\n#endif\n')
+        self.extract(self.command(), self.command("-DBAD"))
+        files = dict(self.rows("files"))
+        calls = {c for c, *_ in self.rows("calls")}
+        self.assertEqual([(files[f], *pos) for c, f, *pos in self.rows("macro_arg_locations") if c in calls],
+                         [(str(header), "3", "35", "3", "42")])
+        self.assertTrue({c for c, *_ in self.rows("macro_arg_locations")} <=
+                        {e for e, *_ in self.rows("exprs")})
 
     def test_macro_token_spellings(self):
         self.load_fixture("macro_spellings")

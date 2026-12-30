@@ -1,0 +1,9 @@
+// Test: Use the argument range for `check` and the full range of `CHECK` for `sink`.
+// Regression: The query gives one call two ranges or combines two calls.
+#include "schema/cpp.dl"
+
+.decl result(id:Id, callee:symbol, file:symbol, line:number, col:number, last_line:number, last_col:number)
+.output result
+result(id, callee, file, line, col, last_line, last_col) :-
+    calls(id, _, target, _), functions(target, callee, _, _),
+    written_locations(id, f, line, col, last_line, last_col), files(f, file).

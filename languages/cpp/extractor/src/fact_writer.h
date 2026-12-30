@@ -394,30 +394,36 @@ inline SourceLocation last_character(SourceManager &sm, const LangOptions &lang,
   return end;
 }
 
-// intern the file and write a `locations` row for `id` spanning begin..end.
+// Record the file ID and the first and last positions of a node.
+// Use the absolute path to find or create the file ID.
+// By default, emit_location writes to the locations table.
+// For a macro, locations records the full invocation.
+// Use macro_arg_locations to record a range inside a macro argument.
 inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
-                          CharSourceRange range) {
+                          CharSourceRange range, Rel relation = Rel::locations) {
   PresumedLoc b = sm.getPresumedLoc(range.getBegin());
   if (b.isInvalid())
     return;
 
   SourceLocation end = last_character(sm, lang, range);
   PresumedLoc e = sm.getPresumedLoc(end);
-  // Absolute + normalized so a file has one identity regardless of how it was spelled.
+  // Convert paths such as ./src/a.c and src/a.c to the same absolute
+  // path. Both names must give the same file ID.
   auto absolute = [&](const char *name) {
     llvm::SmallString<256> path(name);
     sm.getFileManager().makeAbsolutePath(path);
     return std::filesystem::path(std::string(path)).lexically_normal();
   };
   auto normalized = absolute(b.getFilename());
-  // A locations row has only one file. Do not mix coordinates from two
-  // files when a declaration crosses an #include or a #line directive.
+  // Each source range has only one file ID. A declaration can cross
+  // an #include or a #line directive. If the file changes, use the
+  // start position for both ends of the range.
   if (!e.isValid() ||
       (llvm::StringRef(b.getFilename()) != e.getFilename() && normalized != absolute(e.getFilename())) ||
       e.getLine() < b.getLine() || (e.getLine() == b.getLine() && e.getColumn() < b.getColumn()))
     e = b;
   uint32_t file_id = writer.file_id(normalized);
-  writer.row(Rel::locations, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn());
+  writer.row(relation, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn());
 }
 
 // Key an event on its location and configuration-dependent fields.
