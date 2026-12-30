@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 12)
+        self.assertEqual(self.metadata["schema_version"], 13)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1005,6 +1005,122 @@ int bytes(char *buf) { return ((int *)buf)[1]; }
         self.extract()
         names = {node: name for node, name, *_ in self.rows("variables")}
         self.assertCountEqual([names[v] for _, v, _, _ in self.rows("subscript_refs")], ["p", "q", "buf"])
+
+    def test_field_accesses(self):
+        self.load_fixture("field_accesses")
+        self.extract(self.command())
+        names = {field: name for field, name, *_ in self.rows("fields")}
+        refs = {e: names[field] for e, field, _ in self.rows("member_refs")}
+        files = dict(self.rows("files"))
+        access = self.rows("field_accesses")
+        # Each access through the unnamed union also has an implicit step.
+        # Only the named field has a position that a query can highlight.
+        self.assertIn("", refs.values())
+        self.assertCountEqual([e for e, *_ in access], [e for e, name in refs.items() if name])
+        # The two copies of `p->value` in `TWICE` have different IDs.
+        # Both refer to the same token. The definition of `GET` supplies
+        # the name, so its range covers the invocation.
+        lines = self.source.read_text().splitlines()
+        actual = []
+        for e, f, line, col, last, end, name, origin in access:
+            self.assertEqual(files[f], str(self.source))
+            self.assertEqual(name, refs[e])
+            self.assertEqual(line, last)
+            text = lines[int(line) - 1][int(col) - 1:int(end)]
+            actual.append((int(line), int(col), text, int(origin)))
+        self.assertCountEqual(actual, [
+            (13, 8, "item", 0), (13, 13, "value", 0), (13, 24, "value", 0),
+            (15, 9, "flag", 0), (16, 23, "value", 0), (16, 32, "GET(p)", 1),
+            (16, 44, "NAME", 1), (17, 17, "value", 0), (17, 35, "value", 0),
+            (17, 35, "value", 0), (18, 14, "CAT(val, ue)", 1), (18, 37, "NAME", 1),
+        ])
+        spans = {e: tuple(map(int, coords)) for e, _, *coords in self.rows("locations")}
+        self.assertCountEqual([spans[e] for e, _, line, *_ in access if line in ("13", "15")], [
+            (13, 5, 13, 11), (13, 5, 13, 17), (13, 21, 13, 28), (14, 5, 15, 12),
+        ])
+
+    def test_nested_field_macro(self):
+        self.source.write_text("""\
+struct S { int value; };
+#define GET(p) ((p)->value)
+#define ID(x) x
+int read(struct S *p) { return ID(GET(p)) + ID(p->value); }
+""")
+        self.extract(self.command())
+        # In `ID(GET(p))`, the inner macro supplies the name. In
+        # `ID(p->value)`, the caller supplies the name.
+        self.assertCountEqual([row[2:] for row in self.rows("field_accesses")], [
+            ["4", "35", "4", "40", "value", "1"],
+            ["4", "51", "4", "55", "value", "0"],
+        ])
+
+    def test_external_field_access(self):
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "api.h").write_text("struct State { int value; };")
+            self.source.write_text('#include "api.h"\nvoid set(struct State *p) { p->value = 1; }\n')
+            self.extract(self.command("-I", external))
+        self.assertFalse(self.rows("fields"))
+        (expr, _, _), = self.rows("member_refs")
+        (node, f, *position), = self.rows("field_accesses")
+        self.assertEqual(node, expr)
+        self.assertEqual(dict(self.rows("files"))[f], str(self.source))
+        self.assertEqual(position, ["2", "32", "2", "36", "value", "0"])
+
+    def test_cpp_field_access(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+struct S {
+    int value;
+    enum { constant };
+    int read() { return value; }
+};
+int test(S s) { return s.read() + s.constant + s.value; }
+""")
+        self.extract(self.command("-std=c++17"))
+        # The implicit `this` in `read` still has a written field name.
+        # The method and the enum constant have no `field_accesses` rows.
+        self.assertEqual(len(self.rows("member_refs")), 4)
+        self.assertCountEqual([r[2:] for r in self.rows("field_accesses")], [
+            ["4", "25", "4", "29", "value", "0"],
+            ["6", "50", "6", "54", "value", "0"],
+        ])
+
+    def test_implicit_cpp_field_accesses(self):
+        self.source = self.root / "unit.cpp"
+        self.source.write_text("""\
+struct Part { Part &operator=(const Part &); };
+struct Box { Part item; Box &operator=(const Box &) = default; };
+void copy(Box &a, Box &b) { a = b; }
+struct Base { int value; };
+struct Derived : Base {};
+int read(Derived d) {
+    auto [binding] = d;
+    return binding + d.Base::value;
+}
+""")
+        self.extract(self.command("-std=c++17"))
+        # The default assignment copies `item`. The binding reads `value`.
+        # Only the qualified access on line 8 contains a field name.
+        self.assertEqual([r[2:] for r in self.rows("field_accesses")],
+                         [["8", "30", "8", "34", "value", "0"]])
+
+    def test_field_access_variants(self):
+        self.source.write_text("""\
+struct Pair { int left, right; };
+int read(struct Pair *p) { return p->SIDE; }
+""")
+        self.extract(self.command("-DSIDE=left"), self.command("-DSIDE=right"))
+        units = {node: unit for unit, node in self.membership()}
+        names = {field: name for field, name, *_ in self.rows("fields")}
+        refs = {e: names[field] for e, field, _ in self.rows("member_refs")}
+        selected = {unit: arg.split("=")[1] for unit, _, arg in self.rows("compilation_args")
+                    if arg.startswith("-DSIDE=")}
+        accesses = self.rows("field_accesses")
+        self.assertCountEqual([row[-2] for row in accesses], ["left", "right"])
+        for e, _, line, col, last, end, name, origin in accesses:
+            self.assertEqual(name, selected[units[e]])
+            self.assertEqual(name, refs[e])
+            self.assertEqual((line, col, last, end, origin), ("2", "38", "2", "41", "1"))
 
     def test_offset_fields(self):
         self.source.write_text("""\

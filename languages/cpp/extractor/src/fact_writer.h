@@ -421,8 +421,11 @@ inline SourceLocation last_character(SourceManager &sm, const LangOptions &lang,
 // By default, `emit_location` writes to the `locations` table.
 // For a macro, `locations` records the full invocation.
 // Use `macro_arg_locations` to record a range inside a macro argument.
+// A relation can add columns after the range. For example, `field_accesses`
+// includes the name of the field even if the declaration is outside the project.
+template <class... Details>
 inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptions &lang, uint32_t id,
-                          CharSourceRange range, Rel relation = Rel::locations) {
+                          CharSourceRange range, Rel relation = Rel::locations, const Details &...details) {
   PresumedLoc b = sm.getPresumedLoc(range.getBegin());
   if (b.isInvalid())
     return;
@@ -445,7 +448,7 @@ inline void emit_location(FactWriter &writer, SourceManager &sm, const LangOptio
       e.getLine() < b.getLine() || (e.getLine() == b.getLine() && e.getColumn() < b.getColumn()))
     e = b;
   uint32_t file_id = writer.file_id(normalized);
-  writer.row(relation, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn());
+  writer.row(relation, id, file_id, b.getLine(), b.getColumn(), e.getLine(), e.getColumn(), details...);
 }
 
 // Identify a preprocessor event by kind, file position and details.

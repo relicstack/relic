@@ -59,7 +59,7 @@
   X(linker_symbols)                                                           \
   X(attribute_arg_labels)                                                     \
   X(precompiled_headers)                                                      \
-  X(offset_fields) X(cfg_nodes) X(cfg_decls)
+  X(offset_fields) X(cfg_nodes) X(cfg_decls) X(field_accesses)
 
 enum class Rel {
 #define X(name) name,
