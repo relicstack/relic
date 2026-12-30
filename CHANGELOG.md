@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Schema 20 records the alias in each parameter declaration in
+  `param_decl_aliases`. A prototype and a definition can use different names.
 - Schema 19 records the calculation types in `compound_types` for
   assignments such as `x += 2`. The stored value can have a narrower type.
 - Schema 18 records ordinary value conversions and reads in updates

@@ -443,6 +443,9 @@ public:
         // `int *a`. Both declarations share a parameter ID. Use the site
         // ID to keep the array type on the prototype.
         writer.row(Rel::param_decl_types, site, tid, declared_type(param, tid));
+        if (auto *info = param->getTypeSourceInfo())
+          if (auto *alias = written_alias(info->getTypeLoc()))
+            writer.row(Rel::param_decl_aliases, site, emit_alias(alias));
         // `VisitVarDecl` skips parameters in prototypes. Keep the attributes
         // from the prototype so a query can find `nonnull` on the parameter
         // in the body, even if the definition changes the parameter name.
@@ -819,6 +822,17 @@ public:
                      [&](QualType x, QualType y) { return ctx.hasSameType(x, y); }))
         return alias;
     }
+    return nullptr;
+  }
+
+  // Find the alias that supplies the type in a declarator. For example,
+  // in `Count (*cb)(Other)`, follow the pointer to the return type `Count`.
+  // The name `Other` belongs to the parameter of the callback. Stop at
+  // the first alias so a chain of aliases keeps the name in the source.
+  static const TypedefNameDecl *written_alias(TypeLoc loc) {
+    for (; loc; loc = next_decl_type(loc))
+      if (auto alias = loc.getAs<TypedefTypeLoc>())
+        return alias.getTypePtr()->getDecl();
     return nullptr;
   }
 

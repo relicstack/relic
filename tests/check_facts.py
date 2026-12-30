@@ -45,7 +45,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 19)
+        self.assertEqual(self.metadata["schema_version"], 20)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1705,6 +1705,28 @@ void qualified(int *volatile p) { p -= 1; }
              ("x += 1", "unsigned int", "unsigned int", "unsigned int"),
              ("p += 2", "int *", "int *", "int *"),
              ("p -= 1", "int *", "int *volatile", "int *volatile")],
+        )
+
+    def test_parameter_aliases(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef int Other;
+void take(Count x, Other *p);
+void take(Other x, int *p) {}
+typedef Count Total;
+typedef Count Handler(Other);
+void apply(Total a[4], Count (*cb)(Other), void (*notify)(Count), Handler h);
+void unnamed(const Count *, Other);
+""")
+        self.extract()
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        params = {s: (decl, pos, name) for s, decl, pos, _, name in self.rows("param_decls")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual(
+            [(lines[params[s][0]], *params[s][1:], aliases[a]) for s, a in self.rows("param_decl_aliases")],
+            [(3, "0", "x", "Count"), (3, "1", "p", "Other"), (4, "0", "x", "Other"),
+             (7, "0", "a", "Total"), (7, "1", "cb", "Count"), (7, "3", "h", "Handler"),
+             (8, "0", "", "Count"), (8, "1", "", "Other")],
         )
 
     def test_offset_fields(self):
