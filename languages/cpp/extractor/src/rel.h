@@ -70,6 +70,7 @@
   X(return_aliases)                                                           \
   X(tag_decl_forms)                                                           \
   X(stmt_expr_values)                                                         \
+  X(record_layouts) X(record_fields)                                          \
   X(member_decls) X(type_decl_functions) X(predefined_names)
 
 enum class Rel {

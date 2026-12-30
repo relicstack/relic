@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Schema 25 records the size, alignment and fields of each record definition.
+  Join `record_layouts` and `record_fields` on the declaration ID to select
+  one layout when build options change the same type.
+  Skip field measurements when a C++ template still needs a type or value.
+  Relic could stop before it reached the next definition.
 - Schema 24 links a GNU statement expression to the expression that
   supplies its value. Use `stmt_expr_values` to follow the result.
 - Keep unnamed bit-fields in the record layout. Follow accesses through

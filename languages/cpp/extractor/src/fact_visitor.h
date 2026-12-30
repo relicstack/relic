@@ -15,6 +15,7 @@
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TargetInfo.h"
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
 #include "llvm/ADT/DenseSet.h"
@@ -632,7 +633,7 @@ public:
     return "Other";
   }
 
-  bool has_tag_site(TagDecl *decl) {
+  bool has_tag_site(const TagDecl *decl) {
     return !decl->isImplicit() && !decl->isInvalidDecl() && decl->getLocation().isValid() &&
            type_id(ctx.getCanonicalTagType(decl));
   }
@@ -723,6 +724,94 @@ public:
     emit_location(site, decl);
   }
 
+  // Check whether Clang can measure a written record definition. A
+  // forward declaration has no fields. A template can depend on a type
+  // that the caller has not yet supplied.
+  bool has_record_layout(const RecordDecl *rd) {
+    return rd->isCompleteDefinition() && !rd->isDependentType() && has_tag_site(rd);
+  }
+
+  // Check alignment on the record, the field and the type alias. For
+  // example, `alignas(N) int x;` can move `x` even though `int` has a
+  // known size. Clang needs a value for the template argument `N`.
+  static bool needs_alignment(const Decl *decl) {
+    for (const auto *attr : decl->specific_attrs<AlignedAttr>())
+      if (attr->isAlignmentDependent())
+        return true;
+    return false;
+  }
+
+  // Check the storage that a field needs before Clang calculates offsets.
+  // For example, in `template<class T> struct A { T *p[2]; };` the
+  // array stores two pointers. The size of `T` does not affect the
+  // size of a pointer. An array of two objects of type `T` needs the
+  // size of each object.
+  bool needs_template_size(QualType type) {
+    // A type alias can have its own alignment. Check each alias
+    // before replacing the name with its underlying type.
+    for (;;) {
+      if (auto *alias = dyn_cast<TypedefType>(type); alias && needs_alignment(alias->getDecl()))
+        return true;
+      auto inner = type.getSingleStepDesugaredType(ctx);
+      if (inner == type)
+        break;
+      type = inner;
+    }
+    if (auto *array = ctx.getAsArrayType(type))
+      return isa<DependentSizedArrayType>(array) || needs_template_size(array->getElementType());
+    if (!type->isDependentType())
+      return false;
+    if (auto *record = type->getAsRecordDecl())
+      return needs_template_layout(record);
+    if (auto *enumeration = type->getAs<EnumType>()) {
+      // An earlier declaration can give the integer type. The later
+      // definition can add an alignment that depends on a template
+      // argument. Use the definition whenever Clang has one.
+      auto *decl = enumeration->getDecl()->getDefinitionOrSelf();
+      auto base = decl->getIntegerType();
+      return needs_alignment(decl) || base.isNull() || base->isDependentType();
+    }
+    // A pointer to a member can depend on the inheritance model on
+    // Microsoft targets. The Itanium ABI fixes the size for each kind
+    // of member pointer, even before the class definition is complete.
+    if (type->isMemberPointerType())
+      return !ctx.getTargetInfo().getCXXABI().isItaniumFamily();
+    return !type->isPointerType() && !type->isReferenceType();
+  }
+
+  // Check whether a template argument can change a field offset.
+  // For example, `template<class T> struct A { int n; };` always has
+  // the same field. In `template<class T> struct B { T x; int n; };`,
+  // the size of `x` determines where `n` starts. Clang cannot calculate
+  // either offset until the compiler knows the type of `T`.
+  bool needs_template_layout(const RecordDecl *rd) {
+    if (!rd->isDependentType())
+      return false;
+    rd = rd->getDefinition();
+    if (!rd || rd->isInvalidDecl())
+      return true;
+    // A nested record can refer back to a record under examination.
+    // Keep the result unknown until all fields have a known size.
+    auto [it, first] = pending_layouts.try_emplace(rd, true);
+    if (!first)
+      return it->second;
+    // A nested class can inherit from its enclosing template. Clang
+    // excludes that base from `hasAnyDependentBases()`. Check each
+    // base type because its size also affects the first field offset.
+    if (auto *cxx = dyn_cast<CXXRecordDecl>(rd))
+      for (const auto &base : cxx->bases())
+        if (base.getType()->isDependentType())
+          return true;
+    if (needs_alignment(rd))
+      return true;
+    for (const FieldDecl *field : rd->fields())
+      if (needs_template_size(field->getType()) || needs_alignment(field) ||
+          (field->isBitField() && field->getBitWidth()->isValueDependent()))
+        return true;
+    pending_layouts[rd] = false;
+    return false;
+  }
+
   bool VisitRecordDecl(RecordDecl *rd) {
     if (!rd->isCompleteDefinition() || rd->isInvalidDecl())
       return true;
@@ -741,6 +830,18 @@ public:
     emit_attributes(record_tid, rd);
     emit_comment_binding(record_tid, rd);
 
+    // Keep the declaration above even when the fields have no layout yet.
+    if (needs_template_layout(rd))
+      return true;
+
+    // Two commands can give the same record type different layouts.
+    // Keep the measurements and field IDs on the definition so a query
+    // can choose the layout for one command through `compilation_nodes`.
+    auto site = has_record_layout(rd) ? node_id(rd) : 0;
+    if (site)
+      writer.row(Rel::record_layouts, site, ctx.getTypeSizeInChars(rt).getQuantity(),
+                 ctx.getTypeAlignInChars(rt).getQuantity());
+
     // Keep each field in declaration order. Record the type and location
     // of each field separately.
     for (FieldDecl *field : rd->fields()) {
@@ -750,6 +851,8 @@ public:
         continue;
       }
 
+      if (site)
+        writer.row(Rel::record_fields, site, fid);
       if (field->isImplicit())
         writer.row(Rel::generated_nodes, fid, "Field");
 
@@ -3255,6 +3358,14 @@ private:
         // A build option can add a variable after the closing brace
         // without changing the source range of the tag itself.
         sites.AddBoolean(standalone_tag(tag));
+        // With `-fpack-struct=1`, the only field in `struct S { int n; };`
+        // still starts at byte zero. The alignment of `S` can change even
+        // when all field positions stay the same.
+        if (auto *rd = dyn_cast<RecordDecl>(tag); rd && visitor.has_record_layout(rd)) {
+          auto type = visitor.ctx.getCanonicalTagType(rd);
+          sites.AddInteger(visitor.ctx.getTypeSizeInChars(type).getQuantity());
+          sites.AddInteger(visitor.ctx.getTypeAlignInChars(type).getQuantity());
+        }
         auto it = visitor.decl_index.scopes.find(tag);
         sites.AddString(it == visitor.decl_index.scopes.end() ? type_scope(tag) : it->second);
         // A macro can change the name of the enclosing function while
@@ -3522,6 +3633,7 @@ private:
   std::unordered_set<uint32_t> emitted_aliases;
   llvm::SmallPtrSet<const FunctionDecl *, 32> emitted_functions;
   llvm::SmallPtrSet<const EnumDecl *, 8> referenced_enums;
+  llvm::DenseMap<const RecordDecl *, bool> pending_layouts;
   llvm::DenseMap<const FieldDecl *, uint32_t> field_ids;
   std::unordered_map<const EnumDecl *, uint32_t> enum_ids;
   std::unordered_map<const void *, std::string> type_suffixes[3];
