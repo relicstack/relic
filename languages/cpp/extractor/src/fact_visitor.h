@@ -48,6 +48,7 @@ public:
     explicit DeclarationIndex(SourceManager &sm) : sm(sm) {}
     std::unordered_map<const TagDecl *, const char *> scopes;
     std::unordered_set<const TagDecl *> declarations;
+    llvm::DenseMap<const TagDecl *, const FunctionDecl *> tag_functions;
 
     std::vector<const NamedDecl *> symbols;
 
@@ -83,15 +84,22 @@ public:
                                                       (var->isFileVarDecl() || var->hasExternalStorage()))
           symbols.push_back(var->getMostRecentDecl());
       }
+      auto *previous_function = parameter_function;
       auto *previous = owner;
       if (isa<TypedefNameDecl>(decl))
         owner = "Typedef";
-      else if (isa<ParmVarDecl>(decl))
+      else if (auto *param = dyn_cast<ParmVarDecl>(decl)) {
         owner = "Prototype";
-      else if (isa<TagDecl>(decl))
+        // Start at a parameter of the function itself. A return type
+        // can contain a callback type that several declarations share.
+        // Its parameters do not belong to any of those functions.
+        if (auto *fn = dyn_cast_or_null<FunctionDecl>(param->getDeclContext()))
+          parameter_function = fn;
+      } else if (isa<TagDecl>(decl))
         owner = nullptr;
       bool ok = DynamicRecursiveASTVisitor::TraverseDecl(decl);
       owner = previous;
+      parameter_function = previous_function;
       return ok;
     }
 
@@ -99,13 +107,22 @@ public:
       // Check expressions inside the type too. For example, the array bound
       // in `typedef int A[sizeof(struct T { int n; })];` defines `struct T`.
       if (owner)
-        if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned())
+        if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned()) {
           scopes[tag.getDecl()] = owner;
+          // A callback parameter can declare a tag. For example, in
+          // `void f(void (*cb)(struct S *));`, Clang can put the declaration
+          // of `S` at file scope in the AST. Save the link to `f` while
+          // we visit its parameter list. A use of an existing tag does
+          // not change the function that declared the tag.
+          if (parameter_function)
+            tag_functions[tag.getDecl()] = parameter_function;
+        }
       return true;
     }
 
   private:
     const char *owner = nullptr;
+    const FunctionDecl *parameter_function = nullptr;
   };
 
   void extract(TranslationUnitDecl *unit) {
@@ -157,6 +174,12 @@ public:
       current_function_id = usr_id(fd);
     }
 
+    // A block literal has its own function name. Save the outer scope
+    // so that a later use of `__func__` still names the outer function.
+    auto previous_scope = name_scope;
+    if (isa<BlockDecl>(d))
+      name_scope.body = d;
+
     // Record control flow for a function with a body. A prototype has no
     // control-flow graph.
     emit_cfg(fd);
@@ -167,6 +190,7 @@ public:
 
     if (!key.empty())
       writer.finish_decl(key, start);
+    name_scope = previous_scope;
     current_function = prev;
     current_function_id = prev_id;
 
@@ -189,10 +213,19 @@ public:
       current_block = s;
     }
 
+    // A prototype inside a function can use the outer function name.
+    // In `void f(void) { void g(int a[sizeof __func__]); }`, the array
+    // contains `"f"`. Change the name only when we enter a function body.
+    auto previous_scope = name_scope;
+    if (s && current_function && current_function != name_scope.body &&
+        current_function->doesThisDeclarationHaveABody() && current_function->getBody() == s)
+      name_scope = {current_function, current_function_id};
+
     // Visit the children while the enclosing block and loop are still
     // available. Restore the previous context after the visit.
     bool r = RecursiveASTVisitor::TraverseStmt(s);
 
+    name_scope = previous_scope;
     current_block = prev_block;
     if (track)
       loops_switches.pop_back();
@@ -311,6 +344,33 @@ public:
     writer.row(Rel::decl_site_specifiers, site, spec);
   }
 
+  // Find the type before an initializer supplies an array length or a
+  // function parameter becomes a pointer. For example, `int a[3]` in a
+  // parameter list declares an array. The function receives an `int *`.
+  uint32_t declared_type(const VarDecl *var, uint32_t resolved) {
+    auto *info = var->getTypeSourceInfo();
+    if (!info)
+      return resolved;
+    QualType type = info->getType();
+    if (auto *param = dyn_cast<ParmVarDecl>(var))
+      type = param->getOriginalType();
+
+    // Use the type after deduction for `auto`. For `int x __attribute__((mode(DI)));`,
+    // the attribute sets the width of `x`. The source type alone still says `int`.
+    if (type.isNull() || type->isUndeducedType() || var->hasAttr<ModeAttr>() || ctx.hasSameType(type, var->getType()))
+      return resolved;
+    return emit_type(type);
+  }
+
+  // Keep the type names from the declaration, including aliases. Use the
+  // language mode of the command so C23 prints `bool`. Omit the file path
+  // that Clang can add to the name of an anonymous record.
+  std::string return_spelling(QualType result) const {
+    auto policy = ctx.getPrintingPolicy();
+    policy.AnonymousTagLocations = false;
+    return flatten_ws(result.getAsString(policy));
+  }
+
   bool VisitFunctionDecl(FunctionDecl *fd) {
     uint32_t func_id = usr_id(fd);
     if (!func_id) {
@@ -363,10 +423,16 @@ public:
       // For example, `void f(int x);` followed by `void f(int y) {}` gives
       // `x` and `y` the same parameter ID. Keep each name on its own declaration.
       // A `typedef` can supply a parameter without a name at the function declaration.
+      auto tid = emit_type(param->getType());
       if (!param->isImplicit()) {
         uint32_t site = node_id(param);
         writer.row(Rel::param_decls, site, node_id(fd), pos, param_id, param->getNameAsString());
         emit_location(site, param);
+        emit_decl_name(site, param);
+        // A prototype can declare `int a[4]` and the definition can use
+        // `int *a`. Both declarations share a parameter ID. Use the site
+        // ID to keep the array type on the prototype.
+        writer.row(Rel::param_decl_types, site, tid, declared_type(param, tid));
         // `VisitVarDecl` skips parameters in prototypes. Keep the attributes
         // from the prototype so a query can find `nonnull` on the parameter
         // in the body, even if the definition changes the parameter name.
@@ -376,8 +442,6 @@ public:
         }
       }
 
-      auto tid = type_id(param->getType());
-      emit_type(param->getType());
       emit_written_type(param_id, param->getType());
       // Read the array bound from each declaration. For example, in
       // `void copy(int n, int a[static n])`, `getType()` gives `int *` for `a`.
@@ -402,6 +466,13 @@ public:
     // Use `func_id` to find all declarations of the same function.
     uint32_t decl_id = node_id(fd);
     writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    emit_decl_name(decl_id, fd);
+    // Use the return type from each declaration. For example, after
+    // `int (*f(void))[4];`, the function type for `int (*f(void))[];`
+    // inherits the bound `4`. The second declaration has no bound.
+    auto result = fd->getDeclaredReturnType();
+    auto type = result->isUndeducedType() ? fd->getReturnType() : result;
+    writer.row(Rel::func_decl_returns, decl_id, emit_type(type), return_spelling(result));
     if (auto *alias = function_alias(fd))
       writer.row(Rel::func_decl_typedefs, decl_id, emit_alias(alias));
     // In C17, a later declaration can inherit a prototype. For example,
@@ -459,19 +530,9 @@ public:
     // `extern int a[]; int a[] = {1, 2};`, both declarations specify
     // `int[]`. The initializer gives only the second declaration the
     // resolved type `int[2]`. The variable ID is the same for both.
-    auto declared = tid;
-    if (auto *info = vrd->getTypeSourceInfo()) {
-      QualType type = info->getType();
-      // An array parameter such as `int p[3]` becomes `int *` in the
-      // function body. Keep the array type from the parameter list.
-      if (auto *param = dyn_cast<ParmVarDecl>(vrd))
-        type = param->getOriginalType();
-      // Use the type after deduction for `auto`. For `int x __attribute__((mode(DI)));`,
-      // the attribute sets the width of `x`. The source type alone still says `int`.
-      if (!type->isUndeducedType() && !vrd->hasAttr<ModeAttr>() && !ctx.hasSameType(type, vrd->getType()))
-        declared = emit_type(type);
-    }
-    writer.row(Rel::var_decl_types, decl_id, tid, declared);
+    writer.row(Rel::var_decl_types, decl_id, tid, declared_type(vrd, tid));
+    if (!isa<ParmVarDecl>(vrd))
+      emit_decl_name(decl_id, vrd);
     tracer.declaration_lines(decl_id, vrd);
     emit_location(decl_id, vrd);
 
@@ -563,13 +624,41 @@ public:
     return true;
   }
 
+  // Find the function that contains a tag or a `typedef`. For example,
+  // in `void f(void) { struct A { struct B { int n; } b; }; }`, the
+  // immediate scope of `B` is `A`. Follow the enclosing declarations
+  // to find `f`. A file-scope declaration has no function.
+  const FunctionDecl *type_function(const NamedDecl *decl) const {
+    if (auto *tag = dyn_cast<TagDecl>(decl))
+      if (auto *fn = decl_index.tag_functions.lookup(tag))
+        return fn;
+    for (auto *parent = decl->getLexicalDeclContext(); parent; parent = parent->getLexicalParent()) {
+      if (auto *fn = dyn_cast<FunctionDecl>(parent))
+        return fn;
+      if (auto *tag = dyn_cast<TagDecl>(parent))
+        if (auto *fn = decl_index.tag_functions.lookup(tag))
+          return fn;
+    }
+    return nullptr;
+  }
+
+  // Record both scopes. A query can then find a local type by function
+  // even when a record or a `typedef` contains the declaration.
+  void emit_type_site(uint32_t site, const NamedDecl *decl, const char *scope) {
+    writer.row(Rel::type_decl_scopes, site, scope);
+    emit_decl_name(site, decl);
+    if (auto *fn = type_function(decl))
+      if (auto id = usr_id(fn))
+        writer.row(Rel::type_decl_functions, site, id);
+  }
+
   void emit_tag_site(TagDecl *decl, const char *scope) {
     auto type = emit_type(ctx.getCanonicalTagType(decl));
     if (!type)
       return;
     auto site = node_id(decl);
     writer.row(Rel::tag_decls, site, type, decl->getNameAsString(), decl->isThisDeclarationADefinition());
-    writer.row(Rel::type_decl_scopes, site, scope);
+    emit_type_site(site, decl, scope);
     emit_location(site, decl);
   }
 
@@ -625,6 +714,7 @@ public:
       emit_attributes(fid, field);
       emit_comment_binding(fid, field);
       emit_location(fid, field);
+      emit_member_name(fid, field);
       writer.row(Rel::fields, fid, field->getNameAsString(), ftid, record_tid, field->getFieldIndex(), bit_offset / 8,
                  bit_offset % 8);
     }
@@ -797,7 +887,7 @@ public:
     if (!decl->isImplicit() && !decl->isInvalidDecl()) {
       uint32_t site = node_id(decl);
       emit_dimensions(site, decl->getTypeSourceInfo());
-      writer.row(Rel::type_decl_scopes, site, type_scope(decl));
+      emit_type_site(site, decl, type_scope(decl));
       writer.row(Rel::typedef_decls, site, emit_alias(decl));
       emit_location(site, decl);
     }
@@ -1159,8 +1249,17 @@ public:
     // In `return __func__`, the source contains an identifier. Clang
     // supplies the string for the function name.
     if (auto *predefined = dyn_cast<PredefinedExpr>(expr))
-      if (auto *value = predefined->getFunctionName())
+      if (auto *value = predefined->getFunctionName()) {
         writer.row(Rel::generated_nodes, node_id(value), "Literal");
+        // Two uses of `__func__` in one body refer to the same array.
+        // Keep a separate ID for each identifier and body. For example,
+        // `__PRETTY_FUNCTION__` can include the parameter types too.
+        if (name_scope.body) {
+          auto name = predefined->getIdentKindName().str();
+          auto array = label("predefined:" + std::to_string(node_id(name_scope.body)) + ":" + name);
+          writer.row(Rel::predefined_names, expr_id, array, name, emit_type(expr->getType()), name_scope.function);
+        }
+      }
     // Check the expressions in type operands too. For example, the normal
     // child list can omit `n` in `sizeof(int[n])` or `(int (*)[n])p`.
     written_types(expr, [&](const TypeSourceInfo *info) {
@@ -1339,13 +1438,45 @@ public:
     if (!field->getIdentifier() || loc.isInvalid())
       return;
 
-    // A macro can pass a field name to another macro. For example,
-    // `#define READ(p, f) ((p)->f)` takes the name from its second argument.
-    // In `READ(p, value)`, follow each substitution back to `value`.
+    emit_name_location(id, loc, Rel::field_accesses, field->getNameAsString());
+  }
+
+  // Record only the identifier. For example, in `int x, y;`, the range
+  // of the second declaration starts at `int`. Its name starts at `y`.
+  // An unnamed parameter or an anonymous tag has no identifier.
+  void emit_decl_name(uint32_t site, const NamedDecl *decl) {
+    if (decl->getIdentifier() && !decl->isImplicit() && decl->getLocation().isValid())
+      emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
+  }
+
+  // Keep the field or enumerator ID that queries use for references.
+  // Two commands can select different occurrences of `x` in `PICK(x, x)`.
+  // Give each declaration a site ID so a query can find the column
+  // that belongs to each command.
+  void emit_member_name(uint32_t member, const NamedDecl *decl) {
+    if (!decl->getIdentifier() || decl->isImplicit() || decl->getLocation().isInvalid())
+      return;
+    auto site = node_id(decl);
+    writer.row(Rel::member_decls, site, member);
+    emit_location(site, decl);
+    emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
+  }
+
+  // Find the name in the source, including names passed to a macro.
+  // For example, `#define READ(p, f) ((p)->f)` takes the name from its
+  // second argument. In `READ(p, value)`, follow each substitution
+  // back to `value`.
+  SourceLocation name_position(SourceLocation loc) const {
     auto &sm = ctx.getSourceManager();
     while (sm.isMacroArgExpansion(loc))
       loc = sm.getImmediateSpellingLoc(loc);
+    return loc;
+  }
 
+  // Use the same rule for names in declarations and in field accesses.
+  void emit_name_location(uint32_t id, SourceLocation loc, Rel relation, const std::string &name) {
+    auto &sm = ctx.getSourceManager();
+    loc = name_position(loc);
     // If the definition supplies the name, the caller has no separate
     // field token. For example, `#define GET(p) ((p)->value)` supplies
     // `value` in `GET(p)`. Mark the range as a macro invocation.
@@ -1355,7 +1486,7 @@ public:
       auto written = Lexer::makeFileCharRange(range, sm, lang);
       range = written.isValid() ? written : sm.getExpansionRange(loc);
     }
-    ::emit_location(writer, sm, lang, id, range, Rel::field_accesses, field->getNameAsString(), loc.isMacroID());
+    ::emit_location(writer, sm, lang, id, range, relation, name, loc.isMacroID());
   }
 
   bool VisitMemberExpr(MemberExpr *me) {
@@ -1775,6 +1906,7 @@ private:
         expression_owner(eid, ecd->getInitExpr(), "EnumValue");
         tracer.declaration_lines(eid, ecd);
         emit_location(eid, ecd);
+        emit_member_name(eid, ecd);
         emit_attributes(eid, ecd);
         emit_comment_binding(eid, ecd);
       }
@@ -2260,6 +2392,12 @@ private:
     } else if (const auto *array = ctx.getAsArrayType(type)) {
       if (const auto &part = type_suffix(array->getElementType(), use); !part.empty())
         suffix = ":array(" + part + ")";
+      // In a parameter list, `int a[4]`, `int a[const 4]` and
+      // `int a[static 4]` can have the same type USR. Keep the bracket
+      // qualifiers and the minimum length requirement on the declared type.
+      if (array->getIndexTypeCVRQualifiers() || array->getSizeModifier() != ArraySizeModifier::Normal)
+        suffix += ":brackets(" + std::to_string(array->getIndexTypeCVRQualifiers()) + ":" +
+                  std::to_string(static_cast<unsigned>(array->getSizeModifier())) + ")";
       // Keep the bound of a variable-length array with the declaration.
       // One macro invocation can supply two bounds with different expressions.
       if (auto *vla = dyn_cast<VariableArrayType>(array)) {
@@ -2848,6 +2986,8 @@ private:
         sites.AddBoolean(fn->isNoReturn());
         sites.AddBoolean(fn->hasWrittenPrototype());
         sites.AddBoolean(fn->hasInheritedPrototype());
+        // The same header can use `_Bool` in C17 and `bool` in C23.
+        sites.AddString(visitor.return_spelling(fn->getDeclaredReturnType()));
       }
       // A macro can add or remove `extern` at the same position. Include the
       // storage class because the variable ID and type can stay the same.
@@ -2866,8 +3006,21 @@ private:
       if (auto *tag = dyn_cast<TagDecl>(decl)) {
         auto it = visitor.decl_index.scopes.find(tag);
         sites.AddString(it == visitor.decl_index.scopes.end() ? type_scope(tag) : it->second);
+        // A macro can change the name of the enclosing function while
+        // the tag in a callback parameter stays at the same position.
+        if (auto *fn = visitor.type_function(tag))
+          sites.AddInteger(visitor.usr_id(fn));
       }
       add_span(decl->getSourceRange());
+      // A conditional directive can move a parameter name to another
+      // line without moving the type or the array bound. Two commands
+      // can also select different arguments of `DECLARE(x, x)`. Include
+      // the position of each name before we reuse the outer declaration.
+      if (auto *named = dyn_cast<NamedDecl>(decl); named && named->getIdentifier() && named->getLocation().isValid()) {
+        auto loc = visitor.name_position(named->getLocation());
+        sites.AddString(visitor.source_site(loc));
+        sites.AddBoolean(loc.isMacroID());
+      }
       if (auto *fd = dyn_cast<FunctionDecl>(decl))
         if (auto *alias = visitor.function_alias(fd))
           sites.AddInteger(visitor.alias_id(alias));
@@ -3102,6 +3255,10 @@ private:
   FactWriter &writer;
   DeclarationIndex decl_index{ctx.getSourceManager()};
   const FunctionDecl *current_function = nullptr;
+  struct NameScope {
+    const Decl *body = nullptr;
+    uint32_t function = 0;
+  } name_scope;
   const Stmt *current_block = nullptr;
   uint32_t current_function_id = 0;
   std::unordered_map<const void *, uint32_t> node_ids;

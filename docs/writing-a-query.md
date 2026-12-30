@@ -136,6 +136,89 @@ The compiler can also supply a length at the end of a C source file.
 If the file contains only `int values[];`, the declared type is `int[]`
 and the resolved type is `int[1]`.
 
+## Compare a prototype with its definition
+
+A prototype can use different type names and parameter names than the
+definition. In this example, both declarations describe the same function.
+
+```c
+typedef int Count;
+Count
+read_count(int values[4]);
+int read_count(int *p) { return p[0]; }
+```
+
+Start with the declaration ID in `func_decls`. Join the return type and
+the parameter list on that ID. Each parameter also has its own site ID.
+Use that ID to read the type before and after the conversion to a pointer.
+
+```datalog
+#include "schema/cpp.dl"
+
+.decl result(line:number, spelling:symbol, param:symbol, declared:symbol, received:symbol)
+.output result
+result(line, spelling, param, declared, received) :-
+    func_decls(d, _, _), func_decl_returns(d, _, spelling),
+    decl_names(d, _, line, _, _, _, "read_count", _),
+    param_decls(site, d, 0, _, param),
+    param_decl_types(site, adjusted, original),
+    types(original, declared), types(adjusted, received).
+```
+
+| Name line | Return type | Parameter | Declared type | Received type |
+|---|---|---|---|---|
+| 3 | `Count` | `values` | `int[4]` | `int *` |
+| 4 | `int` | `p` | `int *` | `int *` |
+
+The first result points to `read_count` on line 3. Use `get_location`
+from `lib/stdlib.dl` for the whole declaration, which starts on line 2.
+In `decl_names`, a name passed as a macro argument points to the argument.
+If the macro supplies the name, the range covers its invocation and
+`from_macro` is `1`.
+
+For a field or an enumerator, join `decl_names` with
+`member_decls(site, member)` on the site ID. Use `member` to find uses
+of the same field or enumerator. Use `compilation_nodes(unit, site)`
+to find the command that selected the name.
+
+## Find the function that declares a local type
+
+A local record can contain another record. For example, the declaration
+of `Inner` below has no separate statement.
+
+```c
+void f(void) {
+    struct Outer { struct Inner { int n; } item; };
+}
+```
+
+Join `tag_decls(site, _, "Inner", _)` with `type_decl_functions(site, f)`.
+The function ID identifies `f`. The immediate scope in `type_decl_scopes`
+is `"Record"`. Use `typedef_decls` in place of `tag_decls` for a local alias.
+
+## Follow a predefined function name
+
+In `const char *run(void) { return __func__; }`, the compiler supplies
+an array that contains `"run"` and a terminating zero. The programmer
+did not declare a local variable. Use `predefined_names` to find the
+array. Each use in the same body has a separate expression ID and
+shares the array ID for that identifier.
+
+```datalog
+#include "schema/cpp.dl"
+
+.decl result(identifier:symbol, value:symbol, elements:number)
+.output result
+result(identifier, value, elements) :-
+    predefined_names(e, _, identifier, t, _),
+    expr_child(e, literal, 0, _), const_values(literal, value, _),
+    array_sizes(t, elements, _, _).
+```
+
+The example gives `("__func__", "run", 4)`. Use the literal to get the
+value. For example, `__PRETTY_FUNCTION__` can include the return type
+and parameter list.
+
 ## Locate a field name
 
 A query can highlight a field name or the expression that contains it.
