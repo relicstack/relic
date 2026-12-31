@@ -76,7 +76,8 @@
   X(record_traits)                                                            \
   X(header_entries)                                                           \
   X(member_decls) X(type_decl_functions) X(predefined_names)                  \
-  X(func_decl_types) X(func_variadic_types)
+  X(func_decl_types) X(func_variadic_types)                                   \
+  X(macro_dependencies) X(field_macro_tokens)
 
 enum class Rel {
 #define X(name) name,

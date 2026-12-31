@@ -345,6 +345,123 @@ written argument range. Keep the expression ID when counting calls.
 If a macro uses its argument twice, both calls can point to the same
 source text.
 
+## Find the macros that affect a C call
+
+A macro can supply a comma between arguments. The comma has no
+expression of its own. In this example, the first call uses a comma
+from `SEP`. The author wrote the comma in the second call.
+
+```c
+#define SEP ,
+#define EMPTY
+#define CALL f(1, 2)
+int f(int, int);
+int g(void) { return f(1 SEP 2) + f(1 EMPTY, 2) + CALL; }
+```
+
+Join `macro_dependencies` to `calls` on the call ID. The invocation ID
+identifies one use of a macro. Keep both IDs if two calls or two uses
+of a macro can have the same location.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(line:number, col:number, name:symbol, kind:symbol)
+.output result
+result(line, col, name, kind) :-
+    calls(call, _, _, "Function"),
+    macro_dependencies(call, use, kind),
+    macro_locations(call, use, _, line, col, _, _),
+    macro_uses(use, name, _, "expansion").
+```
+
+The query finds three calls on line 5.
+
+| Call | Macro | Kind | Meaning |
+| --- | --- | --- | --- |
+| `f(1 SEP 2)` | `SEP` | `Partial` | The expansion supplies the comma. Neither argument uses the comma. |
+| `f(1 EMPTY, 2)` | `EMPTY` | `Invocation` | The invocation lies inside the call. It supplies no parser token. |
+| `CALL` | `CALL` | `Full` | The expansion supplies the entire call. |
+
+Use `macro_generated_by` to find the macro that supplies the main
+token of an operation. For a call, the main token is the closing
+parenthesis. In the example, only the third call has that link.
+Use `macro_affected` to find all affected expressions. The return
+statement and block also have rows in `macro_dependencies`.
+
+For a named declaration, `macro_locations` includes the declaration
+and its name. For example, with `#define T int`, the declaration
+`T count;` has a range for `T count` and another for `count`. Join
+`decl_names` on the declaration ID, file ID, start line and column,
+and end line and column to select the name.
+The flag `from_macro` tells you whether a macro supplied the name.
+In this example, `T` supplies the type and `from_macro` is `0`.
+
+The range in `locations` can include a declaration name or omit a type
+operand. Use `macro_dependencies` to find which macros supply the type.
+For example, this C23 declaration uses macros for the width of an
+integer and the name of an array.
+
+```c
+#define WIDTH 17
+#define NAME samples
+_BitInt(WIDTH) NAME[4];
+```
+
+Join `type_uses` on `use_id` to `macro_dependencies` on `node_id`.
+The integer and array types each have a `Partial` link to `WIDTH`.
+The location of the integer type covers only `_BitInt`. The array type
+includes `NAME` in its range, but only the declaration depends on `NAME`.
+
+The position of an empty invocation determines whether it belongs to
+a declaration. Consider two prototypes that use the same empty macro.
+
+```c
+#define API
+API int prefix(void);
+int suffix(void) API;
+```
+
+The declaration of `prefix` starts at `int`. The first `API` supplies no
+token and lies outside that declaration. The second `API` lies between
+the last token of `suffix` and its semicolon. Only `suffix` has an
+`Invocation` row in `macro_dependencies`. Use `macro_uses` to find both
+invocations, including a prefix that expands to nothing.
+
+## Find the macro that supplies a field name
+
+A macro can supply a pointer, a field name or both. In this example,
+the two accesses use the same pointer and field. Only the first access
+uses a macro for the field name.
+
+```c
+struct S { int v; };
+#define P p
+#define FIELD v
+int f(struct S *p) { return P->FIELD; }
+int g(struct S *p) { return P->v; }
+```
+
+Join `field_macro_tokens` to `field_accesses` on the expression ID.
+Use the invocation ID to find the macro in `macro_uses`.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(line:number, field:symbol, name:symbol)
+.output result
+result(line, field, name) :-
+    field_macro_tokens(e, u),
+    field_accesses(e, _, line, _, _, _, field, _),
+    macro_uses(u, name, _, "expansion").
+```
+
+The query returns `(4, "v", "FIELD")`. For `P->FIELD`, `macro_locations`
+has the whole expression for each invocation and the field name range
+for `FIELD`. For `P->v`, the invocation of `P` has only the whole
+expression. To find the field names in the second argument of `offsetof`,
+join `offset_fields` on `site_id` to `macro_dependencies` on `node_id`.
+
 ## Return string literals
 
 A C string can contain tabs and newlines. Use Soufflé's JSON file output

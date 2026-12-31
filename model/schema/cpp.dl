@@ -840,6 +840,8 @@ compilation_nodes(unit, node) :-
 //   `site_id`  : join `get_location` for the name in the argument. If the
 //                macro definition supplies the name, the range covers the
 //                invocation. Join `locations` for the full invocation in either case.
+//                In C, join `macro_dependencies` on `node_id` for the
+//                invocations that supplied this field name.
 .decl offset_fields(expr_id:Id, position:number, field_id:Id, site_id:Id)
 .input offset_fields
 
@@ -2328,18 +2330,129 @@ written_locations(id, file, line, col, last, end_col) :-
 .decl expr_macro_tokens(expr_id:Id, use_id:Id)
 .input expr_macro_tokens
 
+// `macro_dependencies(node_id, use_id, kind)`: a macro expansion in a
+// C expression, statement, declaration, written type, attribute or
+// field name in an offset calculation.
+// Define `#define SEP ,`, `#define N 1` and `#define EMPTY`.
+//   e.g. `int f(int, int); int g(void) { return f(N SEP 2 EMPTY + 3); }` -> `(<call>, <SEP>, "Partial")`
+//                                                                           `(<1>, <N>, "Full")`
+//                                                                           `(<addition>, <EMPTY>, "Invocation")`
+//   `kind`: `"Full"` if one copy of the expansion encloses the complete
+//           node, including tokens from arguments. `"Partial"` if the expansion supplies
+//           only part of the node or an input to a pasted or quoted token.
+//           `"Invocation"` records a macro position inside the node when
+//           no token from that invocation reached the parser.
+//   The comma affects the call, the return statement, the block and the
+//   function definition. Neither argument depends on the comma. With
+//   `#define T int`, both declarations in `T a = N, b;` depend on `T`.
+//   Only the declaration of `a` depends on `N`.
+//   With `#define S "a"` and `#define TWICE(x) x x`, the compiler joins
+//   two copies of `S` in `const char *p = TWICE(S);`. For the string
+//   literal, `TWICE` is `"Full"` and `S` is `"Partial"`.
+//   A leading attribute can supply tokens before the type. With
+//   `#define NR [[gnu::noreturn]]`, the declaration `NR void stop(void);`
+//   has a `"Partial"` link to `NR`. The attribute has a `"Full"` link.
+//   A separate directive can apply one attribute to several functions.
+//   Define `#define TEXT "tag"` and `#define MARK annotate(TEXT)`.
+//   Put `#pragma clang attribute push(__attribute__((MARK)), apply_to=function)`
+//   before `int f(void);` and `#pragma clang attribute pop` after it.
+//   Join `attributes` on the function ID to find the attribute ID.
+//   Only the attribute has links to `MARK` (`"Full"`) and `TEXT` (`"Partial"`).
+//   A loop hint belongs to the attributed statement. Define
+//   `#define LOOP _Pragma("clang loop unroll_count(4)")`.
+//   e.g. `void f(void) { LOOP for (;;) break; }` -> `(<AttributedStmt>, <LOOP>, "Partial")`
+//   Find the `AttributedStmt` ID in `stmts`. The macro supplies only
+//   the hint. The `ForStmt`, block and function have no link to `LOOP`.
+//   An OpenMP directive has its own tokens. Compile with `-fopenmp`.
+//   Define `#define COUNT 2`, `#define N 1` and
+//   `#define FORK _Pragma("omp parallel num_threads(COUNT)")`.
+//   e.g. `void f(int x) { if (x) FORK { (void)N; } }` -> `(<IfStmt>, <N>, "Partial")`
+//                                                        `(<OMPParallelDirective>, <FORK>, "Full")`
+//                                                        `(<OMPParallelDirective>, <COUNT>, "Partial")`
+//   Find both statement IDs in `stmts`. The `IfStmt` includes the
+//   associated body. The directive and its clause expression use
+//   `COUNT`. The `IfStmt`, block and function have no link to `COUNT`
+//   or `FORK`. The directive has no link to `N`.
+// joins:
+//   `node_id` : join `exprs`, `stmts`, `type_uses`, `attributes` or the first
+//               ID in `func_decls`, `var_decls`, `param_decls`, `tag_decls`,
+//               `member_decls`, `typedef_decls` or `static_asserts`.
+//               Join `offset_fields` on `site_id` for a field name in
+//               the second argument of `offsetof`.
+//   `use_id`  : join `macro_uses(use_id, name, _, "expansion")` for the
+//               invocation or `macro_parents` for its enclosing invocation
+.decl macro_dependencies(node_id:Id, use_id:Id, kind:symbol)
+.input macro_dependencies
+
+// `field_macro_tokens(expr_id, use_id)`: a macro invocation that supplies
+// the field name in a C member access. Declare `struct S { int v; };`.
+// Define `#define P p` and `#define FIELD v`.
+//   e.g. `int f(struct S *p) { return P->FIELD; }` -> `(<P->FIELD>, <FIELD>)`
+//   Both invocations affect the member expression. Only `FIELD` supplies
+//   the name `v`. The access `P->v` has no row because the caller wrote
+//   the field name. A macro can also enclose the complete expression.
+//   With `#define ID(x) x`, the field name in `ID(p->v)` passes through
+//   `ID` as part of the argument. The member access has a row for `ID`.
+// joins:
+//   `expr_id` : join `field_accesses` for the name and its written range
+//               or `member_refs` for the field ID
+//   `use_id`  : join `macro_uses` for the invocation. Join `macro_dependencies`
+//               on `expr_id` and `use_id` for the effect on the whole expression.
+.decl field_macro_tokens(expr_id:Id, use_id:Id)
+.input field_macro_tokens
+
+// `macro_locations(node_id, use_id, file_id, begin_line, begin_column, end_line, end_column)`:
+// the written range of a C node with a macro dependency. The example
+// starts on line `2` after `#define T int`.
+//   e.g. `T count;` -> `(<declaration>, <T>, file, 2, 1, 2, 7)`
+//                      `(<declaration>, <T>, file, 2, 3, 2, 7)`
+//   Lines and byte columns start at `1`. The last byte is included.
+//   A named declaration also gives the range of its name. This range
+//   identifies the declaration even if the caller wrote the name.
+//   Keep the node ID to distinguish nodes with the same range.
+//   A macro that encloses a complete member access also encloses its
+//   field name. Start a new file with `struct S { int v; };`, then
+//   define `#define ID(x) x` on line `2` and `#define P p` on line `3`.
+//   e.g. `int f(struct S *p) { return ID(p->v); }` -> `(<p->v>, <ID>, file, 4, 32, 4, 35)`
+//                                                     `(<p->v>, <ID>, file, 4, 35, 4, 35)`
+//   In `int g(struct S *p) { return P->v; }`, only the pointer comes
+//   from `P`. The member access has a range for `P->v` only.
+//   With `#define FIELD v`, the field name in `p->FIELD` has a range
+//   for `FIELD` even though the macro supplies only part of the access.
+// joins:
+//   `node_id` : join `written_locations` for the whole node. To select a
+//               declaration name, join `decl_names` on the declaration ID,
+//               the file ID and all four coordinates. For a field name,
+//               join `field_accesses` on the expression ID, the file ID
+//               and all four coordinates. Join `field_macro_tokens` on
+//               the expression ID and `use_id` for the field token.
+//               Join `macro_dependencies` on
+//               `node_id` and `use_id` for `kind`.
+//   `use_id`  : join `macro_uses` for the macro and `locations` for its invocation
+//   `file_id` : join `files(file_id, path)` for the source path
+.decl macro_locations(node_id:Id, use_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number)
+macro_locations(n, u, f, l, c, last, end_col) :-
+    macro_dependencies(n, u, _), written_locations(n, f, l, c, last, end_col).
+macro_locations(n, u, f, l, c, last, end_col) :-
+    macro_dependencies(n, u, _), decl_names(n, f, l, c, last, end_col, _, _).
+macro_locations(n, u, f, l, c, last, end_col) :-
+    field_macro_tokens(n, u), field_accesses(n, f, l, c, last, end_col, _, _).
+
 // `macro_affected(expr_id, use_id)`: an expression that contains an
-// expansion in its own tokens or in a child expression. Define `#define LIMIT 8`.
+// expansion in its own range or in a child expression. Define `#define LIMIT 8`.
 //   e.g. `int n = 1 + LIMIT;` -> `(<8>, <LIMIT>)`
 //                                `(<addition>, <LIMIT>)`
 //   The literal `1` has no link to `LIMIT`. If a nested macro supplies the
 //   value, the affected expressions also link to the enclosing invocation.
-//   Relic follows `expr_child` links. A macro inside the block of a GNU
-//   statement expression does not reach the outer expression through the block.
+//   Relic follows `expr_child` links. In C, `macro_dependencies` also
+//   includes interior punctuation, invocations that leave no token and
+//   macros inside the block of a GNU statement expression. In C++, a
+//   macro in that block has no path through the block to the expression.
 // joins:
 //   `expr_id` : join `exprs` or `get_location` for the affected expression
 //   `use_id`  : join `macro_uses(use_id, name, _, "expansion")`
 .decl macro_affected(expr_id:Id, use_id:Id)
+macro_affected(e, u) :- macro_dependencies(e, u, _), exprs(e, _, _).
 macro_affected(e, u) :- expr_macro_tokens(e, u).
 // `macro_generated_by` also links statements. Keep only expressions.
 macro_affected(e, u) :- macro_generated_by(e, u), exprs(e, _, _).

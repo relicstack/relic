@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Schema 30 records [macro dependencies in C](docs/writing-a-query.md#find-the-macros-that-affect-a-c-call).
+  Use `macro_dependencies` to distinguish full and partial expansions
+  from invocations with no parser token. Use `field_macro_tokens` for
+  macros that supply field names. Use `macro_locations` to find the
+  affected source ranges. Rebuild existing databases with `relic create-db`.
 - Schema 29 links each [function declaration](docs/writing-a-query.md#find-the-function-type-at-each-declaration)
   to its complete type in `func_decl_types`. Use `func_variadic_types` to
   find function and callback types that accept additional arguments.
