@@ -13,6 +13,7 @@
 #include "clang/AST/Mangle.h"
 #include "clang/AST/ODRHash.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/StmtOpenMP.h"
 #include "clang/Analysis/CFG.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
@@ -24,6 +25,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cstdint>
@@ -81,6 +83,141 @@ public:
     llvm::DenseMap<SourceLocation, Declarators> groups;
     llvm::DenseMap<const FunctionDecl *, SourceLocation> preceding;
 
+    // With `#define T int` and `#define N 1`, Clang starts all three
+    // declarations in `T a = N, *b, c;` at `T`. Save the range from
+    // `a` through the previous declarator so that only `a` depends on
+    // `N`. All three still depend on `T`.
+    llvm::DenseMap<SourceLocation, SourceRange> declarators;
+    llvm::DenseMap<const Decl *, SourceRange> earlier_declarators;
+
+    // Use the type written on a variable, function or typedef to
+    // locate its declarator and the components of its type.
+    static const TypeSourceInfo *declaration_type(const Decl *decl) {
+      if (auto *declarator = dyn_cast_or_null<DeclaratorDecl>(decl))
+        return declarator->getTypeSourceInfo();
+      if (auto *alias = dyn_cast_or_null<TypedefNameDecl>(decl))
+        return alias->getTypeSourceInfo();
+      return nullptr;
+    }
+
+    // Find the last attribute after a name. Clang can end both the
+    // declaration and the type at a typedef name. With
+    // `typedef void (*FP)(void);` and `#define NR __attribute__((noreturn))`,
+    // the ranges in `FP cb NR;` can end at `FP`. Start at `cb` to
+    // include `NR` in the declaration and the function pointer type.
+    // A calling convention can also end the reported range before
+    // the parameter list. With `#define ABI __attribute__((ms_abi))`
+    // and `#define T int`, the declaration `void (*p)(T) ABI, (*q)(void);`
+    // can end at `(*p)` for `p`. Follow the function parentheses
+    // so that `T` and `ABI` apply to `p` alone.
+    SourceLocation declarator_end(const Decl *decl, SourceLocation end) const {
+      // An attributed type can end inside the first list. Follow
+      // consecutive lists from the name or the closing parenthesis
+      // before comparing their end with the range from Clang.
+      auto extend = [&](SourceLocation token) {
+        if (token.isValid()) {
+          auto last = tracer.declarator_end(token);
+          if (end.isInvalid() || sm.isBeforeInTranslationUnit(end, last))
+            end = last;
+        }
+      };
+      if (decl && isa<DeclaratorDecl, TypedefNameDecl>(decl)) {
+        auto name = decl->getLocation();
+        if (name.isValid() && cast<NamedDecl>(decl)->getIdentifier())
+          extend(tracer.declarator_name(decl->getBeginLoc(), name).getEnd());
+      }
+      if (auto *info = declaration_type(decl))
+        for (auto part = info->getTypeLoc(); part; part = part.getNextTypeLoc())
+          if (auto function = part.getAs<FunctionTypeLoc>())
+            extend(function.getRParenLoc());
+      return tracer.declarator_end(end);
+    }
+
+    // Include a written attribute that Clang puts outside the
+    // declaration range. For example, with `#define USED __attribute__((used))`,
+    // the declaration `int a USED, b;` gives `USED` to `a` alone.
+    SourceRange declaration_range(const Decl *decl) const {
+      auto range = decl->getSourceRange();
+      if (range.isValid()) {
+        // In `[[maybe_unused]] struct S x;`, the prefix applies to `x`.
+        // Keep the embedded declaration of `S` at the tag keyword.
+        if (auto *tag = dyn_cast<TagDecl>(decl); !tag || standalone_tag(tag))
+          range.setBegin(tracer.declaration_begin(range.getBegin()));
+        if (auto *param = dyn_cast<ParmVarDecl>(decl); param && !param->getIdentifier()) {
+          auto end = tracer.parameter_end(param->getLocation());
+          if (end.isValid() && sm.isBeforeInTranslationUnit(range.getEnd(), end))
+            range.setEnd(end);
+        }
+        // A function body ends the definition. In `int f(void) { return 0; }`
+        // followed by `__attribute__((noinline)) int g(void);`, the
+        // attribute after the closing brace belongs to `g`.
+        if (needs_delimiter(decl))
+          range.setEnd(declarator_end(decl, range.getEnd()));
+        for (auto *attr : decl->attrs()) {
+          if (attr->isImplicit() || attr->isInherited() || attr->getRange().isInvalid())
+            continue;
+          // A `#pragma clang attribute` directive can apply one
+          // attribute to several functions. Keep its own range on
+          // the attribute. Extending each function to the directive
+          // would include macros from intervening declarations.
+          if (tracer.in_pragma(attr->getLocation()))
+            continue;
+          if (sm.isBeforeInTranslationUnit(attr->getRange().getBegin(), range.getBegin()))
+            range.setBegin(attr->getRange().getBegin());
+          if (sm.isBeforeInTranslationUnit(range.getEnd(), attr->getRange().getEnd()))
+            range.setEnd(attr->getRange().getEnd());
+        }
+      }
+      return range;
+    }
+
+    // Find the first token that belongs only to the first declarator.
+    // In `int PTR a, b;` with `#define PTR *`, the pointer starts
+    // before `a`. Exclude `PTR` when checking the type of `b`.
+    void index_declarators(const Decl *decl, const TypeSourceInfo *info) {
+      auto begin = decl->getBeginLoc();
+      if (begin.isInvalid() || decl->getEndLoc().isInvalid())
+        return;
+      auto position = decl->getLocation();
+      if (auto *field = dyn_cast<FieldDecl>(decl); field && field->isUnnamedBitField()) {
+        auto width = field->getBitWidth()->getBeginLoc();
+        auto colon = tracer.width_colon(width);
+        position = colon.isValid() ? colon : width;
+      }
+      if (position.isInvalid())
+        return;
+      auto &group = declarators[begin];
+      if (group.isValid()) {
+        if (!sm.isBeforeInTranslationUnit(group.getEnd(), position))
+          return;
+        earlier_declarators.try_emplace(decl, group);
+      } else {
+        auto first = tracer.declarator_name(begin, position).getBegin();
+        if (info)
+          for (auto type = info->getTypeLoc(); type; type = type.getNextTypeLoc()) {
+            // With `#define PTR *`, the pointer in `_Atomic(int PTR) a, b;`
+            // belongs to the common type. Stop before entering the
+            // parentheses. In `_Atomic int PTR c, d;`, only `c` is a pointer.
+            if (auto atomic = type.getAs<AtomicTypeLoc>(); atomic && atomic.getLParenLoc().isValid())
+              break;
+            SourceLocation start;
+            if (auto pointer = type.getAs<PointerTypeLoc>())
+              start = pointer.getStarLoc();
+            // After a vector attribute, Clang can give both parentheses
+            // the position of the common type. Use the matched pair
+            // around the name when the positions are identical.
+            else if (auto paren = type.getAs<ParenTypeLoc>(); paren && paren.getLParenLoc() != paren.getRParenLoc())
+              start = paren.getLParenLoc();
+            else if (auto block = type.getAs<BlockPointerTypeLoc>())
+              start = block.getCaretLoc();
+            if (start.isValid() && sm.isBeforeInTranslationUnit(start, first))
+              first = start;
+          }
+        group.setBegin(first);
+      }
+      group.setEnd(declaration_range(decl).getEnd());
+    }
+
     bool TraverseDecl(Decl *decl) override {
       if (!decl)
         return true;
@@ -104,6 +241,27 @@ public:
         }
       }
       if (project && decl->getLocation().isValid() && !decl->isImplicit() && !decl->isInvalidDecl()) {
+        if (!decl->getLangOpts().CPlusPlus && !isa<ParmVarDecl>(decl)) {
+          if (auto *item = dyn_cast<DeclaratorDecl>(decl))
+            index_declarators(item, item->getTypeSourceInfo());
+          else if (auto *alias = dyn_cast<TypedefNameDecl>(decl))
+            index_declarators(alias, alias->getTypeSourceInfo());
+          // In the old-style definition `int f(b, a) int a[4], b; { return b; }`,
+          // the identifier list puts `b` first. Use declaration order
+          // to exclude the bound of `a` when checking `b`.
+          if (auto *fn = dyn_cast<FunctionDecl>(decl);
+              fn && !fn->hasWrittenPrototype() && fn->doesThisDeclarationHaveABody()) {
+            llvm::SmallVector<const ParmVarDecl *, 4> params;
+            for (auto *param : fn->parameters())
+              if (!param->isImplicit() && param->getLocation().isValid())
+                params.push_back(param);
+            llvm::sort(params, [&](const auto *a, const auto *b) {
+              return sm.isBeforeInTranslationUnit(a->getLocation(), b->getLocation());
+            });
+            for (auto *param : params)
+              index_declarators(param, param->getTypeSourceInfo());
+          }
+        }
         if (auto *item = dyn_cast<DeclaratorDecl>(decl); item && !isa<ParmVarDecl>(item))
           if (item->getBeginLoc().isValid()) {
             auto &group = groups[item->getBeginLoc()];
@@ -304,6 +462,7 @@ public:
   };
 
   void extract(TranslationUnitDecl *unit) {
+    tracer.index_argument_invocations([&](SourceRange range) { return argument_spelling(range); });
     decl_index.TraverseDecl(unit);
     if (!ctx.getLangOpts().CPlusPlus)
       find_repeated_tags();
@@ -391,7 +550,10 @@ public:
     // Otherwise, `var_decl_autos` could link `x` to the second `auto`.
     auto previous_auto = inferred_variable;
     inferred_variable = {};
+    auto previous_owner = type_owner;
+    type_owner = d;
     bool r = RecursiveASTVisitor::TraverseDecl(d);
+    type_owner = previous_owner;
     inferred_variable = previous_auto;
     current_block = previous_block;
     type_operand = previous_operand;
@@ -597,6 +759,7 @@ public:
     // position. Keep the link from each command to the declaration.
     auto key = "implicit:" + std::to_string(function) + ":" + std::to_string(type_id(fn->getType())) + "@" +
                source_site(name) + macro_position(name);
+    tracer.macro_dependencies(name, {}, [&](uint32_t use, const char *kind) { key += kind + std::to_string(use); });
     if (writer.reuse_decl(key))
       return;
     size_t start = writer.node_count();
@@ -613,6 +776,7 @@ public:
     // at `name` to get both ends of the function name in the source.
     ::emit_location(writer, ctx.getSourceManager(), ctx.getLangOpts(), site,
                     CharSourceRange::getTokenRange(name, name));
+    emit_macro_dependencies(site, name);
     writer.finish_decl(key, start);
   }
 
@@ -664,16 +828,15 @@ public:
     // when checking `f`. For example, define `#define STOP __attribute__((noreturn))`.
     // In `STOP void (*factory(int a))(void (*cb)(void) STOP);`, only the
     // first `STOP` applies to `factory`.
+    auto components = function_components(info->getTypeLoc(), signature);
     auto in_parameters = [&](SourceLocation loc) {
-      for (TypeLoc t = signature; t; t = t.getNextTypeLoc()) {
-        if (auto function = t.getAs<FunctionTypeLoc>()) {
-          auto left = function.getLParenLoc(), right = function.getRParenLoc();
-          if (left.isValid() && right.isValid() && sm.isBeforeInTranslationUnit(left, loc) &&
-              sm.isBeforeInTranslationUnit(loc, right))
-            return true;
-        }
-      }
-      return false;
+      return llvm::any_of(components, [&](const auto &part) {
+        if (!part.location)
+          return false;
+        auto list = part.location.getParensRange();
+        return list.isValid() && sm.isBeforeInTranslationUnit(list.getBegin(), loc) &&
+               sm.isBeforeInTranslationUnit(loc, list.getEnd());
+      });
     };
     auto first = decl_index.groups.lookup(begin).first;
     auto previous = decl_index.preceding.lookup(fn);
@@ -709,11 +872,15 @@ public:
         continue;
       if (in_parameters(loc))
         continue;
+      if (!ctx.getLangOpts().CPlusPlus && !components.empty() &&
+          tracer.function_at(components, loc) != &components.front())
+        continue;
       auto attr = writer.fresh_id();
       auto range = CharSourceRange::getTokenRange(loc, loc);
       auto text = Lexer::getSourceText(range, sm, ctx.getLangOpts());
       writer.row(Rel::attributes, attr, function, "noreturn", flatten_ws(text));
       ::emit_location(writer, sm, ctx.getLangOpts(), attr, range);
+      emit_macro_dependencies(attr, loc);
     }
   }
 
@@ -815,6 +982,7 @@ public:
         uint32_t site = node_id(param);
         writer.row(Rel::param_decls, site, node_id(fd), pos, param_id, param->getNameAsString());
         emit_location(site, param);
+        emit_declaration_macros(site, param);
         emit_decl_name(site, param);
         // A prototype can declare `int a[4]` and the definition can use
         // `int *a`. Both declarations share a parameter ID. Use the
@@ -890,6 +1058,7 @@ public:
                                              : "none");
     tracer.declaration_lines(decl_id, fd);
     emit_location(decl_id, fd);
+    emit_declaration_macros(decl_id, fd);
 
     return true;
   }
@@ -944,6 +1113,7 @@ public:
       emit_decl_name(decl_id, vrd);
     tracer.declaration_lines(decl_id, vrd);
     emit_location(decl_id, vrd);
+    emit_declaration_macros(decl_id, vrd);
 
     // Keep the storage class, such as `static`, `extern` or `register`, and the
     // `const` and `volatile` qualifiers on the variable and declaration.
@@ -1129,6 +1299,7 @@ public:
     writer.row(Rel::tag_decl_forms, site, standalone_tag(decl) ? "Standalone" : "Embedded");
     emit_type_site(site, decl, scope);
     emit_location(site, decl);
+    emit_declaration_macros(site, decl);
   }
 
   // Check whether Clang can measure a written record definition. A
@@ -1351,6 +1522,7 @@ public:
     expression_owner(assert_id, sad->getMessage(), "Message");
     writer.row(Rel::static_asserts, assert_id, cond_id, message);
     emit_location(assert_id, sad);
+    emit_declaration_macros(assert_id, sad);
 
     return true;
   }
@@ -1574,6 +1746,7 @@ public:
       emit_type_site(site, decl, type_scope(decl));
       writer.row(Rel::typedef_decls, site, emit_alias(decl));
       emit_location(site, decl);
+      emit_declaration_macros(site, decl);
     }
     return true;
   }
@@ -1585,6 +1758,7 @@ public:
   // an `int`. Keep a separate link to each alias so a query can tell
   // which cast uses `Count`.
   bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) {
+    llvm::SaveAndRestore chain(written_root, type_chain_root(written_root, loc));
     auto previous = type_operand;
     if (type_operand.expr && !type_operand.root && loc) {
       unsigned position = 0;
@@ -1615,6 +1789,36 @@ public:
     return RecursiveASTVisitor::TraverseConvertVectorExpr(expr) && (!info || TraverseTypeLoc(info->getTypeLoc()));
   }
 
+  // Include the written type specifier when Clang starts the range
+  // at its operand. With `#define A _Atomic` and `A(int) *p;`, both
+  // the pointer and the atomic type start at `A`. The operand `int`
+  // keeps its own range. The qualifier in `_Atomic int` has no parentheses.
+  // In `int * A p;`, the qualifier follows the pointer. Include both
+  // the keyword and the operand even when Clang omits the end position.
+  SourceRange type_range(TypeLoc loc) const {
+    auto range = loc.getSourceRange();
+    if (ctx.getLangOpts().CPlusPlus)
+      return range;
+    auto &sm = ctx.getSourceManager();
+    auto include = [&](SourceLocation token) {
+      if (token.isInvalid())
+        return;
+      if (range.getBegin().isInvalid() || sm.isBeforeInTranslationUnit(token, range.getBegin()))
+        range.setBegin(token);
+      if (range.getEnd().isInvalid() || sm.isBeforeInTranslationUnit(range.getEnd(), token))
+        range.setEnd(token);
+    };
+    for (auto t = loc; t; t = t.getNextTypeLoc())
+      if (auto atomic = t.getAs<AtomicTypeLoc>()) {
+        include(atomic.getKWLoc());
+        include(atomic.getRParenLoc());
+        auto value = atomic.getValueLoc().getSourceRange();
+        include(value.getBegin());
+        include(value.getEnd());
+      }
+    return range;
+  }
+
   // Record each occurrence of a type in the source. Two declarations
   // can use the same type at different positions.
   bool VisitTypeLoc(TypeLoc tl) {
@@ -1629,7 +1833,11 @@ public:
     // Assign a new ID to each occurrence. Clang can reuse the address
     // of a temporary `TypeLoc`, so `node_id` cannot identify the occurrence.
     uint32_t mention_id = writer.fresh_id();
-    emit_location(mention_id, &tl);
+    auto range = type_range(tl);
+    tracer.emit_location(mention_id, range);
+    type_macro_dependencies(tl, range, type_owner, written_root, [&](uint32_t use, const char *kind) {
+      writer.row(Rel::macro_dependencies, mention_id, use, kind);
+    });
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
     if (tl == inferred_variable.placeholder)
       writer.row(Rel::var_decl_autos, inferred_variable.declaration, mention_id);
@@ -1800,6 +2008,356 @@ public:
     ::emit_location(writer, sm, lang, id, written, Rel::macro_arg_locations);
   }
 
+  // Keep the node ID with each expansion so calls at one file
+  // location can have different sets of dependencies.
+  void emit_macro_dependencies(uint32_t node, SourceRange range, SourceRange skip = {}, SourceLocation delimiter = {},
+                               bool statement_or_decl = false) {
+    tracer.macro_dependencies(
+        range, skip, [&](uint32_t use, const char *kind) { writer.row(Rel::macro_dependencies, node, use, kind); },
+        delimiter, statement_or_decl);
+  }
+
+  // Keep the entire written type while visiting its components.
+  // With `#define T int` and `#define U short`, the returned pointer
+  // in `sizeof(void (*(*)(T))(U))` uses only `U`. The outer function
+  // identifies the parameter list to exclude. Each parameter type
+  // starts a separate chain because it is not a return type.
+  static TypeLoc type_chain_root(TypeLoc root, TypeLoc part) {
+    for (auto type = root; type; type = type.getNextTypeLoc())
+      if (type == part)
+        return root;
+    return part;
+  }
+
+  // Check that the component belongs to the declared type before
+  // using the name or common specifiers of the declaration.
+  // With `#define C _Complex`, both pointers in `C long *a, *b;`
+  // use the modifiers before the first star. In `C long f(void);`,
+  // the first declarator starts at `f`. Check the declaration's type
+  // chain to keep its modifiers out of types in the initializer.
+  static TypeLoc declaration_type_root(const Decl *owner, TypeLoc part) {
+    if (auto *info = DeclarationIndex::declaration_type(owner))
+      for (auto type = info->getTypeLoc(); type; type = type.getNextTypeLoc())
+        if (type == part)
+          return info->getTypeLoc();
+    return {};
+  }
+
+  // Match each group of parentheses and each explicit attribute
+  // to the function that follows it. Keep the whole chain so that
+  // the attribute facts and the type dependencies use the same owner.
+  static PPTracer::FunctionTokens function_components(TypeLoc root, TypeLoc component) {
+    PPTracer::FunctionTokens functions;
+    PPTracer::FunctionComponent fn;
+    bool included = false;
+    for (auto part = root; part; part = part.getNextTypeLoc()) {
+      included |= part == component;
+      if (auto paren = part.getAs<ParenTypeLoc>())
+        if (auto group = paren.getLocalSourceRange(); group.isValid())
+          fn.groups.push_back(group);
+      // Clang can give a calling convention its own position before
+      // the function type. In `__attribute__((ms_abi)) void f(void);`
+      // on x86-64 Linux, the attribute belongs to the function even when its
+      // range starts at `void`. Keep the position for the next function.
+      if (auto attr = part.getAs<AttributedTypeLoc>();
+          attr && (attr.getType()->isFunctionType() || attr.getTypePtr()->isCallingConv())) {
+        if (auto *written = attr.getAttr();
+            written && !written->isImplicit() && !written->isInherited() && written->getLocation().isValid())
+          fn.attributes.push_back(written->getLocation());
+        // A typedef can hide the function parentheses. With
+        // `typedef void (*FP)(void);`, Clang can give
+        // `FP cb __attribute__((ms_abi));` an attributed pointer and
+        // a use of `FP` alone. Keep the convention on the pointer.
+        // The unmodified typedef still has its original type.
+        if (!fn.type || (included && !fn.included)) {
+          // A typedef can also name an array or a block pointer.
+          // With `typedef void (*Table[2])(void);`, the convention
+          // in `Table t __attribute__((ms_abi));` on x86-64 Linux
+          // applies to the function reached through each element.
+          auto *type = attr.getType()->getBaseElementTypeUnsafe();
+          while (type->isPointerType() || type->isBlockPointerType())
+            type = type->getPointeeType()->getBaseElementTypeUnsafe();
+          fn.type = type->getAs<FunctionType>();
+          fn.included = included;
+        }
+      }
+      auto function = part.getAs<FunctionTypeLoc>();
+      if (!function)
+        continue;
+      // In `__attribute__((noreturn)) void (*factory(int))(void);`,
+      // only `factory` has the attribute. When checking the returned
+      // pointer, skip attributes of functions outside the pointer type.
+      fn.location = function;
+      // On x86-64 Linux, `void (__attribute__((ms_abi)) *p)(void);`
+      // has the Microsoft calling convention on the pointer and the
+      // attributed function. The inner function still has the default
+      // convention. Keep the first type inside the requested component.
+      if (!fn.type || !fn.included)
+        fn.type = function.getTypePtr();
+      fn.included = included;
+      if (auto *proto = dyn_cast<FunctionProtoType>(function.getTypePtr()))
+        fn.effects = PPTracer::function_effects(proto);
+      functions.push_back(std::move(fn));
+      fn = {};
+    }
+    if (fn.type && !fn.attributes.empty())
+      functions.push_back(std::move(fn));
+    return functions;
+  }
+
+  // Match attributes to the function types inside `component`. Check
+  // the complete declarator for parameter lists and exclude each name
+  // token from the parameter type and the enclosing function type. With
+  // `#define N n`, the first `N` in `void f(int N, int a[N]);` names
+  // a parameter. The second `N` supplies the bound and contributes
+  // to the array type and the function type.
+  void function_tokens(TypeLoc root, TypeLoc component, const Decl *decl, PPTracer::TypeTokens &tokens) const {
+    auto &sm = ctx.getSourceManager();
+    auto functions = function_components(root, component);
+    bool attributes = false;
+    for (const auto &fn : functions) {
+      auto function = fn.location;
+      attributes |= !fn.attributes.empty() || !fn.effects.empty() || fn.type->getExtInfo() != FunctionType::ExtInfo();
+      if (!function)
+        continue;
+      auto list = function.getParensRange();
+      if (list.isValid()) {
+        tokens.parameter_lists.push_back(list.getBegin());
+        // A returned function type can span the parameters of the
+        // function that returns it. With `#define T int` and
+        // `#define U short`, the signature in `void (*factory(T))(U);`
+        // uses both macros. Only `U` contributes to the returned
+        // pointer. Exclude only distinct parentheses. A single
+        // typedef token can stand for both parentheses in Clang.
+        if (!fn.included && list.getBegin() != list.getEnd())
+          tokens.excluded.push_back(list);
+      }
+      if (fn.included && !fn.attributes.empty() && function.getSourceRange().isValid())
+        tokens.parts.push_back(function.getSourceRange());
+      for (auto *param : function.getParams()) {
+        if (!param)
+          continue;
+        if (param->getIdentifier() && param->getLocation().isMacroID())
+          tokens.names.push_back(param->getLocation());
+        if (auto *info = param->getTypeSourceInfo()) {
+          auto type = info->getTypeLoc();
+          // An old-style definition gives the parameter type after
+          // the list of names. In `void f(cb) void (*cb)(void); {}`,
+          // the type of `cb` has its own spelling outside `f(cb)`.
+          bool in_list = fn.included && list.isValid() && param->getBeginLoc().isValid() &&
+                         sm.isPointWithin(param->getBeginLoc(), list.getBegin(), list.getEnd());
+          function_tokens(type, in_list ? type : TypeLoc(), param, tokens);
+        }
+      }
+    }
+    if (!attributes)
+      return;
+    // Stop at the last list on this declarator. With
+    // `#define NR __attribute__((noreturn))`, the suffix in
+    // `void f(void (*cb)(void) NR);` follows the range of `cb`.
+    // Include the suffix in the callback type and in the signature
+    // of `f`. Keep attributes in initializers and function bodies out.
+    // With `#define NR __attribute__((noreturn))`, Clang can start
+    // the type in `sizeof(NR _Atomic(int) *(*)(int))` at the inner
+    // `int`. Use the written start at `_Atomic` to find `NR`.
+    auto range = decl ? root.getSourceRange() : type_range(root);
+    auto begin = decl ? tracer.declaration_begin(decl->getBeginLoc()) : tracer.type_operand_begin(range.getBegin());
+    tracer.function_attributes(tokens, functions, {begin, decl_index.declarator_end(decl, range.getEnd())},
+                               decl_index.earlier_declarators.lookup(decl));
+  }
+
+  // Match a leading qualifier to a component of the recorded type.
+  // Clang gives `QualifiedTypeLoc` no token positions. With `#define Q const`
+  // and `#define R restrict`, the pointer in `Q int *R p;` has type
+  // `const int *` in `type_uses`. Include `Q` on that pointer. The
+  // separate `int` has no qualifier. Only the declaration includes `R`.
+  template <typename Record>
+  void type_macro_dependencies(TypeLoc loc, SourceRange range, const Decl *owner, TypeLoc written_root,
+                               Record record) const {
+    if (ctx.getLangOpts().CPlusPlus || range.isInvalid())
+      return;
+    // With `typedef void (*Table[2])(void);` and
+    // `#define ABI __attribute__((ms_abi))`, Clang can start the
+    // attributed type in `sizeof(ABI Table)` at `Table` and end
+    // it at `ABI`. Keep the first token when the end precedes it.
+    // The attribute list supplies the other part of the type.
+    // Clang can also reverse the endpoints of a built-in type.
+    // With `#define U unsigned`, the range in `U int n;` can start
+    // at `int` and end at `U`. The scalar index recovers both tokens.
+    if (ctx.getSourceManager().isBeforeInTranslationUnit(range.getEnd(), range.getBegin()))
+      range.setEnd(range.getBegin());
+    PPTracer::TypeTokens tokens;
+    // A returned pointer can span both parameter lists. In
+    // `int (*factory(int n))(int m);`, neither `n` nor `m` supplies
+    // the pointer type. Exclude the first list and the name `m`.
+    auto root = declaration_type_root(owner, loc);
+    function_tokens(root ? root : written_root, loc, root ? owner : nullptr, tokens);
+    for (auto part = loc; part; part = part.getNextTypeLoc()) {
+      if (auto placeholder = part.getAs<AutoTypeLoc>())
+        tokens.placeholder = placeholder.getNameLoc();
+      if (auto bit = part.getAs<BitIntTypeLoc>())
+        tokens.scalar = bit.getNameLoc();
+      if (auto builtin = part.getAs<BuiltinTypeLoc>(); builtin && tokens.scalar.isInvalid()) {
+        tokens.scalar = builtin.getBuiltinLoc();
+        tokens.builtin = part == loc;
+      }
+      auto vector = part.getAs<VectorTypeLoc>();
+      auto complex = part.getAs<ComplexTypeLoc>();
+      if (vector || complex) {
+        tokens.scalar = vector ? vector.getNameLoc() : complex.getNameLoc();
+        // A trailing attribute can put the start of the vector at
+        // the opening parenthesis. With `#define U unsigned`, use the
+        // position of `int` in `U int (a) __attribute__((vector_size(16)));`
+        // to recover the modifier from `U`.
+        if (vector)
+          if (auto start = vector.getElementLoc().getBeginLoc(); start.isValid())
+            tokens.scalar = start;
+        if (tokens.scalar.isInvalid()) {
+          if (root)
+            tokens.first_declarator = decl_index.declarators.lookup(owner->getBeginLoc()).getBegin();
+          tokens.scalar = tokens.first_declarator.isValid() ? tokens.first_declarator : range.getBegin();
+        }
+        if (vector) {
+          tokens.vector = tokens.scalar;
+          if (root)
+            tokens.declarator = tracer.declarator_name(owner->getBeginLoc(), owner->getLocation());
+        }
+      }
+      auto qualifiers = part.getType().getLocalCVRQualifiers();
+      // Use the written start for both types. In `const _Atomic(int) *p;`,
+      // Clang can start the component at `int`. The qualifier before
+      // `_Atomic` belongs to the pointer's target type.
+      if (part != loc && qualifiers && !part.getUnqualifiedLoc().getAs<PointerTypeLoc>() &&
+          !part.getUnqualifiedLoc().getAs<BlockPointerTypeLoc>()) {
+        auto start = type_range(part).getBegin();
+        if (start == range.getBegin() || (start.isInvalid() && (part.getUnqualifiedLoc().getAs<ComplexTypeLoc>() ||
+                                                                part.getUnqualifiedLoc().getAs<VectorTypeLoc>())))
+          tokens.leading_cvr |= qualifiers;
+      }
+    }
+    if (root) {
+      if (auto *named = dyn_cast<NamedDecl>(owner); named && named->getIdentifier() && named->getLocation().isMacroID())
+        tokens.names.push_back(named->getLocation());
+      if (auto *fn = dyn_cast<FunctionDecl>(owner);
+          fn && !fn->hasWrittenPrototype() && fn->getNumParams() && fn->doesThisDeclarationHaveABody())
+        if (auto signature = root.getAsAdjusted<FunctionTypeLoc>())
+          tracer.old_parameter_names(signature.getParensRange(), tokens);
+      // Clang stores `mode` on a declaration, but the selected
+      // machine mode changes the type itself.
+      if (auto *mode = owner->getAttr<ModeAttr>(); mode && !mode->isInherited())
+        tokens.mode = mode->getRange().getBegin();
+    }
+    tracer.type_parts(tokens, range);
+    // An alignment attribute can split a type. With `#define SIZE 16`,
+    // the attribute and declaration in `int _Alignas(SIZE) *p;` use
+    // `SIZE`. Exclude the complete attribute from the pointer. A type
+    // inside the alignment operand still needs its own dependencies.
+    SourceRange skip;
+    if (owner) {
+      skip = decl_index.earlier_declarators.lookup(owner);
+      auto &sm = ctx.getSourceManager();
+      for (auto *attr : owner->attrs()) {
+        if (attr->isImplicit() || attr->isInherited() || attr->getRange().isInvalid() ||
+            isa<TypeAttr, ModeAttr>(attr) || tracer.function_item(tokens, attr->getLocation()))
+          continue;
+        auto group = tracer.attribute_range(attr->getRange());
+        auto contains = [&](SourceRange part) {
+          return sm.isPointWithin(group.getBegin(), part.getBegin(), part.getEnd()) &&
+                 sm.isPointWithin(group.getEnd(), part.getBegin(), part.getEnd());
+        };
+        if (contains(range) || llvm::any_of(tokens.parts, contains))
+          tokens.excluded.push_back(group);
+      }
+    }
+    tracer.exclude_attribute_lists(tokens, range);
+    tracer.macro_dependencies(range, skip, record, {}, false, {}, &tokens);
+  }
+
+  // Check for an empty annotation before the declaration delimiter.
+  // A function definition ends at its body. With `#define TRACE()`,
+  // the invocation in `void f(void) {} TRACE();` follows the definition.
+  // An embedded forward declaration ends at the tag name. With
+  // `#define UNUSED __attribute__((unused))`, the attribute in
+  // `extern struct S UNUSED x;` applies only to `x`. A tag definition
+  // can have its own attribute after the closing brace.
+  static bool needs_delimiter(const Decl *decl) {
+    if (auto *tag = dyn_cast<TagDecl>(decl))
+      return tag->isThisDeclarationADefinition() || standalone_tag(tag);
+    auto *fn = dyn_cast<FunctionDecl>(decl);
+    return !fn || !fn->doesThisDeclarationHaveABody();
+  }
+
+  // Find the statement that owns the final semicolon. With `#define TRACE()`,
+  // both statements in `if (x) return 1 TRACE();` include the invocation.
+  // In `if (x) {} TRACE();`, the closing brace ends the `if`. A `do`
+  // statement still needs a semicolon after its `while` condition.
+  SourceLocation statement_delimiter(const Stmt *stmt, SourceRange &range) const {
+    if (isa<Expr, OMPExecutableDirective>(stmt))
+      return {};
+    while (stmt) {
+      if (auto *branch = dyn_cast<IfStmt>(stmt))
+        stmt = branch->getElse() ? branch->getElse() : branch->getThen();
+      else if (auto *loop = dyn_cast<ForStmt>(stmt))
+        stmt = loop->getBody();
+      else if (auto *loop = dyn_cast<WhileStmt>(stmt))
+        stmt = loop->getBody();
+      else if (auto *selection = dyn_cast<SwitchStmt>(stmt))
+        stmt = selection->getBody();
+      else if (auto *label = dyn_cast<SwitchCase>(stmt))
+        stmt = label->getSubStmt();
+      else if (auto *label = dyn_cast<LabelStmt>(stmt))
+        stmt = label->getSubStmt();
+      else if (auto *attr = dyn_cast<AttributedStmt>(stmt))
+        stmt = attr->getSubStmt();
+      else if (auto *directive = dyn_cast<OMPExecutableDirective>(stmt)) {
+        // Clang can end the parent statement at an OpenMP directive.
+        // Include the body in the parent's dependencies. The directive
+        // keeps its own range so that clause macros stay separate.
+        if (!directive->hasAssociatedStmt())
+          return {};
+        stmt = directive->getRawStmt();
+        if (!stmt || stmt->getEndLoc().isInvalid())
+          return {};
+        range.setEnd(stmt->getEndLoc());
+      } else if (isa<CompoundStmt, DeclStmt, NullStmt>(stmt))
+        return {};
+      else
+        return tracer.following_delimiter(stmt->getEndLoc());
+    }
+    return {};
+  }
+
+  // Include directive attributes in both the statement facts and the
+  // declaration reuse key. Clang makes a loop hint implicit, so the
+  // attributed statement is the only node that can record its source.
+  template <typename Record> void statement_dependencies(const Stmt *stmt, Record record) const {
+    llvm::SmallVector<SourceRange, 2> hints;
+    if (auto *attributed = dyn_cast<AttributedStmt>(stmt))
+      for (auto *attr : attributed->getAttrs())
+        if (attr->getRange().isValid() && tracer.in_pragma(attr->getRange().getBegin()))
+          hints.push_back(attr->getRange());
+    auto range = stmt->getSourceRange();
+    auto delimiter = statement_delimiter(stmt, range);
+    tracer.macro_dependencies(range, {}, record, delimiter, !isa<Expr>(stmt), hints);
+  }
+
+  // Find the delimiter after the last attribute so an empty annotation
+  // stays with its own declaration in both visits.
+  SourceLocation declaration_delimiter(const Decl *decl, SourceRange range) const {
+    return needs_delimiter(decl) ? tracer.following_delimiter(range.getEnd(), isa<EnumConstantDecl>(decl))
+                                 : SourceLocation();
+  }
+
+  // Use the declaration ID. Two prototypes of one function can
+  // contain different macros even when the function type agrees.
+  void emit_declaration_macros(uint32_t site, const Decl *decl) {
+    if (!ctx.getLangOpts().CPlusPlus) {
+      auto range = decl_index.declaration_range(decl);
+      emit_macro_dependencies(site, range, decl_index.earlier_declarators.lookup(decl),
+                              declaration_delimiter(decl, range), true);
+    }
+  }
+
   // Pass each macro use ID to `record` so the caller can link the macro
   // to the expression in `expr_macro_tokens`. Include type tokens as well
   // as the first and last tokens. With `#define T int`, neither `sizeof(T)`
@@ -1930,6 +2488,9 @@ public:
   }
 
   bool VisitStmt(Stmt *s) {
+    auto node = node_id(s);
+    statement_dependencies(
+        s, [&](uint32_t use, const char *kind) { writer.row(Rel::macro_dependencies, node, use, kind); });
     if (auto use = generating_macro(s))
       writer.row(Rel::macro_generated_by, node_id(s), use);
     // Record the macro name at the start of the node in `macro_generated`.
@@ -2247,6 +2808,13 @@ public:
       return;
 
     emit_name_location(id, loc, Rel::field_accesses, field->getNameAsString());
+    // With `#define P p` and `#define FIELD v`, both macros affect
+    // `P->FIELD`. Only `FIELD` supplies the name. Follow the name token
+    // even when an outer expansion gives both macros the same range.
+    tracer.macro_dependencies(loc, {}, [&](uint32_t use, llvm::StringRef kind) {
+      if (kind != "Invocation")
+        writer.row(Rel::field_macro_tokens, id, use);
+    });
   }
 
   // Locate the name within a declaration. For example, in `int x, y;`, the range
@@ -2279,6 +2847,7 @@ public:
     auto site = node_id(decl);
     writer.row(Rel::member_decls, site, member);
     emit_location(site, decl);
+    emit_declaration_macros(site, decl);
     emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
   }
 
@@ -2391,6 +2960,7 @@ public:
         SourceRange name(part.getEndLoc());
         tracer.emit_location(site, name);
         emit_macro_arg_location(site, name);
+        emit_macro_dependencies(site, name);
         writer.row(Rel::offset_fields, node_id(expr), position, field, site);
         writer.row(Rel::offset_steps, node_id(expr), step, "Field", site);
       }
@@ -3514,6 +4084,17 @@ private:
         // Include the mode in the function type.
         if (unsigned attrs = proto->getAArch64SMEAttributes())
           suffix += ":sme" + std::to_string(attrs);
+        // Clang can give different function effects the same USR.
+        // In C, `void a(void) __attribute__((nonblocking));` and
+        // `void b(void) __attribute__((nonallocating));` need separate
+        // type IDs. Sort the effects so that their order in the source
+        // cannot change the ID of an equivalent type.
+        if (!ctx.getLangOpts().CPlusPlus) {
+          auto effects = PPTracer::function_effects(proto);
+          llvm::sort(effects, [](const auto &a, const auto &b) { return a.name < b.name; });
+          for (auto effect : effects)
+            suffix += ":effect(" + effect.name.str() + ")";
+        }
         for (unsigned i = 0; i < proto->getNumParams(); ++i) {
           const auto &part = type_suffix(proto->getParamType(i), use);
           auto info = proto->getExtParameterInfo(i).getOpaqueValue();
@@ -3887,6 +4468,9 @@ private:
     writer.row(Rel::attributes, attr_id, id, name->getName().str(), flatten_ws(text));
     if (a->getRange().isValid())
       tracer.emit_location(attr_id, a->getRange());
+    tracer.attribute_dependencies(a->getRange(), [&](uint32_t use, const char *kind) {
+      writer.row(Rel::macro_dependencies, attr_id, use, kind);
+    });
 
     emit_attribute_values(attr_id, a);
 
@@ -4086,11 +4670,45 @@ private:
   class Dependencies : public ConstDynamicRecursiveASTVisitor {
     FactVisitor &visitor;
     ODRHash &hash;
+    const Decl *type_owner = nullptr;
+    TypeLoc written_root;
 
   public:
     Dependencies(FactVisitor &visitor, ODRHash &hash) : visitor(visitor), hash(hash) {}
 
     llvm::FoldingSetNodeID sites;
+
+    // A type in a cast or `sizeof` can span several parameter lists.
+    // Use the same chain as the main visit to identify their owners.
+    bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) override {
+      llvm::SaveAndRestore chain(written_root, type_chain_root(written_root, loc));
+      return ConstDynamicRecursiveASTVisitor::TraverseTypeLoc(loc, traverse_qualifier);
+    }
+
+    // Apply the same exclusion as `VisitTypeLoc` in the main visit.
+    // In `int a = N, *b;` with `#define N 1`, the pointer type spans
+    // the initializer of `a`. Changing `N` must not duplicate `b`.
+    bool TraverseDecl(const Decl *decl) override {
+      auto previous = type_owner;
+      type_owner = decl;
+      bool ok = ConstDynamicRecursiveASTVisitor::TraverseDecl(decl);
+      type_owner = previous;
+      return ok;
+    }
+
+    // Keep an interior expansion in the reuse key. Two headers can
+    // both specify `#define SEP ,`. In `f(a SEP b)`, reusing the call
+    // across builds would link the comma to the wrong definition.
+    void add_macro_sources(SourceRange range, SourceRange skip = {}, SourceLocation delimiter = {},
+                           bool statement_or_decl = false) {
+      visitor.tracer.macro_dependencies(
+          range, skip,
+          [&](uint32_t use, const char *kind) {
+            sites.AddInteger(use);
+            sites.AddString(kind);
+          },
+          delimiter, statement_or_decl);
+    }
 
     void add_span(SourceRange range) {
       // Include the source position. The `#if` and `#else` branches can contain
@@ -4133,6 +4751,10 @@ private:
       if (auto *var = dyn_cast<VarDecl>(decl))
         sites.AddInteger(static_cast<unsigned>(var->getStorageClass()));
       for (auto *attr : decl->attrs()) {
+        visitor.tracer.attribute_dependencies(attr->getRange(), [&](uint32_t use, const char *kind) {
+          sites.AddInteger(use);
+          sites.AddString(kind);
+        });
         sites.AddInteger(static_cast<unsigned>(attr->getKind()));
         std::string text;
         llvm::raw_string_ostream out(text);
@@ -4173,6 +4795,11 @@ private:
         if (auto *fn = visitor.type_function(tag))
           sites.AddInteger(visitor.usr_id(fn));
       }
+      if (!visitor.ctx.getLangOpts().CPlusPlus) {
+        auto range = visitor.decl_index.declaration_range(decl);
+        add_macro_sources(range, visitor.decl_index.earlier_declarators.lookup(decl),
+                          visitor.declaration_delimiter(decl, range), true);
+      }
       add_span(decl->getSourceRange());
       // An inferred type can change with the target even when the
       // declaration has no written type to visit. In C23, compile
@@ -4211,6 +4838,10 @@ private:
         sites.AddInteger(use);
       if (auto *expr = dyn_cast<Expr>(stmt))
         visitor.macro_tokens(expr, [&](uint32_t use) { sites.AddInteger(use); });
+      visitor.statement_dependencies(stmt, [&](uint32_t use, const char *kind) {
+        sites.AddInteger(use);
+        sites.AddString(kind);
+      });
       add_span(stmt->getSourceRange());
       return true;
     }
@@ -4239,6 +4870,8 @@ private:
     bool VisitMemberExpr(const MemberExpr *ref) override {
       if (isa<FieldDecl, EnumConstantDecl>(ref->getMemberDecl()))
         sites.AddInteger(visitor.usr_id(ref->getMemberDecl()));
+      if (auto *field = dyn_cast<FieldDecl>(ref->getMemberDecl()); field && field->getIdentifier())
+        add_macro_sources(ref->getMemberLoc());
       return true;
     }
 
@@ -4281,8 +4914,11 @@ private:
     bool VisitOffsetOfExpr(const OffsetOfExpr *expr) override {
       for (unsigned i = 0; i < expr->getNumComponents(); ++i) {
         const auto &part = expr->getComponent(i);
-        if (part.getKind() == OffsetOfNode::Field)
+        if (part.getKind() == OffsetOfNode::Field) {
           sites.AddInteger(visitor.usr_id(part.getField()));
+          if (part.getField()->getDeclName())
+            add_macro_sources(part.getEndLoc());
+        }
       }
       return true;
     }
@@ -4314,7 +4950,12 @@ private:
         // Two branches of `#if` can each supply `int` in `extern int x;`.
         // The variable keeps its ID. Its type mention must point to the
         // line that the current command selected.
-        add_span(loc.getSourceRange());
+        auto range = visitor.type_range(loc);
+        visitor.type_macro_dependencies(loc, range, type_owner, written_root, [&](uint32_t use, const char *kind) {
+          sites.AddInteger(use);
+          sites.AddString(kind);
+        });
+        add_span(range);
         // Check the original array bound. Two commands can give `N`
         // different values in `void f(int a[N]);`. The adjusted parameter
         // type is `int *` in both cases. Keep the two bounds separate.
@@ -4441,6 +5082,8 @@ private:
   PPTracer &tracer;
   FactWriter &writer;
   DeclarationIndex decl_index{ctx.getSourceManager(), tracer};
+  const Decl *type_owner = nullptr;
+  TypeLoc written_root;
   llvm::DenseSet<const TagDecl *> repeated_tags;
   const FunctionDecl *current_function = nullptr;
   const LambdaExpr *pending_lambda = nullptr;

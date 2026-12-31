@@ -47,7 +47,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 29)
+        self.assertEqual(self.metadata["schema_version"], 30)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -4040,7 +4040,3432 @@ result(k, name) :- macro_affected(e, u), exprs(e, k, _), macro_uses(u, name, _, 
 """)
         output = self.relic("query", query, "--db", self.db, "--format", "json")
         self.assertCountEqual([(r["kind"], r["name"]) for r in json.loads(output)["result"]],
-                              [("IntegerLiteral", "LIMIT"), ("ConvertVectorExpr", "VEC")])
+                              [(k, "LIMIT") for k in ("IntegerLiteral", "ImplicitCastExpr", "CStyleCastExpr",
+                                                      "Add", "StmtExpr", "ParenExpr", "UnaryExprOrTypeTraitExpr")]
+                              + [("ConvertVectorExpr", "VEC")])
+
+    def test_interior_macro_dependencies(self):
+        self.source.write_text("""\
+#define SEP ,
+#define EMPTY
+#define N 1
+#define PLUS +
+int f(int, int);
+int g(void) { return f(N SEP 2 EMPTY + 3); }
+int h(void) { return f(1, 2 PLUS 3); }
+int plain(void) { return f(1, 2); }
+""")
+        self.extract()
+        names = {u: n for u, n, _, k in self.rows("macro_uses") if k == "expansion"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        calls = {owners[f]: e for e, f, *_ in self.rows("calls")}
+        deps = self.rows("macro_dependencies")
+        self.assertEqual(len(deps), len({(n, u) for n, u, _ in deps}))
+        links = {(n, names[u], k) for n, u, k in deps}
+        self.assertFalse(any(n == calls["plain"] for n, _, _ in links))
+        self.assertIn((calls["h"], "PLUS", "Partial"), links)
+        self.assertNotIn(calls["g"], dict(self.rows("macro_generated_by")))
+        self.assertNotIn(calls["g"], dict(self.rows("expr_macro_tokens")))
+        expected = {calls["g"]}
+        expected.update(s for s, _, f in self.rows("stmts") if owners[f] == "g")
+        expected.update(d for d, f, _ in self.rows("func_decls") if owners[f] == "g")
+        self.assertEqual({n for n, name, _ in links if name == "SEP"}, expected)
+        for node in expected:
+            self.assertIn((node, "SEP", "Partial"), links)
+            self.assertIn((node, "N", "Partial"), links)
+            self.assertIn((node, "EMPTY", "Invocation"), links)
+        addition, = [e for e, kind, f in self.rows("exprs") if kind == "Add" and owners[f] == "h"]
+        self.assertIn((addition, "PLUS", "Partial"), links)
+        self.assertEqual(names[dict(self.rows("macro_generated_by"))[addition]], "PLUS")
+        values = {e: k for e, k, f in self.rows("exprs") if owners[f] == "g"}
+        self.assertCountEqual([(values[e], name, kind) for e, name, kind in links
+                               if e in values and e != calls["g"]],
+                              [("IntegerLiteral", "N", "Full"), ("Add", "EMPTY", "Invocation")])
+
+    def test_reordered_calls_keep_their_own_separators(self):
+        self.source.write_text("""\
+#define SEP ,
+#define CALL(a, b) f(a SEP b)
+#define REVERSE(a, b) ((b) - (a))
+#define BOTH REVERSE(CALL(1, 2), CALL(3, 4))
+int f(int, int);
+int same(void) { return BOTH; }
+int different(void) { return REVERSE(f(1 SEP 2), f(3, 4)); }
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        parents = dict(self.rows("macro_parents"))
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        deps = self.rows("macro_dependencies")
+        generated = dict(self.rows("macro_generated_by"))
+        values = {e: v for e, v, _ in self.rows("const_values")}
+        first = {c: values[e] for c, p, e, _ in self.rows("call_args") if p == "0"}
+        seps = set()
+        for call, owner, *_ in self.rows("calls"):
+            links = [(u, k) for n, u, k in deps if n == call]
+            self.assertIn(("REVERSE", "Full"), [(names[u], k) for u, k in links])
+            separators = [u for u, k in links if names[u] == "SEP" and k == "Partial"]
+            if owners[owner] == "same":
+                sep, = separators
+                seps.add(sep)
+                self.assertEqual(parents[sep], generated[call])
+                self.assertIn((generated[call], "Full"), links)
+                self.assertIn(("BOTH", "Full"), [(names[u], k) for u, k in links])
+            else:
+                self.assertEqual(len(separators), int(first[call] == "1"))
+        self.assertEqual(len(seps), 2)
+
+    def test_forwarded_and_pasted_macro_dependencies(self):
+        self.source.write_text("""\
+#define N 7
+#define ID(x) x
+#define SEND(x) ID(x)
+#define JOIN(a, b) a##b
+#define CAT(a, b) JOIN(a, b)
+int a = SEND(N);
+int b = CAT(1, N);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        values = {e: v for e, v, _ in self.rows("const_values")}
+        literals = {e for e, kind, _ in self.rows("exprs") if kind == "IntegerLiteral"}
+        self.assertCountEqual([(values[e], names[u], k) for e, u, k in self.rows("macro_dependencies")
+                               if e in literals],
+                              [("7", "SEND", "Full"), ("7", "N", "Full"), ("7", "ID", "Full"),
+                               ("17", "JOIN", "Full"), ("17", "CAT", "Full"), ("17", "N", "Partial")])
+
+    def test_macro_argument_gaps(self):
+        self.source.write_text("""\
+#define EMPTY
+#define ID(x) x
+#define CALL(a, b) f(b, a)
+#define UNUSED(x) 1
+#define N 1
+#define DUP(x) x + x
+int f(int, int);
+int one(void) { return ID(1 EMPTY + 2); }
+int two(void) { return CALL(1 EMPTY + 2, 3 + 4); }
+int three(void) { return UNUSED(EMPTY); }
+int four(void) { return DUP(N); }
+int five(void) {
+#if N
+  return 1;
+#endif
+}
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        links = [(n, names[u], k) for n, u, k in self.rows("macro_dependencies") if n in nodes]
+        self.assertCountEqual([(nodes[n], k) for n, name, k in links if name == "EMPTY"],
+                              [((f, node), "Invocation") for f in ("one", "two")
+                               for node in ("CompoundStmt", "ReturnStmt", "Add")]
+                              + [(("two", "CallExpr"), "Invocation")])
+        values = {e: v for e, v, _ in self.rows("const_values")}
+        self.assertEqual({values[n] for n, name, _ in links if name == "EMPTY" and nodes[n][1] == "Add"},
+                         {"3"})
+        self.assertFalse(any(nodes[n][0] == "five" for n, _, _ in links))
+        self.assertCountEqual([(name, k) for n, name, k in links if nodes[n] == ("four", "Add")],
+                              [("N", "Partial"), ("DUP", "Full")])
+
+    def test_empty_macros_at_argument_boundaries(self):
+        self.source.write_text("""\
+#define EMPTY
+#define CALL(x) foo(x)
+#define ID(x) x
+#define INVOKE(x) f(1 x, 2)
+#define PAIR(x) (foo(3) + foo(x))
+int foo(int);
+int f(int, int);
+int after(void) { return CALL(1 EMPTY); }
+int before(void) { return CALL(EMPTY 2); }
+int nested(void) { return ID(CALL(1 EMPTY)); }
+int entire(void) { return INVOKE(EMPTY); }
+int sibling(void) { return PAIR(4 EMPTY); }
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "EMPTY"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        links = [(n, k) for n, u, k in self.rows("macro_dependencies") if n in nodes and u in empty]
+        self.assertCountEqual([(nodes[n], k) for n, k in links],
+                              [((f, node), "Invocation") for f in ("after", "before", "nested", "entire", "sibling")
+                               for node in ("CompoundStmt", "ReturnStmt", "CallExpr")]
+                              + [(("sibling", k), "Invocation") for k in ("Add", "ParenExpr")])
+        values = {e: v for e, v, _ in self.rows("const_values")}
+        self.assertEqual([values[e] for c, _, e, _ in self.rows("call_args")
+                          if nodes[c][0] == "sibling" and (c, "Invocation") in links], ["4"])
+
+    def test_forwarded_empty_macro_arguments(self):
+        self.source.write_text("""\
+#define EMPTY
+#define INNER(x) f(1 x, 2)
+#define FWD(x) INNER(x)
+#define ID(x) x
+#define CALL(x) g(x)
+#define PASS(x) CALL(x)
+#define DROP(x) g(4)
+int f(int, int);
+int g(int);
+int forward(void) { return FWD(EMPTY); }
+int collapse(void) { return INNER(ID(EMPTY)); }
+int outside(void) { return ID(INNER(EMPTY)); }
+int trailing(void) { return PASS(1 EMPTY); }
+int leading(void) { return PASS(EMPTY 2); }
+int inside(void) { return CALL(ID(1 EMPTY)); }
+int unused(void) { return DROP(EMPTY); }
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        links = [(nodes[n], names[u], k) for n, u, k in self.rows("macro_dependencies") if n in nodes]
+        self.assertCountEqual([(node, k) for node, name, k in links if name == "EMPTY"],
+                              [((f, node), "Invocation")
+                               for f in ("forward", "collapse", "outside", "trailing", "leading", "inside")
+                               for node in ("CompoundStmt", "ReturnStmt", "CallExpr")])
+        self.assertCountEqual([(node, k) for (f, node), name, k in links if f == "collapse" and name == "ID"],
+                              [(node, "Invocation") for node in ("CompoundStmt", "ReturnStmt", "CallExpr")])
+
+    def test_nested_empty_macro_arguments(self):
+        self.source.write_text("""\
+#define NIL
+#define MIX NIL 1
+#define M2 MIX
+#define POST 1 NIL
+#define ARG(x) NIL x
+#define APPLY(x) f(x) + g(2)
+#define TWICE(x) f(x) + g(x)
+#define BOTH(x,y) f(x) + g(y)
+#define SWAP(x,y) f(y) + g(x)
+#define INNER() APPLY(MIX)
+int f(int), g(int);
+int simple(void) { return APPLY(MIX); }
+int before(void) { return APPLY(NIL 1); }
+int plain(void) { return f(MIX) + g(2); }
+int nested(void) { return APPLY(M2); }
+int trailing(void) { return APPLY(POST); }
+int leading(void) { return APPLY(ARG(1)); }
+int twice(void) { return TWICE(M2); }
+int right(void) { return BOTH(2, POST); }
+int left(void) { return BOTH(ARG(1), 2); }
+int reversed(void) { return SWAP(MIX, 2); }
+int inner(void) { return INNER(); }
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "NIL"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        nodes.update({n: (owners[f], owners[callee]) for n, f, callee, _ in self.rows("calls")})
+        nodes.update({n: (name, "decl") for n, *_, name, _ in self.rows("decl_names")})
+        left = ("simple", "before", "plain", "nested", "trailing", "leading", "left", "inner")
+        right = ("right", "reversed")
+        self.assertCountEqual([(nodes[n], k) for n, u, k in self.rows("macro_dependencies")
+                               if u in empty and n in nodes],
+                              [((f, node), "Invocation") for f in left + right + ("twice",)
+                               for node in ("decl", "CompoundStmt", "ReturnStmt", "Add")]
+                              + [((f, "f"), "Invocation") for f in left + ("twice",)]
+                              + [((f, "g"), "Invocation") for f in right + ("twice",)])
+
+    def test_empty_arguments_in_nested_receivers(self):
+        self.source.write_text("""\
+#define ID(x) x
+#define EMPTY
+int one(int);
+int pragma_arg(void) { return ID(_Pragma("GCC diagnostic push") one(1 EMPTY)); }
+_Pragma("GCC diagnostic pop")
+#define CALL(y) f(1 y, 2)
+#define FWD(x) ID(CALL(x))
+int f(int, int);
+int forwarded(void) { return FWD(EMPTY); }
+int control(void) { return CALL(EMPTY); }
+#define EARLY(x) ID(LATE(x))
+#define LATE(y) f(1 y, 2)
+int reversed(void) { return EARLY(EMPTY); }
+#define AGAIN(x) ID(FWD(x))
+int extra(void) { return AGAIN(EMPTY); }
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "EMPTY"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        self.assertCountEqual([(nodes[n], k) for n, u, k in self.rows("macro_dependencies")
+                               if u in empty and n in nodes],
+                              [((f, node), "Invocation") for f in
+                               ("pragma_arg", "control", "forwarded", "reversed", "extra")
+                               for node in ("CompoundStmt", "ReturnStmt", "CallExpr")])
+
+    def test_empty_macro_positions_in_generated_statements(self):
+        self.source.write_text("""\
+#define EMPTY
+#define ID(x) x
+#define WRAP 0 + ID(1 EMPTY)
+#define PAIR(a, b) a; return b
+int f(int);
+int wrapped(void) { return WRAP; }
+int direct(void) { return 0 + ID(1 EMPTY); }
+int split(void) { PAIR(f(1 EMPTY), 2) + 3; }
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "EMPTY"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        self.assertCountEqual([(nodes[n], k) for n, u, k in self.rows("macro_dependencies")
+                               if n in nodes and u in empty],
+                              [((f, node), "Invocation") for f in ("wrapped", "direct")
+                               for node in ("CompoundStmt", "ReturnStmt", "Add")]
+                              + [(("split", node), "Invocation") for node in ("CompoundStmt", "CallExpr")])
+
+    def test_empty_macros_before_a_semicolon_or_parameter_delimiter(self):
+        self.source.write_text("""\
+#define EMPTY
+#define PASS(x) x
+#define RET return
+#define SEMI ;
+int named(int a EMPTY, int b EMPTY);
+int unnamed(int EMPTY, int EMPTY);
+void first(void) { return PASS(EMPTY); }
+void second(void) { RET EMPTY; }
+void third(void) { return SEMI }
+""")
+        self.extract()
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        deps = self.rows("macro_dependencies")
+        returns = {n: owners[f] for n, k, f in self.rows("stmts") if k == "ReturnStmt"}
+        self.assertCountEqual([(returns[n], uses[u], k) for n, u, k in deps if n in returns],
+                              [("first", "PASS", "Invocation"), ("first", "EMPTY", "Invocation"),
+                               ("second", "RET", "Full"), ("second", "EMPTY", "Invocation")])
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        params = {n: (decls[d], i) for n, d, i, *_ in self.rows("param_decls")}
+        locations = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        self.assertCountEqual([(params[n], uses[u], k, locations[u]) for n, u, k in deps if n in params],
+                              [(("named", "0"), "EMPTY", "Invocation", (5, 17)),
+                               (("named", "1"), "EMPTY", "Invocation", (5, 30)),
+                               (("unnamed", "0"), "EMPTY", "Invocation", (6, 17)),
+                               (("unnamed", "1"), "EMPTY", "Invocation", (6, 28))])
+
+    def test_empty_macros_before_generated_delimiters(self):
+        self.source.write_text("""\
+#define E
+#define RET(x) return x;
+#define DECL(x, y) int x y;
+#define PARAM(x, y) int x(int a y, int b y)
+#define PAIR(x) int c x, d;
+#define RETURN(x) return x
+#define VARIABLE(x, y) int x y
+DECL(value, E)
+VARIABLE(other, E);
+PARAM(p, E);
+PAIR(E)
+int left E, right;
+void generated(void) { RET(E) }
+void caller(void) { RETURN(E); }
+int trailing(void) { return 1 E; }
+void conditional(int x) { if (x) return E; }
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "E"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        links = [(n, k) for n, u, k in self.rows("macro_dependencies") if u in empty]
+        self.assertCountEqual([(decls[n], k) for n, k in links if n in decls],
+                              [(name, "Invocation") for name in ("value", "other", "p", "a", "b", "c", "left",
+                                                                  "generated", "caller", "trailing", "conditional")])
+        self.assertCountEqual([(nodes[n], k) for n, k in links if n in nodes],
+                              [((f, node), "Invocation") for f in ("generated", "caller", "trailing", "conditional")
+                               for node in ("CompoundStmt", "ReturnStmt")]
+                              + [(("conditional", "IfStmt"), "Invocation")])
+
+    def test_empty_macro_on_either_side_of_a_generated_delimiter(self):
+        self.source.write_text("""\
+#define E
+#define COMMA(x) x ,
+#define NEXT(x) , x
+int a COMMA(E) b;
+int c E, d;
+int x NEXT(E) y;
+int q, E r;
+#define DEF(attr,name) attr int name
+#define AFTER(x) ; x
+#define BEFORE(x) x ;
+DEF(E,value) = 3;
+DEF(E,plain);
+DEF(E,func(void)) { return 0; }
+void after(void) { int n AFTER(E) }
+void before(void) { int m BEFORE(E) }
+#define WRAP(x) x
+void wrapped(void) {
+    int first WRAP(AFTER(E))
+    int last WRAP(BEFORE(E))
+}
+void direct(void) {
+    int left; E
+    int right E;
+}
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "E"}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        stmts = {n: (owners[f], k) for n, k, f in self.rows("stmts")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        links = [(n, lines[u], k) for n, u, k in self.rows("macro_dependencies") if u in empty]
+        self.assertCountEqual([(decls[n], line, k) for n, line, k in links if n in decls],
+                              [(name, line, "Invocation") for name, line in
+                               [("a", 4), ("c", 5), ("y", 6), ("r", 7), ("after", 14), ("before", 15), ("m", 15),
+                                ("wrapped", 18), ("wrapped", 19), ("last", 19),
+                                ("direct", 22), ("direct", 23), ("right", 23)]])
+        self.assertCountEqual([(stmts[n], line, k) for n, line, k in links if n in stmts],
+                              [(("after", "CompoundStmt"), 14, "Invocation"),
+                               (("before", "CompoundStmt"), 15, "Invocation"),
+                               (("before", "DeclStmt"), 15, "Invocation")]
+                              + [((f, kind), line, "Invocation") for f, start in [("wrapped", 18), ("direct", 22)]
+                                 for kind, line in [("CompoundStmt", start), ("CompoundStmt", start + 1),
+                                                    ("DeclStmt", start + 1)]])
+
+    def test_empty_macro_on_either_side_of_a_declaration(self):
+        self.source.write_text("""\
+#define API
+API int prefix(void);
+int suffix(void) API;
+int before;
+API
+int after;
+#define EXPORTED extern
+EXPORTED int visible(void);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        self.assertCountEqual([lines[u] for u, name in names.items() if name == "API"], [2, 3, 5])
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        self.assertCountEqual([(decls[n], names[u], lines[u], k) for n, u, k in self.rows("macro_dependencies")
+                               if n in decls],
+                              [("suffix", "API", 3, "Invocation"), ("visible", "EXPORTED", 8, "Partial")])
+
+    def test_macro_name_and_argument_sources(self):
+        self.source.write_text("""\
+#define ADD(a, b) a + b
+#define ALIAS ADD
+#define SECOND ALIAS
+#define OUT(a,b) ALIAS(a,b)
+#define WHOLE ALIAS(1,2)
+#define OPEN ADD(1,
+#define CALL(m,a,b) m(a,b)
+#define WRAP(x,y) ADD(x,y)
+int a = ALIAS(1,2);
+int b = SECOND(1,2);
+int c = OUT(1,2);
+int d = WHOLE;
+int e = OPEN 2);
+int f = CALL(ALIAS,1,2);
+int g = WRAP(1,2);
+int h = ADD(1,2);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        children = {n: int(pos) for _, n, pos, _ in self.rows("expr_child")}
+        deps = self.rows("macro_dependencies")
+        wrappers = {11: "OUT", 12: "WHOLE", 14: "CALL", 15: "WRAP"}
+        self.assertCountEqual([lines[n] for n, kind, _ in self.rows("exprs") if kind == "Add"], range(9, 17))
+        for n, kind, _ in self.rows("exprs"):
+            line = lines[n]
+            expected = [("ADD", "Full")]
+            if line in wrappers:
+                expected.append((wrappers[line], "Full"))
+            if kind == "Add" and line <= 14:
+                expected.append(("OPEN" if line == 13 else "ALIAS", "Partial"))
+                if line == 10:
+                    expected.append(("SECOND", "Partial"))
+            if line == 13 and children.get(n) == 0:
+                expected.append(("OPEN", "Full"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n], expected, (line, kind))
+
+    def test_pragma_macro_name_inputs(self):
+        self.source.write_text("""\
+#define ANN(x) annotate(x)
+#define NAME ANN
+#define TEXT "tag"
+#define APPLY(x) _Pragma(x)
+#define ALIAS APPLY
+#define ADD(a,b) a + b
+#define SUM ADD
+#define Q(x) _Pragma(#x)
+#define P(x) Q(x)
+#pragma clang attribute push(__attribute__((NAME(TEXT))), apply_to=function)
+int declared(void);
+#pragma clang attribute pop
+__attribute__((NAME(TEXT))) int direct(void);
+ALIAS("clang attribute push(__attribute__((noinline)), apply_to=function)")
+int wrapped(void);
+_Pragma("clang attribute pop")
+void f(void) {
+    P(omp parallel num_threads(SUM(2,3)))
+    {}
+    #pragma omp parallel num_threads(SUM(2,3))
+    {}
+}
+""")
+        self.extract(self.command("-fopenmp"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: (owners[f], kind) for a, f, kind, _ in self.rows("attributes")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(attrs[n], names[u], role) for n, u, role in deps if n in attrs],
+                              [((f, "annotate"), name, role) for f in ("declared", "direct")
+                               for name, role in [("ANN", "Full"), ("NAME", "Partial"), ("TEXT", "Partial")]]
+                              + [(("wrapped", "noinline"), "APPLY", "Full"),
+                                 (("wrapped", "noinline"), "ALIAS", "Partial")])
+        exprs = {n: kind for n, kind, _ in self.rows("exprs")}
+        tokens = self.rows("expr_macro_tokens")
+        self.assertCountEqual([(lines[n], k) for n, k in exprs.items()],
+                              [(line, k) for line in (18, 20) for k in ("Add", "IntegerLiteral", "IntegerLiteral")])
+        for n, kind in exprs.items():
+            quoted = lines[n] == 18
+            expected = [("P", "Full"), ("Q", "Full"), ("ADD", "Partial")] if quoted else [("ADD", "Full")]
+            if kind == "Add":
+                expected.append(("SUM", "Partial"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n], expected)
+            if quoted:
+                self.assertCountEqual([names[u] for node, u in tokens if node == n], [name for name, _ in expected])
+
+    def test_pragma_quoted_token_positions(self):
+        self.source.write_text("""\
+#define NIL
+#define LEFT 2
+#define RIGHT 2
+#define FIRST "x\\\\y"
+#define SECOND "x\\\\y"
+#define Q(x) _Pragma(#x)
+#define P(x) Q(x)
+#define STRING(x) #x
+#define APPLY(x) _Pragma(STRING(x))
+#define PAIR(x,y) P(clang attribute push(__attribute__((annotate(y),section(x))), apply_to=function))
+void f(void) {
+    P(omp parallel num_threads(LEFT NIL + 2) if(RIGHT))
+    {}
+    #pragma omp parallel num_threads(LEFT NIL + 2) if(RIGHT)
+    {}
+    APPLY(omp parallel num_threads(LEFT NIL + 2) if(RIGHT))
+    {}
+    APPLY(clang attribute push(__attribute__((annotate(NIL FIRST),section(SECOND))), apply_to=function))
+    extern int nested(void);
+    _Pragma("clang attribute pop")
+}
+PAIR(SECOND NIL,FIRST)
+int reversed(void);
+_Pragma("clang attribute pop")
+#define GAP(x) P(clang attribute push(__attribute__((annotate(x FIRST),section(SECOND))), apply_to=function))
+GAP(NIL)
+int leading(void);
+_Pragma("clang attribute pop")
+""")
+        self.extract(self.command("-fopenmp"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: (owners[f], kind) for a, f, kind, _ in self.rows("attributes")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(attrs[n], names[u], role) for n, u, role in deps if n in attrs],
+                              [((f, kind), name, "Full") for f, wrappers in
+                               [("nested", ("APPLY", "STRING")), ("reversed", ("PAIR", "P", "Q")),
+                                ("leading", ("GAP", "P", "Q"))]
+                               for kind in ("annotate", "section") for name in wrappers]
+                              + [((f, kind), name, "Partial") for f in ("nested", "reversed", "leading")
+                                 for kind, name in [("annotate", "FIRST"), ("section", "SECOND")]]
+                              + [(("nested", "annotate"), "NIL", "Invocation"),
+                                 (("leading", "annotate"), "NIL", "Invocation"),
+                                 (("reversed", "section"), "NIL", "Invocation")])
+        blocks = {n for n, kind, _ in self.rows("stmts") if kind == "CompoundStmt"}
+        decls = {n for n, *_, name, _ in self.rows("decl_names") if name == "f"}
+        self.assertFalse(any(n in blocks or n in decls for n, _, _ in deps))
+        exprs = {n: kind for n, kind, _ in self.rows("exprs")}
+        children = {child: int(pos) for parent, child, pos, _ in self.rows("expr_child") if exprs.get(parent) == "Add"}
+        tokens = self.rows("expr_macro_tokens")
+        wrappers = {12: ("P", "Q"), 16: ("APPLY", "STRING")}
+        self.assertCountEqual([(lines[n], k) for n, k in exprs.items()],
+                              [(line, k) for line in (12, 14, 16) for k in ["Add"] + ["IntegerLiteral"] * 3])
+        for n, kind in exprs.items():
+            quoted = lines[n] in wrappers
+            expected = [(name, "Full") for name in wrappers.get(lines[n], ())]
+            if kind == "Add":
+                expected += [("LEFT", "Partial"), ("NIL", "Invocation")]
+            elif children.get(n) != 1:
+                expected.append(("LEFT" if n in children else "RIGHT", "Partial" if quoted else "Full"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n], expected)
+            self.assertCountEqual([names[u] for node, u in tokens if node == n],
+                                  [name for name, role in expected if role != "Invocation"])
+        self.assertEqual(len(deps), len({(n, u) for n, u, _ in deps}))
+
+    def test_pragma_loop_macro_dependencies(self):
+        self.source.write_text("""\
+#define LOOP _Pragma("clang loop unroll_count(4)")
+#define DISABLE _Pragma("clang loop vectorize(disable)")
+#define COUNT 4
+#define TEXT "clang loop unroll_count(4)"
+#define BODY p[i] = i
+#define BOTH LOOP for (int i = 0; i < 10; ++i) BODY
+void f(int *p) {
+    LOOP
+    for (int i = 0; i < 10; ++i) p[i] = 0;
+    _Pragma(TEXT)
+    for (int i = 0; i < 10; ++i) p[i] = 1;
+    DISABLE
+    #pragma clang loop unroll_count(COUNT)
+    for (int i = 0; i < 10; ++i) BODY;
+    BOTH;
+    for (int i = 0; i < 10; ++i) p[i] = 3;
+}
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        nodes = {n: (kind, lines[n]) for n, kind, _ in self.rows("stmts")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([line for kind, line in nodes.values() if kind == "ForStmt"], [9, 11, 14, 15, 16])
+        self.assertCountEqual([(nodes[n], names[u], role) for n, u, role in deps
+                               if n in nodes and nodes[n][0] in ("AttributedStmt", "ForStmt")],
+                              [(("AttributedStmt", line), name, "Partial") for line, name in
+                               [(8, "LOOP"), (10, "TEXT"), (12, "DISABLE"), (12, "COUNT"), (12, "BODY"),
+                                (15, "LOOP"), (15, "BODY")]]
+                              + [((kind, 15), "BOTH", "Full") for kind in ("AttributedStmt", "ForStmt")]
+                              + [(("ForStmt", line), "BODY", "Partial") for line in (14, 15)])
+        self.assertTrue(all(nodes.get(n, ("",))[0] == "AttributedStmt" for n, u, _ in deps
+                            if names[u] in ("LOOP", "TEXT", "DISABLE", "COUNT")))
+        self.assertEqual(len(deps), len({(n, u) for n, u, _ in deps}))
+
+    def test_pragma_clause_macro_dependencies(self):
+        self.source.write_text("""\
+#define NIL
+#define EMPTY NIL
+#define ID(x) x
+#define NUM 4
+#define OMP _Pragma("omp parallel num_threads(2 + 3)")
+#define OMP_TEXT "omp parallel num_threads(2 + 3)"
+#define APPLY(x) _Pragma(x)
+void f(void) {
+    #pragma omp parallel num_threads(2 EMPTY + 3)
+    {}
+    #pragma omp parallel num_threads(ID(2 EMPTY + NUM))
+    {}
+    #pragma omp parallel num_threads(NUM + 3)
+    {}
+    #pragma omp parallel num_threads(3)
+    {}
+    OMP
+    {}
+    _Pragma(OMP_TEXT)
+    {}
+    APPLY(EMPTY OMP_TEXT)
+    {}
+}
+void plain(void) { int z = 2 EMPTY + 3; }
+""")
+        self.extract(self.command("-fopenmp"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        nodes = {n: kind for n, kind, _ in self.rows("stmts") + self.rows("exprs")}
+        deps = self.rows("macro_dependencies")
+        directive = "OMPParallelDirective"
+        expected = [(line, kind, name, "Invocation") for line in (9, 11)
+                    for kind in (directive, "Add") for name in ("EMPTY", "NIL")]
+        expected += [(21, directive, name, "Invocation") for name in ("EMPTY", "NIL")]
+        expected += [(11, directive, "ID", "Partial"), (11, "Add", "ID", "Full")]
+        expected += [(line, kind, "NUM", "Partial") for line in (11, 13) for kind in (directive, "Add")]
+        expected += [(line, kind, name, "Partial" if kind == directive and name == "OMP_TEXT" else "Full")
+                     for line, name in [(17, "OMP"), (19, "OMP_TEXT"), (21, "APPLY"), (21, "OMP_TEXT")]
+                     for kind in (directive, "Add")]
+        expected += [(24, "Add", name, "Invocation") for name in ("EMPTY", "NIL")]
+        self.assertCountEqual([(lines[n], nodes[n], names[u], role) for n, u, role in deps
+                               if nodes.get(n) in ("Add", directive)], expected)
+        literals = [(11, "NUM"), (13, "NUM")] + [
+            (11, "ID"), (17, "OMP"), (19, "OMP_TEXT"), (21, "APPLY"), (21, "OMP_TEXT")
+        ] * 2
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if nodes.get(n) == "IntegerLiteral"],
+                              [(line, name, "Full") for line, name in literals])
+        self.assertTrue(all(nodes.get(n) in (directive, "Add", "IntegerLiteral") or lines[u] == 24
+                            for n, u, _ in deps))
+        self.assertEqual(len(deps), len({(n, u) for n, u, _ in deps}))
+
+    def test_pragma_openmp_statement_body(self):
+        self.source.write_text("""\
+#define N 1
+#define T 2
+#define FORK _Pragma("omp parallel num_threads(T)")
+void g(int);
+void f(int x) {
+    if (x)
+        #pragma omp parallel num_threads(T + 3)
+        { g(N); }
+    while (x)
+        #pragma omp parallel
+        { g(N); }
+    label:
+        if (x) FORK { g(N); }
+    #pragma omp taskwait
+    if (x) { g(N); }
+}
+""")
+        self.extract(self.command("-fopenmp"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        nodes = {n: kind for n, kind, _ in self.rows("stmts")}
+        deps = self.rows("macro_dependencies")
+        directive = "OMPParallelDirective"
+        standalone = "OMPTaskwaitDirective"
+        self.assertIn(standalone, nodes.values())
+        self.assertCountEqual([(lines[n], nodes[n], names[u], lines[u], role) for n, u, role in deps
+                               if nodes.get(n) in ("IfStmt", "WhileStmt", "LabelStmt", directive, standalone)],
+                              [(6, "IfStmt", "N", 8, "Partial"), (7, directive, "T", 7, "Partial"),
+                               (9, "WhileStmt", "N", 11, "Partial"), (12, "LabelStmt", "N", 13, "Partial"),
+                               (13, "IfStmt", "N", 13, "Partial"), (13, directive, "FORK", 13, "Full"),
+                               (13, directive, "T", 13, "Partial"), (15, "IfStmt", "N", 15, "Partial")])
+        self.assertTrue(all(names[u] == "N" for n, u, _ in deps if nodes.get(n) == "CompoundStmt"))
+
+    def test_pragma_macro_reuse_key(self):
+        self.source.write_text('#include "directives.h"\n')
+        (self.root / "directives.h").write_text("""\
+#ifdef ALT
+#define COUNT 4
+#define EMPTY
+#else
+#define COUNT 4
+#define EMPTY
+#endif
+inline void loop(int *p) {
+    #pragma clang loop unroll_count(COUNT)
+    for (int i = 0; i < 10; ++i) p[i] = i;
+}
+inline void parallel(void) {
+    #pragma omp parallel num_threads(2 EMPTY + 3)
+    {}
+}
+""")
+        self.extract(self.command("-fopenmp", "-DALT"), self.command("-fopenmp", "-UALT"),
+                     self.command("-fopenmp", "-DALT", "-w"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        definitions = {u: lines[d] for u, name, d, _ in self.rows("macro_uses") if name in ("COUNT", "EMPTY")}
+        nodes = {n: kind for n, kind, _ in self.rows("stmts") + self.rows("exprs")}
+        self.assertCountEqual([k for k in nodes.values() if k in ("AttributedStmt", "OMPParallelDirective", "Add")],
+                              ["AttributedStmt", "OMPParallelDirective", "Add"] * 2)
+        members = set(self.membership())
+        deps = self.rows("macro_dependencies")
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag in ("-DALT", "-UALT"):
+                line = 2 if flag == "-DALT" else 5
+                self.assertCountEqual([(nodes[n], definitions[u], role) for n, u, role in deps
+                                       if u in definitions and (unit, n) in members],
+                                      [("AttributedStmt", line, "Partial"),
+                                       ("OMPParallelDirective", line + 1, "Invocation"), ("Add", line + 1, "Invocation")])
+
+    def test_pragma_attribute_has_its_own_range(self):
+        self.source.write_text("""\
+#define N 4
+#pragma clang attribute push(\\
+    __attribute__((annotate("x"))), apply_to=function)
+int unrelated[N];
+int f(void) { return 0; }
+int g(void) { return N; }
+#pragma clang attribute pop
+#define ATTR __attribute__((annotate("y")))
+ATTR int direct(void);
+#define PUSH _Pragma("clang attribute push(__attribute__((noinline)), apply_to=function)")
+PUSH
+int other[N];
+int h(void) { return 0; }
+_Pragma("clang attribute pop")
+""")
+        self.extract()
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        self.assertCountEqual([(decls[n], uses[u], lines[u], k) for n, u, k in self.rows("macro_dependencies")
+                               if n in decls],
+                              [("unrelated", "N", 4, "Partial"), ("g", "N", 6, "Partial"),
+                               ("direct", "ATTR", 9, "Partial"), ("other", "N", 12, "Partial")])
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        self.assertCountEqual([(owners[f], name, lines[a]) for a, f, name, _ in self.rows("attributes")
+                               if name in ("annotate", "noinline")],
+                              [("f", "annotate", 3), ("g", "annotate", 3), ("direct", "annotate", 9),
+                               ("h", "noinline", 11)])
+
+    def test_pragma_attribute_macro_sources(self):
+        self.source.write_text("""\
+#define TEXT "tag"
+#define MARK annotate(TEXT)
+#define KIND annotate
+#define PUSH _Pragma("clang attribute push(__attribute__((noinline)), apply_to=function)")
+#pragma clang attribute push(__attribute__((MARK)), apply_to=function)
+int f(void);
+int g(void);
+#pragma clang attribute pop
+__attribute__((MARK)) int direct(void);
+#pragma clang attribute push(__attribute__((KIND(TEXT))), apply_to=function)
+int by_name(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(TEXT))), apply_to=function)
+int by_arg(void);
+#pragma clang attribute pop
+PUSH
+int v[4];
+int h(void);
+_Pragma("clang attribute pop")
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, *_ in self.rows("attributes")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(attrs[n], names[u], lines[u], k) for n, u, k in deps if n in attrs],
+                              [("f", "MARK", 5, "Full"), ("f", "TEXT", 5, "Partial"),
+                               ("g", "MARK", 5, "Full"), ("g", "TEXT", 5, "Partial"),
+                               ("direct", "MARK", 9, "Full"), ("direct", "TEXT", 9, "Partial"),
+                               ("by_name", "KIND", 10, "Partial"), ("by_name", "TEXT", 10, "Partial"),
+                               ("by_arg", "TEXT", 13, "Partial"), ("h", "PUSH", 16, "Full")])
+        self.assertCountEqual([(decls[n], names[u], lines[u], k) for n, u, k in deps if n in decls],
+                              [("direct", "MARK", 9, "Partial"), ("direct", "TEXT", 9, "Partial")])
+
+    def test_pragma_attribute_argument_positions(self):
+        self.source.write_text("""\
+#define NIL
+#define A "tag"
+#define B "sec"
+#define PAIR(x,y) annotate(x), section(y)
+#define FWD(x) PAIR(x, B)
+#define BOTH(x) annotate(x "tag"), section(x "sec")
+#define PASS(...) __VA_ARGS__
+#define MARK(x) annotate(x "tag")
+#pragma clang attribute push(__attribute__((PAIR(NIL A,B))), apply_to=function)
+int first(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((PAIR(A,B NIL))), apply_to=function)
+int second(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((MARK(NIL))), apply_to=function)
+int empty(void);
+#pragma clang attribute pop
+__attribute__((MARK(NIL))) int direct(void);
+#pragma clang attribute push(__attribute__((FWD(NIL A))), apply_to=function)
+int nested(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((BOTH(NIL))), apply_to=function)
+int both(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((PASS(annotate(NIL A), section(B)))), apply_to=function)
+int list(void);
+#pragma clang attribute pop
+#define OUTER(...) PASS(__VA_ARGS__)
+#define AN annotate
+#define MK(x) AN(x "tag")
+#define MIX NIL A
+#pragma clang attribute push(__attribute__((OUTER(annotate(A NIL), section(B)))), apply_to=function)
+int forwarded(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((MK(NIL))), apply_to=function)
+int split(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((PAIR(MIX, B))), apply_to=function)
+int combined(void);
+#pragma clang attribute pop
+__attribute__((PAIR(MIX, B))) int ordinary(void);
+#define OTHER B NIL
+__attribute__((PAIR(A, OTHER))) int last(void);
+#pragma clang attribute push(__attribute__((PAIR(A, OTHER))), apply_to=function)
+int final(void);
+#pragma clang attribute pop
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: (owners[f], name) for a, f, name, _ in self.rows("attributes")}
+        deps = [(attrs[n], names[u], k) for n, u, k in self.rows("macro_dependencies") if n in attrs]
+        self.assertCountEqual([(attr, k) for attr, macro, k in deps if macro == "NIL"],
+                              [((f, "annotate"), "Invocation") for f in
+                               ("first", "empty", "direct", "nested", "both", "list", "forwarded",
+                                "split", "combined", "ordinary")]
+                              + [((f, "section"), "Invocation") for f in ("second", "both", "last", "final")])
+        self.assertCountEqual([(attr, macro, k) for attr, macro, k in deps if macro in ("A", "B")],
+                              [((f, attr), macro, "Partial") for f in
+                               ("first", "second", "nested", "list", "forwarded", "combined", "ordinary", "last", "final")
+                               for attr, macro in (("annotate", "A"), ("section", "B"))])
+
+    def test_optional_pragma_attribute_tokens(self):
+        self.source.write_text("""\
+#define NIL
+#define DEBUG(...) __VA_OPT__("debug")
+#define A "tag"
+#define MIXED NIL A
+#pragma clang attribute push(__attribute__((annotate(DEBUG() "tag"))), apply_to=function)
+int omitted(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(DEBUG(x) "tag"))), apply_to=function)
+int present(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(DEBUG(NIL) "tag"))), apply_to=function)
+int unused(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(MIXED))), apply_to=function)
+int mixed(void);
+#pragma clang attribute pop
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, *_ in self.rows("attributes")}
+        self.assertCountEqual([(attrs.get(n), names[u], k) for n, u, k in self.rows("macro_dependencies")],
+                              [("omitted", "DEBUG", "Invocation"), ("present", "DEBUG", "Partial"),
+                               ("unused", "DEBUG", "Invocation"), ("unused", "NIL", "Invocation"),
+                               ("mixed", "MIXED", "Partial"), ("mixed", "A", "Partial"), ("mixed", "NIL", "Invocation")])
+
+    def test_pragma_string_macro_sources(self):
+        self.source.write_text("""\
+#define TEXT "clang attribute push(__attribute__((noinline)), apply_to=function)"
+#define APPLY(x) _Pragma(x)
+void wrapper(void) {
+    _Pragma(TEXT)
+    extern int nested(void);
+    _Pragma("clang attribute pop")
+}
+APPLY(TEXT)
+int direct(void);
+_Pragma("clang attribute pop")
+int after(void);
+#define NIL
+#define ALIAS TEXT
+#define FORWARD(x) APPLY(x)
+APPLY(NIL TEXT)
+int leading(void);
+_Pragma("clang attribute pop")
+FORWARD(ALIAS)
+int indirect(void);
+_Pragma("clang attribute pop")
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, name, _ in self.rows("attributes") if name == "noinline"}
+        self.assertCountEqual([(attrs.get(n), names[u], lines[u], k) for n, u, k in self.rows("macro_dependencies")],
+                              [("nested", "TEXT", 4, "Full"), ("direct", "TEXT", 8, "Full"),
+                               ("direct", "APPLY", 8, "Full"), ("leading", "APPLY", 15, "Full"),
+                               ("leading", "NIL", 15, "Invocation"), ("leading", "TEXT", 15, "Full")]
+                              + [("indirect", name, 18, "Full") for name in ("FORWARD", "APPLY", "ALIAS", "TEXT")])
+
+    def test_pragma_string_inputs(self):
+        self.source.write_text("""\
+#define ANNO noinline
+#define TEXT "tag"
+#define FIELD annotate
+#define STRING(x) #x
+#define STR(x) STRING(x)
+#define INSIDE(x) _Pragma(STRING(x))
+#define QUOTE(x) _Pragma(#x)
+#define SEND(x) QUOTE(x)
+#define PUSH clang attribute push(__attribute__((ANNO)), apply_to=function)
+#define WHOLE "clang attribute push(__attribute__((noinline)), apply_to=function)"
+#define POP _Pragma("clang attribute pop")
+#define ID(x) x
+#define ALIAS STR(PUSH)
+#define NIL
+#define PICK(a,b) #a
+#define FORWARD(a,b) PICK(a,b)
+#define FIRST(a,b) a
+#define PASS(a,b) FIRST(a,b)
+INSIDE(clang attribute push(__attribute__((FIELD(TEXT))), apply_to=function))
+int inside(void);
+POP
+SEND(clang attribute push(__attribute__((annotate(TEXT))), apply_to=function))
+int sent(void);
+POP
+_Pragma(STR(PUSH))
+int direct(void);
+POP
+_Pragma(ALIAS)
+int alias(void);
+POP
+_Pragma(ID(WHOLE))
+int whole(void);
+POP
+_Pragma(STR(NIL PUSH))
+int gap(void);
+POP
+_Pragma(FORWARD(PUSH, TEXT))
+int discarded(void);
+POP
+_Pragma(PASS(WHOLE, TEXT))
+int selected(void);
+POP
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, *_ in self.rows("attributes")}
+        expected = [
+            ("inside", ("INSIDE", "STRING"), ("FIELD", "TEXT"), ()),
+            ("sent", ("SEND", "QUOTE"), ("TEXT",), ()),
+            ("direct", ("STR", "STRING"), ("PUSH", "ANNO"), ()),
+            ("alias", ("ALIAS", "STR", "STRING"), ("PUSH", "ANNO"), ()),
+            ("whole", ("ID", "WHOLE"), (), ()),
+            ("gap", ("STR", "STRING"), ("PUSH", "ANNO"), ("NIL",)),
+            ("discarded", ("FORWARD", "PICK"), ("PUSH", "ANNO"), ("TEXT",)),
+            ("selected", ("PASS", "FIRST", "WHOLE"), (), ("TEXT",)),
+        ]
+        self.assertCountEqual([(attrs.get(n), names[u], k) for n, u, k in self.rows("macro_dependencies")],
+                              [(f, macro, kind) for f, full, partial, empty in expected
+                               for kind, group in [("Full", full), ("Partial", partial), ("Invocation", empty)]
+                               for macro in group])
+
+    def test_pragma_operand_ownership(self):
+        self.source.write_text("""\
+#define NIL
+#define TEXT "clang attribute push(__attribute__((noinline)), apply_to=function)"
+#define APPLY(x) _Pragma(x)
+#define BOTH NIL TEXT
+#define ANNO noinline
+#define QUOTE(x) _Pragma(#x)
+#define SEND(x) QUOTE(x)
+void outer(void) {
+    APPLY(BOTH)
+    extern int nested(void);
+    _Pragma("clang attribute pop")
+    SEND(clang attribute push(__attribute__((ANNO)), apply_to=function))
+    extern int quoted(void);
+    _Pragma("clang attribute pop")
+    NIL;
+}
+#define PREFIX(y) NIL _Pragma(y)
+void separate(void) {
+    PREFIX(TEXT)
+    extern int next(void);
+    _Pragma("clang attribute pop")
+}
+#define FN other
+#define DECL(x,y) _Pragma(x) extern int y(void);
+void last(void) {
+    DECL(TEXT, FN)
+    _Pragma("clang attribute pop")
+}
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, name, _ in self.rows("attributes") if name == "noinline"}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(attrs[n], names[u], k) for n, u, k in deps if n in attrs],
+                              [("nested", "NIL", "Invocation"), ("quoted", "ANNO", "Partial")]
+                              + [(f, macro, "Full") for f, macros in
+                                 [("nested", ("APPLY", "BOTH", "TEXT")), ("quoted", ("SEND", "QUOTE")),
+                                  ("next", ("PREFIX", "TEXT")), ("other", ("DECL", "TEXT"))] for macro in macros])
+        nodes = {n: owners[f] for n, kind, f in self.rows("stmts") if kind == "CompoundStmt"}
+        nodes.update({n: name for n, *_, name, _ in self.rows("decl_names")})
+        self.assertCountEqual([(nodes[n], names[u], lines[u], k) for n, u, k in deps
+                               if nodes.get(n) in ("outer", "separate", "last")],
+                              [("outer", "NIL", 15, "Invocation"), ("separate", "NIL", 19, "Invocation"),
+                               ("last", "DECL", 26, "Partial"), ("last", "FN", 26, "Partial")] * 2)
+
+    def test_empty_pragma_attribute_macros(self):
+        self.source.write_text("""\
+#define NIL
+#define CHAIN NIL
+#define TEXT "tag"
+#define VALUE TEXT
+#define ID(x) x
+#pragma clang attribute push(__attribute__((annotate(CHAIN TEXT))), apply_to=function)
+int a(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(ID(NIL) VALUE))), apply_to=function)
+int b(void);
+#pragma clang attribute pop
+#pragma clang attribute push(__attribute__((annotate(ID(TEXT)))), apply_to=function)
+int c(void);
+#pragma clang attribute pop
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: owners[f] for a, f, *_ in self.rows("attributes")}
+        self.assertCountEqual([(attrs.get(n), names[u], k) for n, u, k in self.rows("macro_dependencies")],
+                              [("a", "CHAIN", "Invocation"), ("a", "NIL", "Invocation"), ("a", "TEXT", "Partial"),
+                               ("b", "ID", "Invocation"), ("b", "NIL", "Invocation"), ("b", "VALUE", "Partial"),
+                               ("b", "TEXT", "Partial"), ("c", "ID", "Partial"), ("c", "TEXT", "Partial")])
+
+    def test_mixed_pragma_and_attribute_macros(self):
+        self.source.write_text("""\
+#define A "a"
+#define B "b"
+#define PAIR(x,y) annotate(x), section(y)
+#pragma clang attribute push(__attribute__((PAIR(A,B))), apply_to=function)
+int f(void);
+#pragma clang attribute pop
+#define PUSH _Pragma("clang attribute push(__attribute__((noinline)), apply_to=function)")
+#define MAYBE [[maybe_unused]]
+#define API PUSH MAYBE
+API int g(void);
+int h(void);
+_Pragma("clang attribute pop")
+int plain(void);
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        attrs = {a: (owners[f], name) for a, f, name, _ in self.rows("attributes")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(attrs[n], names[u], k) for n, u, k in deps if n in attrs],
+                              [(("f", "annotate"), "PAIR", "Full"), (("f", "annotate"), "A", "Partial"),
+                               (("f", "section"), "PAIR", "Full"), (("f", "section"), "B", "Partial"),
+                               (("g", "maybe_unused"), "API", "Full"), (("g", "maybe_unused"), "MAYBE", "Full")]
+                              + [((f, "noinline"), use, "Full") for f in ("g", "h") for use in ("API", "PUSH")])
+        self.assertCountEqual([(decls[n], names[u], k) for n, u, k in deps if n in decls],
+                              [("g", "API", "Partial"), ("g", "MAYBE", "Partial")])
+
+    def test_c23_leading_attribute_macros(self):
+        self.source.write_text("""\
+#define NR [[gnu::noreturn]]
+#define STD [[maybe_unused]]
+#define API _Pragma("GCC diagnostic push") [[maybe_unused]]
+#define GNU __attribute__((noreturn))
+#define OPEN [[
+#define CLOSE ]]
+NR void stop(void);
+STD int y;
+API int x;
+GNU void second(void);
+OPEN maybe_unused CLOSE int count;
+int after;
+NR [[deprecated]] void exit_now(void);
+STD struct S *p;
+int plain;
+int trailing STD, other;
+_Pragma("GCC diagnostic pop")
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions") + self.rows("variables")}
+        attrs = {a: (owners[f], name) for a, f, name, _ in self.rows("attributes")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        full = [("stop", "noreturn", "NR"), ("second", "noreturn", "GNU"), ("exit_now", "noreturn", "NR"),
+                ("y", "maybe_unused", "STD"), ("x", "maybe_unused", "API"), ("p", "maybe_unused", "STD"),
+                ("trailing", "maybe_unused", "STD")]
+        self.assertCountEqual([(attrs[n], names[u], k) for n, u, k in deps if n in attrs],
+                              [((owner, attr), macro, "Full") for owner, attr, macro in full])
+        self.assertCountEqual([(decls[n], names[u], k) for n, u, k in deps if n in decls],
+                              [(owner, macro, "Partial") for owner, _, macro in full]
+                              + [("count", "OPEN", "Partial"), ("count", "CLOSE", "Partial")])
+
+    def test_empty_arguments_before_declarators_and_between_copies(self):
+        self.source.write_text("""\
+#define E
+#define DECL(x) int x a, b;
+int E c, d;
+DECL(E)
+#define NAME(x) x i
+int NAME(E), j;
+#define ID(x) x
+#define TWICE(x) x x
+const char *s = TWICE(ID("a" E));
+const char *t = TWICE("a" E);
+const char *u = ID("a" E);
+int k E, l;
+#define END(x) m x
+int END(E), n;
+const char *p = TWICE(ID(E "a"));
+const char *q = ID(E "a");
+""")
+        self.extract()
+        empty = {u for u, name, *_ in self.rows("macro_uses") if name == "E"}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        literals = {n for n, kind, _ in self.rows("exprs") if kind == "StringLiteral"}
+        deps = [(n, lines[u], k) for n, u, k in self.rows("macro_dependencies") if u in empty]
+        self.assertCountEqual([(decls[n], line, k) for n, line, k in deps if n in decls],
+                              [(name, line, "Invocation") for line, names in
+                               [(3, "cd"), (4, "ab"), (6, "ij"), (9, "s"), (10, "t"), (11, "u"),
+                                (12, "k"), (14, "m"), (15, "p"), (16, "q")] for name in names])
+        self.assertCountEqual([(lines[n], line, k) for n, line, k in deps if n in literals],
+                              [(line, line, "Invocation") for line in (9, 10, 15)])
+
+    def test_empty_argument_at_a_generated_semicolon(self):
+        self.source.write_text("""\
+#define E
+#define END(x) x;
+#define AFTER(x) ; x
+int last(void) { return 1 END(E) }
+int direct(void) { return 1 E; }
+int next(void) { return 1 AFTER(E) }
+int first END(E)
+int second AFTER(E)
+""")
+        self.extract()
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names") if name in ("first", "second")}
+        nodes = {n: (owners[f], k) for n, k, f in self.rows("exprs") + self.rows("stmts") if k != "CompoundStmt"}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(nodes[n], uses[u], k) for n, u, k in deps if n in nodes],
+                              [((f, "ReturnStmt"), "E", "Invocation") for f in ("last", "direct")])
+        self.assertEqual([(decls[n], uses[u], k) for n, u, k in deps if n in decls],
+                         [("first", "E", "Invocation")])
+
+    def test_empty_macros_after_complete_statements(self):
+        self.source.write_text("""\
+#define TRACE()
+void a(void) { int x; TRACE(); }
+void b(int x) { if (x) { } TRACE(); }
+void c(void) { ; TRACE(); }
+int d(void) { return 0; }
+TRACE();
+int e(int x) { if (x) return 1 TRACE(); return 2; }
+struct Pair { int x; } TRACE();
+struct Pair compound(void) { return (struct Pair){1} TRACE(); }
+int arr[] = {1} TRACE();
+void loops(int x) {
+    while (x) {} TRACE();
+    for (; x;) ; TRACE();
+    do {} while (0) TRACE();
+    if (x) ; else {} TRACE();
+    label: {} TRACE();
+    switch (x) { case 1: ; } TRACE();
+}
+int field(struct Pair *p) { return p->x /* Keep the trailing invocation. */ TRACE(); }
+int labeled(void) { label: return 1 TRACE(); }
+""")
+        self.extract()
+        uses = {u for u, name, *_ in self.rows("macro_uses") if name == "TRACE"}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        kinds = {n: k for n, k, _ in self.rows("exprs") + self.rows("stmts")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        links = [(n, locs[u][0]) for n, u, k in self.rows("macro_dependencies") if u in uses and k == "Invocation"]
+        loops = list(range(12, 18))
+        self.assertCountEqual([(decls[n], line) for n, line in links if n in decls],
+                              [("a", 2), ("b", 3), ("c", 4), ("e", 7), ("Pair", 8),
+                               ("compound", 9), ("arr", 10), ("field", 19), ("labeled", 20)]
+                              + [("loops", line) for line in loops])
+        self.assertCountEqual([(kinds[n], line) for n, line in links if n in kinds],
+                              [("CompoundStmt", line) for line in [2, 3, 4, 7, 9, 19, 20] + loops]
+                              + [("ReturnStmt", line) for line in (7, 9, 19, 20)]
+                              + [("IfStmt", 7), ("DoStmt", 14), ("LabelStmt", 20)])
+        self.assertEqual([locs[n] for n, line in links if line == 7 and kinds.get(n) == "ReturnStmt"], [(7, 23)])
+
+    def test_duplicated_and_nested_empty_macros(self):
+        self.source.write_text("""\
+#define E
+#define EMPTY E
+#define ID(x) x
+#define TWO(x) f(x) + g(x)
+#define CALL(x) f(x)
+int f(int), g(int);
+int trailing(void) { return CALL(1 EMPTY); }
+int leading(void) { return CALL(EMPTY 1); }
+int plain(void) { return f(1 EMPTY); }
+int after(void) { return TWO(ID(1 EMPTY)); }
+int before(void) { return TWO(ID(EMPTY 1)); }
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        owners = {f: n for f, n, *_ in self.rows("functions")}
+        calls = {c: owners[callee] for c, _, callee, _ in self.rows("calls")}
+        nodes = {n: (owners[f], calls.get(n, k)) for n, k, f in self.rows("exprs") + self.rows("stmts")}
+        expected = [(f, node) for f in ("trailing", "leading", "plain", "after", "before")
+                    for node in ("CompoundStmt", "ReturnStmt", "f")]
+        expected.extend((f, node) for f in ("after", "before") for node in ("g", "Add"))
+        self.assertCountEqual([(nodes[n], names[u], k) for n, u, k in self.rows("macro_dependencies")
+                               if n in nodes and names[u] in ("EMPTY", "E")],
+                              [(node, name, "Invocation") for node in expected for name in ("EMPTY", "E")])
+
+    def test_directive_macros_inside_a_block(self):
+        (self.root / "body.inc").write_text("return N;\n")
+        self.source.write_text("""\
+#define FILE_NAME "body.inc"
+#define HDR FILE_NAME
+#define N 1
+#define ENABLE 1
+int f(void) {
+#if ENABLE
+#include HDR
+#endif
+}
+int g(void) {
+   /* Include the same body after a comment. */ #include HDR
+}
+""")
+        self.extract()
+        uses = {u: n for u, n, _, k in self.rows("macro_uses") if k == "expansion"}
+        self.assertCountEqual(uses.values(), ["ENABLE"] + ["N", "HDR", "FILE_NAME"] * 2)
+        self.assertEqual({uses[u] for _, u, _ in self.rows("macro_dependencies")}, {"N"})
+
+    def test_macro_pointer_in_atomic_type(self):
+        self.source.write_text("""\
+#define PTR *
+_Atomic(int PTR) a, b;
+_Atomic int PTR c, d;
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, *_ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(decls[n], names[u], k) for n, u, k in deps if n in decls],
+                              [(name, "PTR", "Partial") for name in ("a", "b", "c")])
+        self.assertCountEqual([written[n] for n, u, _ in deps if n in written and names[u] == "PTR"],
+                              ["_Atomic(int *)", "int *"] * 2 + ["_Atomic(int) *"])
+
+    def test_macro_ranges_of_atomic_specifiers(self):
+        self.source.write_text("""\
+#define A _Atomic
+#define ATOMIC(t) _Atomic(t)
+#define T int
+A(int) a, b;
+ATOMIC(int) c, d;
+A(T) e, f;
+int size(void) { return sizeof(A(int)); }
+A(int) *p;
+_Atomic int *q;
+""")
+        self.extract()
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, *_ in self.rows("type_uses")}
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        links = [(written[n], locs[n], uses[u], k) for n, u, k in self.rows("macro_dependencies") if n in written]
+        self.assertCountEqual(links,
+                              [("_Atomic(int)", (4, 1, 6), "A", "Partial")] * 2
+                              + [(name, (5, 1, 11), "ATOMIC", "Full") for name in ("_Atomic(int)", "int")] * 2
+                              + [("_Atomic(int)", (6, 1, 4), name, "Partial") for name in ("A", "T")] * 2
+                              + [("int", (6, 3, 3), "T", "Full")] * 2
+                              + [("_Atomic(int)", (7, 32, 37), "A", "Partial"),
+                                 ("_Atomic(int)", (8, 1, 6), "A", "Partial"),
+                                 ("_Atomic(int) *", (8, 1, 8), "A", "Partial")])
+        self.assertCountEqual([locs[n] for n, name in written.items() if name == "int" and locs[n][0] in (4, 8)],
+                              [(4, 3, 5), (4, 3, 5), (8, 3, 5)])
+
+    def test_macro_qualifiers_on_nested_types(self):
+        self.source.write_text("""\
+#define Q const
+#define V volatile
+#define R restrict
+#define S static
+#define T int *
+#define TYPE const int *
+typedef Q int CI;
+typedef int Word;
+Q S int *a, *b;
+int Q *c;
+V int *R d;
+int *Q e;
+CI *f;
+Q Word *g;
+Q T h;
+TYPE i;
+const T j;
+Q V int **k;
+void use(Q int *p, int *R dst) { Q int *v = p; }
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        deps = self.rows("macro_dependencies")
+        links = [(locs[n], written[n], names[u], role) for n, u, role in deps if n in written]
+        self.assertCountEqual(links,
+                              [(pos, "const int *", "Q", "Partial") for pos in
+                               [(9, 5, 9), (9, 5, 13), (10, 1, 7), (14, 3, 8), (15, 3, 3), (19, 12, 16), (19, 36, 40)]]
+                              + [((11, 3, 7), "volatile int *", "V", "Partial")]
+                              + [(pos, kind, "T", role) for pos in [(15, 3, 3), (17, 7, 7)]
+                                 for kind, role in [("const int *", "Partial"), ("int", "Full")]]
+                              + [((16, 1, 4), kind, "TYPE", "Full") for kind in ("int", "const int *")]
+                              + [((18, 5, end), kind, name, "Partial") for name in ("Q", "V")
+                                 for end, kind in [(9, "const volatile int *"), (10, "const volatile int **")]]
+                              + [((19, 1, 30), "void (const int *, int *)", name, "Partial") for name in ("Q", "R")])
+        self.assertCountEqual([(locs[n], kind) for n, kind in written.items() if locs[n][0] in (12, 13)],
+                              [((12, 1, 5), "int *"), ((12, 1, 3), "int"),
+                               ((13, 1, 4), "const int *"), ((13, 1, 2), "const int")])
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names") if name in ("a", "b", "d", "e", "dst")}
+        self.assertCountEqual([(decls[n], names[u]) for n, u, _ in deps if n in decls],
+                              [(v, name) for v in ("a", "b") for name in ("Q", "S")]
+                              + [("d", "V"), ("d", "R"), ("e", "Q"), ("dst", "R")])
+
+    def test_macro_qualifiers_with_atomic_and_alignment(self):
+        for standard, alignment in [("c17", "_Alignas"), ("c23", "alignas")]:
+            with self.subTest(standard=standard):
+                self.source.write_text(f"""\
+#define Q const
+#define V volatile
+#define AT _Atomic(int) *
+#define COMPLETE const _Atomic(int) *
+#define T int *
+#define SIZE 16
+#define ALIGN {alignment}(SIZE)
+#define S static
+Q _Atomic(int) *a;
+Q _Atomic int *b;
+Q int _Atomic *c;
+Q AT d;
+const AT e;
+AT f;
+COMPLETE g;
+Q {alignment}(_Alignof(V int *)) T p;
+Q S ALIGN __attribute__((unused)) {alignment}(16) T h;
+{alignment}(16) Q T i;
+Q {alignment}(16) T j;
+{alignment}(16) T k;
+""")
+                self.extract(self.command(f"-std={standard}"))
+                lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+                names = {u: name for u, name, *_ in self.rows("macro_uses")}
+                types = dict(self.rows("types"))
+                written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+                deps = self.rows("macro_dependencies")
+                links = [(lines[n], written[n], names[u], role) for n, u, role in deps if n in written]
+                self.assertCountEqual(
+                    links,
+                    [(line, "const _Atomic(int) *", "Q", "Partial") for line in (9, 10, 11, 12)]
+                    + [(line, "const _Atomic(int) *", "AT", "Partial") for line in (12, 13)]
+                    + [(line, kind, "AT", "Full") for line in (12, 13, 14) for kind in ("int", "_Atomic(int)")]
+                    + [(14, "_Atomic(int) *", "AT", "Full")]
+                    + [(15, kind, "COMPLETE", "Full") for kind in ("int", "_Atomic(int)", "const _Atomic(int) *")]
+                    + [(16, "volatile int *", "V", "Partial")]
+                    + [(line, "const int *", name, "Partial") for line in (16, 17, 18, 19) for name in ("Q", "T")]
+                    + [(line, "int", "T", "Full") for line in (16, 17, 18, 19, 20)]
+                    + [(20, "int *", "T", "Full")])
+                decls = {n for n, *_, name, _ in self.rows("decl_names") if name == "h"}
+                self.assertCountEqual([names[u] for n, u, _ in deps if n in decls], ["Q", "S", "ALIGN", "SIZE", "T"])
+
+    def test_macro_qualifiers_in_type_contexts(self):
+        self.source.write_text("""\
+#define Q const
+#define V volatile
+#define AUTO auto
+int x __attribute__((aligned(sizeof(V int *))));
+int y [[gnu::aligned(sizeof(V int *))]];
+Q __attribute__((aligned(sizeof(V int *)))) int *z;
+int n;
+Q auto *p = &n;
+Q _Complex double *a;
+Q double _Complex *b;
+double _Complex *c;
+auto *d = &n;
+Q AUTO *s = &n;
+void f(void) { Q AUTO int *k = &n; }
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual(
+            [(locs[n], written[n], names[u], role) for n, u, role in deps if n in written],
+            [(pos, "volatile int *", "V", "Partial") for pos in [(4, 39, 43), (5, 31, 35), (6, 35, 39)]]
+            + [(pos, "const int *", "Q", "Partial") for pos in [(6, 45, 49), (14, 23, 27)]]
+            + [(pos, "const _Complex double *", "Q", "Partial") for pos in [(9, 12, 19), (10, 3, 19)]]
+            + [((line, 3, 8), "const auto *", "Q", "Partial") for line in (8, 13)]
+            + [((13, 3, 8), "const auto *", "AUTO", "Partial"), ((13, 3, 6), "auto", "AUTO", "Full")])
+        self.assertCountEqual([kind for n, kind in written.items() if locs[n][0] in (11, 12)],
+                              ["_Complex double", "_Complex double *", "auto", "auto *"])
+
+    def test_macro_storage_specifiers(self):
+        self.source.write_text("""\
+#define S static
+#define E extern
+#define IN inline
+#define TL _Thread_local
+#define REG register
+#define A auto
+#define ALIAS typedef
+#define C _Complex
+#define D double
+#define Q const
+#define I int
+#define U unsigned
+#define L long
+#define ALL int *
+Q D S C *other;
+Q C S D *storage;
+I S *normal;
+U S L *split;
+S U L *start;
+S ALL whole;
+int E *outside;
+int TL *tls;
+int ALIAS *alias;
+int IN fun(int a[S 4]) { int REG *reg; int A *local; return 0; }
+int nested(void) { __typeof__(({ int S x; x; })) *p; return 0; }
+#define P __private_extern__
+U __private_extern__ int hidden;
+int P *ptr;
+U E int visible;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        types = dict(self.rows("types"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        specifiers = {
+            "S": ["other", "storage", "normal", "split", "start", "whole", "fun", "a", "nested", "p", "x"],
+            "E": ["outside", "visible"], "P": ["ptr"], "IN": ["fun"], "TL": ["tls"], "REG": ["fun", "reg"],
+            "A": ["fun", "local"], "ALIAS": ["alias"],
+        }
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps
+                               if n in decls and names[u] in specifiers],
+                              [(v, m, "Partial") for m, owners in specifiers.items() for v in owners])
+        self.assertCountEqual([(lines[n], written[n], names[u], role) for n, u, role in deps
+                               if n in written and (names[u] in specifiers or names[u] == "ALL" or
+                                                    written[n] == "unsigned int")],
+                              [(20, "int", "ALL", "Full"), (20, "int *", "ALL", "Full"),
+                               (24, "int (int *)", "S", "Partial"), (24, "int[static 4]", "S", "Partial"),
+                               (25, "int", "S", "Partial"), (25, "int *", "S", "Partial"),
+                               (27, "unsigned int", "U", "Partial"), (29, "unsigned int", "U", "Partial")])
+
+    def test_macro_inline_specifiers(self):
+        cases = (("inline", ()), ("__forceinline", ("-fms-extensions",)),
+                 ("_forceinline", ("-fms-extensions", "-fms-compatibility")))
+        for keyword, flags in cases:
+            with self.subTest(keyword=keyword):
+                self.source.write_text(f"""\
+#define U unsigned
+#define IN {keyword}
+U {keyword} int f(void) {{ return 0; }}
+int IN g(void) {{ return 0; }}
+""")
+                self.extract(self.command("-std=c17", *flags))
+                names = {u: name for u, name, *_ in self.rows("macro_uses")}
+                types = dict(self.rows("types"))
+                written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+                decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+                deps = self.rows("macro_dependencies")
+                self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if n in decls],
+                                      [("f", "U", "Partial"), ("g", "IN", "Partial")])
+                self.assertCountEqual([(written[n], names[u], role) for n, u, role in deps if n in written],
+                                      [("unsigned int", "U", "Partial"), ("unsigned int (void)", "U", "Partial")])
+
+    def test_macro_declaration_attribute_lists(self):
+        self.source.write_text("""\
+#define SIZE 16
+#define FLAG __attribute__((unused))
+#define A __attribute__((aligned(SIZE)))
+#define K __attribute__
+#define M mode(HI)
+#define V vector_size(SIZE)
+#define U unused
+#define Q const
+int A *p;
+int K((aligned(SIZE))) *r;
+int FLAG *x, *y;
+int *Q FLAG *w;
+int FLAG table[3];
+int __attribute__((U, aligned(SIZE))) *z;
+int __attribute__((U, V)) *v;
+unsigned __attribute__((U, M)) int h;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(lines[n], written[n].endswith("*"), names[u], role)
+                               for n, u, role in deps if n in written],
+                              [(12, True, "Q", "Partial"), (16, False, "M", "Partial")]
+                              + [(15, pointer, name, "Partial") for pointer in (False, True) for name in ("V", "SIZE")])
+        expected = {"p": ["A", "SIZE"], "r": ["K", "SIZE"], "x": ["FLAG"], "y": ["FLAG"],
+                    "w": ["Q", "FLAG"], "table": ["FLAG"], "z": ["U", "SIZE"],
+                    "v": ["U", "V", "SIZE"], "h": ["U", "M"]}
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if n in decls],
+                              [(v, m, "Partial") for v, macros in expected.items() for m in macros])
+        owners = {v: name for v, name, *_ in self.rows("variables")}
+        attrs = {a: (owners[v], kind) for a, v, kind, _ in self.rows("attributes")}
+        self.assertCountEqual([(*attrs[n], names[u], role) for n, u, role in deps if n in attrs],
+                              [("p", "aligned", "A", "Full"), ("h", "mode", "M", "Full")]
+                              + [(v, "aligned", "SIZE", "Partial") for v in ("p", "r", "z")]
+                              + [(v, "unused", "FLAG", "Full") for v in ("x", "y", "w", "table")]
+                              + [(v, "unused", "U", "Full") for v in ("z", "v", "h")])
+
+    def test_macro_vector_type_components(self):
+        self.source.write_text("""\
+#define SIZE 16
+#define V __attribute__((vector_size(SIZE)))
+#define T int
+#define U unsigned
+#define EXT __attribute__((ext_vector_type(SIZE)))
+#define ALL int V
+#define USED __attribute__((unused))
+#define M __attribute__((mode(HI)))
+T V v, *p;
+V T *q;
+U V T r;
+T a V, b;
+typedef T vec V;
+vec t;
+typedef T tt;
+V tt v1;
+tt V v2;
+typedef T other EXT;
+ALL *s;
+int f(void) { return sizeof(V T *); }
+T USED plain;
+T m M;
+U T u V, w;
+T V x[2];
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        vectors = {n: kind for n, kind in written.items() if "vector" in kind}
+        self.assertCountEqual([lines[n] for n in vectors], [9, 9, 9, 10, 10, 11, 12, 13, 14, 16, 17, 18,
+                                                          19, 19, 20, 20, 23, 24, 24])
+        for n, kind in vectors.items():
+            line = lines[n]
+            expected = [("V", "Partial"), ("SIZE", "Partial")]
+            if line == 14:
+                # The attribute applies to the definition of `vec`.
+                # The declaration `vec t;` uses only the typedef name.
+                expected = []
+            elif line == 18:
+                expected = [("EXT", "Partial"), ("SIZE", "Partial"), ("T", "Partial")]
+            elif line == 19:
+                expected.append(("ALL", "Partial" if kind.endswith("*") else "Full"))
+            elif line not in (16, 17):
+                expected.append(("T", "Partial"))
+                if line in (11, 23):
+                    expected.append(("U", "Partial"))
+            self.assertCountEqual([(names[u], k) for node, u, k in deps if node == n], expected, (line, kind))
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in written and n not in vectors],
+                              [(12, "T", "Full"), (15, "T", "Full"), (21, "T", "Full"),
+                               (22, "T", "Partial"), (22, "M", "Partial"), (23, "T", "Partial"), (23, "U", "Partial")])
+
+    def test_macro_attributes_after_nested_declarators(self):
+        self.source.write_text("""\
+#define T int
+#define V __attribute__((vector_size(16)))
+#define A __attribute__((vector_size(32)))
+#define U unsigned
+#define L __asm__("renamed")
+#define USED __attribute__((unused))
+#define NAME a
+T ((NAME)) L USED V;
+U T (b) V, (c) A, *d;
+T (e) V, f;
+T g V, h A;
+T (*p) USED, *q;
+T j __asm__("other") A;
+T U ((k)) V, l;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(end)) for n, _, line, _, _, end in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        written = {n for n, *_ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        expected = {
+            "a": ["T", "NAME", "L", "USED", "V"], "b": ["U", "T", "V"], "c": ["U", "T", "A"],
+            "d": ["U", "T"], "e": ["T", "V"], "f": ["T"], "g": ["T", "V"], "h": ["T", "A"],
+            "p": ["T", "USED"], "q": ["T"], "j": ["T", "A"], "k": ["T", "U", "V"], "l": ["T", "U"],
+        }
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if n in decls],
+                              [(v, m, "Partial") for v, macros in expected.items() for m in macros])
+        self.assertCountEqual([(*locs[n], names[u], role) for n, u, role in deps
+                               if n in written and names[u] not in ("T", "U")],
+                              [(8, 4, "V", "Partial"), (9, 5, "V", "Partial"), (9, 12, "A", "Partial"),
+                               (10, 3, "V", "Partial"), (11, 1, "V", "Partial"), (11, 1, "A", "Partial"),
+                               (13, 1, "A", "Partial"), (14, 6, "V", "Partial")])
+        for n in written:
+            line, end = locs[n]
+            expected = [("T", "Full" if line in (10, 12) and end == 1 else "Partial")]
+            if line in (9, 14):
+                expected.append(("U", "Partial"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps
+                                   if node == n and names[u] in ("T", "U")], expected, locs[n])
+
+    def test_macro_ignored_attribute_lists(self):
+        self.source.write_text("""\
+#define IGN __attribute__((externally_visible))
+#define E externally_visible
+#define W 16
+#define V vector_size(W)
+#define U unused
+#define M mode(HI)
+int IGN *p, *q;
+int __attribute__((E,V)) *v;
+int __attribute__((V,E)) *reverse;
+int __attribute__((E(W,2), U)) *base;
+int __attribute__((E(W,2), V)) *nested;
+int __attribute__((E,M)) m;
+int *plain;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        written = {n for n, *_ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        expected = {"p": ["IGN"], "q": ["IGN"], "v": ["E", "V", "W"], "reverse": ["V", "W", "E"],
+                    "base": ["E", "W", "U"], "nested": ["E", "W", "V", "W"], "m": ["E", "M"]}
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if n in decls],
+                              [(v, m, "Partial") for v, macros in expected.items() for m in macros])
+        # In the declaration of `nested`, only the expansion of `W` inside
+        # `V` supplies the vector length. The other `W` is in an ignored attribute.
+        self.assertCountEqual([(locs[n][0], locs[u], names[u], role) for n, u, role in deps if n in written],
+                              [(line, (line, col), name, "Partial") for line, col in ((8, 22), (9, 20), (11, 28))
+                               for name in ("V", "W")] * 2 + [(12, (12, 22), "M", "Partial")])
+
+    def test_macro_parameter_declaration_attributes(self):
+        self.source.write_text("""\
+#define REG register
+#define UNUSED __attribute__((unused))
+#define NI __attribute__((noinline))
+#define NONE __attribute__(())
+#define MIN static
+#define V __attribute__((vector_size(16)))
+#define M __attribute__((mode(HI)))
+#define NR __attribute__((noreturn))
+#define W 16
+#define N 4
+#define FLAG 1
+#define PUSH "clang diagnostic push"
+#define POP "clang diagnostic pop"
+int NI *p;
+int NONE *q;
+void f(REG int n UNUSED);
+void outer(void (*cb)(REG int n UNUSED));
+void bound(REG int a[MIN N] UNUSED);
+void lanes(REG int V a UNUSED);
+void vector(void (*cb)(REG int V x UNUSED));
+int M m;
+void NR stop(void);
+void mixed(int NR x, void NR (*fp)(int n UNUSED));
+void directed(
+#if FLAG
+ REG int a UNUSED
+#endif
+);
+int
+_Pragma(PUSH)
+UNUSED
+_Pragma(POP)
+*plain;
+int __attribute__((noinline,unused,vector_size(W))) *v;
+int nested(void) {
+  __typeof__(({ int x UNUSED; x; })) *u;
+  __typeof__(({ int REG y; y; })) *r;
+  __typeof__(({ int z NI; z; })) *ptr;
+  return 0;
+}
+""")
+        self.extract(self.command("-std=c17"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertFalse(any(names[u] in ("FLAG", "PUSH", "POP") for _, u, _ in deps))
+        declarations = {
+            "p": ["NI"], "q": ["NONE"], "f": ["REG", "UNUSED"], "outer": ["REG", "UNUSED"],
+            "bound": ["REG", "MIN", "N", "UNUSED"], "directed": ["REG", "UNUSED"], "plain": ["UNUSED"],
+            "mixed": ["NR", "NR", "UNUSED"],
+        }
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if decls.get(n) in declarations],
+                              [(v, m, "Partial") for v, macros in declarations.items() for m in macros])
+        expected = [(18, "MIN"), (18, "N"), (19, "V"), (34, "W")] * 2
+        expected += [(20, "V")] * 5 + [(21, "M"), (22, "NR")] + [(23, "NR")] * 4
+        expected += [(36, "UNUSED"), (37, "REG"), (38, "NI")] * 2
+        self.assertCountEqual([(locs[n][0], names[u], role) for n, u, role in deps if n in written],
+                              [(line, name, "Partial") for line, name in expected])
+        # Clang ignores the first `NR` in the declaration of `mixed`.
+        # Only the second `NR` applies to the callback.
+        self.assertTrue(all(locs[u] == (23, 27) for n, u, _ in deps if n in written and locs[n][0] == 23))
+        self.assertCountEqual([written[n] for n, u, _ in deps if n in written and names[u] == "MIN"],
+                              ["void (int *)", "int[static 4]"])
+        self.assertTrue(all(locs[n][1] == 3 for n, _, _ in deps if n in written and locs[n][0] >= 36))
+
+    def test_macro_function_type_attributes(self):
+        self.source.write_text("""\
+#define NR __attribute__((noreturn))
+#define ALT __attribute__((__noreturn__))
+#define U __attribute__((unused))
+#define N noreturn
+#define X const
+#define Y unused
+#define FN(x) void x(void)
+#define ALL(x) NR void x(void)
+#define C __attribute__((const))
+#define BRACKET [[gnu::noreturn]]
+NR FN(a);
+FN(b) NR;
+U FN(control);
+ALL(one);
+__attribute__((Y, N)) FN(g);
+FN(h) __attribute__((N, X));
+void i(void (*p)(void) NR, void (*q)(void) ALT) NR;
+NR void j(int NR ignored, void (*p)(void) NR);
+NR void l(void),m(void);
+void n(void) ALT, o(void) NR, s(void) U;
+void p(int x C);
+void (*f)(void) NR = 0;
+NR void inherited(void);
+void inherited(void);
+NR void (*factory(int))(void);
+void (*maker(int))(void) NR;
+typedef void Callback(void) NR;
+Callback z;
+BRACKET FN(stop);
+typedef void Task(void);
+Task die NR;
+typedef void (*FP)(void);
+FP cb NR, next;
+void take(FP action NR);
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # A separate `NR` makes `FN` a partial supplier of the function
+        # type. The return type still comes entirely from `FN`.
+        expected = [(line, True, name, "Partial") for line, name in
+                    ((11, "NR"), (12, "NR"), (14, "NR"), (15, "N"), (16, "N"), (29, "BRACKET"))]
+        for line in (11, 12, 13, 14, 15, 16, 29):
+            macro = "ALL" if line == 14 else "FN"
+            expected += [(line, False, macro, "Full"), (line, True, macro, "Full" if line in (13, 14) else "Partial")]
+        self.assertCountEqual([(locs[n][0], written[n] != "void", names[u], role) for n, u, role in deps
+                               if n in written and (locs[n][0] <= 16 or locs[n][0] == 29)], expected)
+
+        # Each callback has its own attribute. The enclosing signature
+        # includes both callbacks and the attribute after the list.
+        positions = {(17, 1, 47): [24, 44, 49], (17, 8, 22): [24], (17, 28, 42): [44],
+                     (18, 4, 45): [1, 43], (18, 27, 41): [43], (19, 4, 15): [1], (19, 4, 23): [1],
+                     (20, 1, 12): [14], (20, 1, 25): [27], (22, 1, 15): [17], (23, 4, 23): [1],
+                     (25, 4, 29): [1], (26, 1, 24): [26], (27, 9, 27): [29], (31, 1, 4): [10],
+                     (33, 1, 2): [7], (34, 1, 23): [21], (34, 11, 12): [21]}
+        self.assertLessEqual(positions.keys(), {locs[n] for n in written if "noreturn" in written[n]})
+        for n, text in written.items():
+            line = locs[n][0]
+            if line >= 17 and line != 29:
+                columns = positions.get(locs[n], []) if "noreturn" in text else []
+                self.assertCountEqual([(locs[u][:2], role) for node, u, role in deps if node == n],
+                                      [((line, col), "Partial") for col in columns], (locs[n], text))
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        self.assertTrue(any(decls.get(n) == "p" and names[u] == "C" for n, u, _ in deps))
+        self.assertCountEqual([decls[n] for n, u, _ in deps if n in decls and locs[n][0] >= 30 and names[u] == "NR"],
+                              ["die", "cb", "action", "take"])
+
+    def test_macro_nested_function_attributes(self):
+        self.source.write_text("""\
+#define OUTER __attribute__((noreturn))
+#define INNER __attribute__((noreturn))
+#define MID __attribute__((noreturn))
+OUTER void (INNER *factory(int))(void);
+void (INNER *deliver(int))(void) OUTER;
+OUTER void (INNER *(MID *deep(int))(short))(void);
+OUTER void ((INNER *grouped(int)))(void);
+void (INNER *only_inner(int))(void);
+OUTER void (*only_outer(int))(void);
+void (*plain(int))(void);
+OUTER void (OUTER *twice(int))(void);
+""")
+        self.extract(self.command("-std=c17"))
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        deps = self.rows("macro_dependencies")
+        # List columns from the final returned function back to the
+        # declared function. In `deep`, the middle pointer includes
+        # the two returned functions. Only `deep` also uses `OUTER`.
+        columns = {4: [13, 1], 5: [7, 34], 6: [13, 21, 1], 7: [14, 1],
+                   8: [7], 9: [1], 10: [], 11: [13, 1]}
+        levels = set()
+        for n, t, _ in self.rows("type_uses"):
+            line = locs[n][0]
+            depth = types[t].count("noreturn")
+            levels.add((line, depth))
+            self.assertCountEqual([(locs[u], role) for node, u, role in deps if node == n],
+                                  [((line, col), "Partial") for col in columns[line][:depth]], (line, types[t]))
+        self.assertEqual(levels, {(line, d) for line, sites in columns.items() for d in range(len(sites) + 1)})
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        attrs = {a: functions[f] for a, f, kind, _ in self.rows("attributes") if kind == "noreturn"}
+        expected = [("factory", (4, 1)), ("deliver", (5, 34)), ("deep", (6, 1)),
+                    ("grouped", (7, 1)), ("only_outer", (9, 1)), ("twice", (11, 1))]
+        self.assertCountEqual([(name, locs[a]) for a, name in attrs.items()], expected)
+        self.assertCountEqual([(attrs[n], locs[u], role) for n, u, role in deps if n in attrs],
+                              [(name, loc, "Full") for name, loc in expected])
+
+    def test_macro_function_effects(self):
+        self.source.write_text("""\
+#if __has_attribute(nonblocking) && __has_attribute(nonallocating)
+#define NB __attribute__((nonblocking))
+#define NA __attribute__((nonallocating))
+#define BL __attribute__((blocking))
+#define AL __attribute__((allocating))
+#define OFF 0
+#define COND __attribute__((nonblocking(OFF)))
+void f(void) NB;
+void g(void) NA;
+void h(void);
+void raw(void (*cb)(void));
+void call(void (*cb)(void) NA);
+void invoke(void (*cb)(void) NB);
+void (*a[3])(void) NB;
+void (*b[3])(void) NA;
+void (*c[3])(void);
+void x(void) NB NA;
+void y(void) NA NB;
+void z(void) BL;
+void w(void) COND;
+void v(void) AL;
+#else
+void unsupported(void);
+#endif
+""")
+        self.extract(self.command("-std=c17"))
+        if any(name == "unsupported" for _, name, *_ in self.rows("functions")):
+            self.skipTest("Clang does not support function effects")
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        # A dictionary can hide two different spellings of the same
+        # type ID. Check the original rows before joining `type_uses`.
+        rows = set(map(tuple, self.rows("types")))
+        self.assertEqual(len({t for t, _ in rows}), len(rows), rows)
+        types = dict(rows)
+        deps = self.rows("macro_dependencies")
+        expected = {8: ["NB"], 9: ["NA"], 10: [], 11: [], 12: ["NA"], 13: ["NB"], 14: ["NB"],
+                    15: ["NA"], 16: [], 17: ["NB", "NA"], 18: ["NA", "NB"], 19: ["BL"],
+                    20: ["COND", "OFF"], 21: ["AL"]}
+        ids = {}
+        for n, t, _ in self.rows("type_uses"):
+            line = lines[n]
+            if types[t] != "void":
+                ids.setdefault(line, set()).add(t)
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  [(name, "Partial") for name in expected[line] if types[t] != "void"],
+                                  (line, types[t]))
+        self.assertEqual(ids.keys(), expected.keys())
+        self.assertEqual(ids[17], ids[18])
+        self.assertEqual(ids[19], ids[20])
+        for group in ((8, 9, 10, 17, 19, 21), (11, 12, 13), (14, 15, 16)):
+            self.assertEqual(len(set.union(*(ids[line] for line in group))), sum(len(ids[line]) for line in group))
+        for line, effect in ((8, "nonblocking"), (9, "nonallocating"), (19, "blocking"), (21, "allocating")):
+            self.assertEqual({types[t] for t in ids[line]}, {f"void (void) __attribute__(({effect}))"})
+
+    def test_macro_callback_declarator_ends(self):
+        self.source.write_text('#include "callbacks.h"\n')
+        (self.root / "callbacks.h").write_text("""\
+#ifdef ALT
+#define ABI __attribute__((ms_abi))
+#define T int
+#else
+#define ABI __attribute__((ms_abi))
+#define T int
+#endif
+void (*p)(T) ABI, (*q)(void);
+void mixed(void (*cb)(T) ABI);
+typedef void (*FP)(T) ABI, (*GP)(void);
+void (*before)(void), (*after)(T) ABI;
+void (*table[3])(T) ABI, (*other[4])(void);
+void (*init)(T) ABI = 0, (*last)(void);
+void (*plain)(T), (*next)(void);
+""")
+        flags = ("-std=c17", "--target=x86_64-unknown-linux-gnu")
+        self.extract(self.command(*flags, "-DALT"), self.command(*flags, "-UALT"), self.command(*flags, "-DALT", "-w"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        definitions = {u: lines[d] for u, name, d, _ in self.rows("macro_uses") if name in ("ABI", "T")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        members = set(self.membership())
+        affected = ("p", "mixed", "cb", "FP", "after", "table", "init")
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag not in ("-DALT", "-UALT"):
+                continue
+            abi = 2 if flag == "-DALT" else 5
+            self.assertCountEqual([(decls[n], definitions[u], role) for n, u, role in deps
+                                   if n in decls and (unit, n) in members],
+                                  [(name, line, "Partial") for name in affected for line in (abi, abi + 1)]
+                                  + [("plain", abi + 1, "Partial")])
+            for n, text in written.items():
+                if (unit, n) not in members:
+                    continue
+                wanted = []
+                if text == "int":
+                    wanted = [(abi + 1, "Full")]
+                elif "ms_abi" in text:
+                    wanted = [(abi, "Partial"), (abi + 1, "Partial")]
+                elif "int" in text:
+                    wanted = [(abi + 1, "Partial")]
+                self.assertCountEqual([(definitions[u], role) for node, u, role in deps if node == n],
+                                      wanted, (flag, lines[n], text))
+
+    def test_macro_function_convention_ownership(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define NR __attribute__((noreturn))
+#define NB __attribute__((nonblocking))
+#define FAST __attribute__((fastcall))
+#define SYS __attribute__((sysv_abi))
+#define DECL __attribute__((cdecl))
+#define VEC vector_size(16)
+#define ATTR ms_abi
+#define FLAG unused
+int NB *p;
+int ABI *q;
+int NR *control;
+void f(int ABI x, int NB y);
+void ABI g(void), *r;
+ABI void aa(void) NR;
+void bb(void) ABI NR;
+NR void cc(void) ABI;
+void dd(void) NR ABI;
+void e(void) FAST;
+void h(void) FAST NR;
+void i(void) SYS NR;
+void j(void) DECL NR;
+void mixed(void) __attribute__((FLAG, ATTR, noreturn));
+int __attribute__((ATTR, VEC)) *v;
+typedef void Task(void);
+typedef void (*FP)(void);
+Task plain ABI;
+FP ptr ABI;
+FP combined ABI NR;
+void use(FP cb ABI);
+void takes(FP arg ABI NR);
+void bad(ABI int *a, NB int *b, int c);
+#if __has_attribute(preserve_none)
+#define KEEP __attribute__((preserve_none))
+int KEEP *ignored;
+void preserve(void) KEEP NR;
+#endif
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # Clang ignores these attributes on the types. The declarations
+        # still contain the invocations, including the shared `ABI` on `r`.
+        ignored = {"p": "NB", "q": "ABI", "control": "NR", "x": "ABI", "y": "NB", "r": "ABI", "e": "FAST"}
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if decls.get(n) in ignored],
+                              [(name, macro, "Partial") for name, macro in ignored.items()])
+        self.assertEqual({lines[n] for n, text in written.items() if "ms_abi" in text},
+                         {14, 15, 16, 17, 18, 23, 27, 28, 29, 30, 31})
+        for n, text in written.items():
+            line = lines[n]
+            expected = []
+            if "ms_abi" in text:
+                expected.append("ATTR" if line == 23 else "ABI")
+            if "noreturn" in text and line != 23:
+                expected.append("NR")
+            if "vector_size" in text:
+                expected.append("VEC")
+            if text != "void" and line in (21, 22, 36):
+                expected.append({21: "SYS", 22: "DECL", 36: "KEEP"}[line])
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  [(name, "Partial") for name in expected], (line, text))
+
+    def test_macro_inner_calling_conventions(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define NR __attribute__((noreturn))
+#define FAST __attribute__((fastcall))
+typedef void (*FP)(void);
+FP first NR ABI;
+FP other ABI NR;
+void (ABI *p)(void);
+void (*q)(void) ABI;
+void (*r)(void);
+void (ABI *factory(int))(void);
+void call(void (ABI *cb)(void));
+int n = sizeof(void (ABI *)(void));
+int m = sizeof(void (FAST *)(void));
+void (FAST *ignored)(void);
+void (ABI *table[2])(void);
+void (ABI *both(int))(void) NR;
+void (NR *one(int))(void) ABI;
+void (ABI *wrapped(int))(short);
+FP both_cb NR ABI, control;
+int cast(void) { return ((void (ABI *)(void))0) == 0; }
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # Clang can give the same declarator both a plain function type
+        # and a type with `ms_abi`. Only the latter should use `ABI`.
+        self.assertEqual({lines[n] for n, text in written.items() if "ms_abi" in text},
+                         {5, 6, 7, 8, 10, 11, 12, 15, 16, 17, 18, 19, 20})
+        plain = {lines[n] for n, text in written.items() if text == "void (void)"}
+        self.assertLessEqual({7, 9, 10, 11, 12, 13, 14}, plain)
+        for n, text in written.items():
+            expected = []
+            if "ms_abi" in text:
+                expected.append(("ABI", "Partial"))
+            if "noreturn" in text:
+                expected.append(("NR", "Partial"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  expected, (lines[n], text))
+
+    def test_macro_leading_function_attributes_in_type_operands(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define NR __attribute__((noreturn))
+#define FAST __attribute__((fastcall))
+#define FLAG __attribute__((unused))
+int n = sizeof(ABI void (*)(void));
+void f(void) { (void)(NR void (*)(void))0; }
+int x = sizeof(void (ABI *)(void));
+int y = sizeof(void ABI (*)(int));
+int z = sizeof(void (*)(int));
+int v = sizeof(ABI const int (*)(int));
+int a = sizeof(ABI NR void (*)(void));
+int b = sizeof(NR ABI void (*)(void));
+int c = sizeof(FAST void (*)(void));
+int d = sizeof(FLAG ABI void (*)(void));
+int e = sizeof(ABI FLAG void (*)(void));
+int s = sizeof(ABI void (*)(int)) + sizeof(void (*)(int));
+int p = sizeof(ABI void (*)(NR void (*)(int)));
+int q = sizeof(NR void (*)(ABI void (*)(int)));
+int r = sizeof(ABI void (*)(void (*)(int)));
+int t = sizeof(void (*)(ABI void (*)(int)));
+int u = sizeof(ABI void (*(*)(int))(short));
+void g(void) { (void)(ABI void (*)(int))0; }
+#define Q const
+int w = sizeof(ABI Q int (*)(int));
+int i = sizeof(Q ABI int (*)(int));
+int l = sizeof(ABI void (*)(ABI void (*)(int)));
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # Clang starts the types in the first `sizeof` and the cast
+        # in `f` at `void`. Each leading attribute belongs to the
+        # function type even though it precedes the range in `locations`.
+        self.assertIn((5, 20), {locs[n] for n, text in written.items() if "ms_abi" in text})
+        self.assertIn((6, 26), {locs[n] for n, text in written.items() if "noreturn" in text})
+        self.assertEqual({locs[n][0] for n, text in written.items() if "ms_abi" in text},
+                         {5, 7, 8, 10, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26})
+        for n, text in written.items():
+            line, col = locs[n]
+            expected = ["ABI"] * text.count("ms_abi") + ["NR"] * text.count("noreturn")
+            if line in (24, 25) and "const" in text:
+                expected.append("Q")
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  [(name, "Partial") for name in expected], (locs[n], text))
+            if line == 26 and "ms_abi" in text:
+                self.assertCountEqual([locs[u][1] for node, u, _ in deps if node == n],
+                                      [16, 29] if col == 20 else [29], text)
+
+    def test_macro_array_and_block_typedef_conventions(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define FAST __attribute__((fastcall))
+#define NR __attribute__((noreturn))
+typedef void (*Table[2])(void);
+Table table ABI, plain;
+typedef void (^Block)(void);
+Block b ABI, other;
+typedef Block Groups[2][3];
+Groups groups ABI;
+typedef Table Both[3];
+Both both ABI;
+typedef Both *Point;
+Point pointer ABI;
+Table reversed, last ABI;
+Block b2 FAST;
+Table ignored FAST;
+typedef void (*Task)(void);
+Task p ABI;
+int a = sizeof(ABI Table);
+int b1 = sizeof(ABI Block);
+int c = sizeof(ABI Groups);
+int d = sizeof(ABI Both);
+int e = sizeof(Table ABI);
+Block mixed ABI NR;
+Block swapped NR ABI;
+Table combo ABI NR;
+Table reverse NR ABI;
+#define NAME Table
+#define ALL ABI Table
+int p1 = sizeof(ABI NAME);
+int p2 = sizeof(ALL);
+int p3 = sizeof(FAST NAME);
+ABI NAME n1;
+""")
+        self.extract(self.command("-std=c17", "-fblocks", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertEqual({lines[n] for n, text in written.items() if "ms_abi" in text},
+                         {5, 7, 9, 11, 13, 14, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 30, 31, 33})
+        for n, text in written.items():
+            expected = []
+            if "ms_abi" in text:
+                expected.append(("ABI", "Partial"))
+            if "noreturn" in text:
+                expected.append(("NR", "Partial"))
+            # `NAME` supplies only the typedef in `sizeof(ABI NAME)`.
+            # In `sizeof(ALL)`, one expansion supplies the whole type.
+            if text != "int":
+                if lines[n] in (30, 32, 33):
+                    expected.append(("NAME", "Partial" if "ms_abi" in text else "Full"))
+                if lines[n] == 31:
+                    expected.append(("ALL", "Full"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  expected, (lines[n], text))
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        controls = {"table", "plain", "b", "other", "reversed", "last"}
+        self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if decls.get(n) in controls],
+                              [(name, "ABI", "Partial") for name in ("table", "b", "last")])
+
+    def test_macro_function_attributes_before_atomic_type(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define NR __attribute__((noreturn))
+#define A _Atomic
+int n = sizeof(ABI _Atomic(int) *(*)(int));
+int m = sizeof(ABI int *(*)(int));
+int a = sizeof(_Atomic(int) *(*)(int));
+int k = sizeof(NR _Atomic(int) *(*)(int));
+void cast(void) { (void)(ABI _Atomic(int) *(*)(int))0; }
+void f(void) { (void)(NR _Atomic(int) *(*)(int))0; }
+int l = sizeof(_Atomic(int) ABI *(*)(int));
+int p = sizeof(ABI __typeof__(int) *(*)(int));
+int q = sizeof(ABI __typeof__(0) *(*)(int));
+int r = sizeof(ABI A(int) *(*)(int));
+int s = sizeof(NR A int *(*)(int));
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertEqual({lines[n] for n, text in written.items() if "ms_abi" in text}, {4, 5, 8, 10, 11, 12, 13})
+        self.assertEqual({lines[n] for n, text in written.items() if "noreturn" in text}, {7, 9, 14})
+        for n, text in written.items():
+            expected = []
+            if "ms_abi" in text:
+                expected.append("ABI")
+            if "noreturn" in text:
+                expected.append("NR")
+            if lines[n] in (13, 14) and "_Atomic" in text:
+                expected.append("A")
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  [(name, "Partial") for name in expected], (lines[n], text))
+
+    def test_empty_macro_between_type_components(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define NR __attribute__((noreturn))
+#define EMPTY
+#define T void
+#define ALL(x) ABI x T (*)(void)
+#define OPEN __attribute__((
+#define CLOSE ))
+#define ARG(x) sizeof(ABI x void (*)(void))
+int s1 = sizeof(ABI EMPTY void (*)(void));
+int s2 = sizeof(void ABI EMPTY (*)(void));
+int s3 = sizeof(ABI void EMPTY (*)(void));
+int s4 = sizeof(ABI EMPTY NR void (*)(void));
+int s5 = sizeof(ABI NR EMPTY void (*)(void));
+int s6 = sizeof(EMPTY ABI void (*)(void));
+int s7 = sizeof(ABI EMPTY T (*)(void));
+int s8 = sizeof(ALL(EMPTY));
+int s9 = ARG(EMPTY);
+int s10 = sizeof(NR EMPTY void (*)(void));
+ABI EMPTY void (*declaration)(void);
+void ABI EMPTY (*control)(void);
+void (*last)(void) EMPTY ABI;
+void (*other)(void) ABI EMPTY;
+typedef void (*FP)(void);
+int s11 = sizeof(ABI EMPTY FP);
+int s12 = sizeof(FP EMPTY ABI);
+#define Q const
+#define U unsigned
+#define IGN __attribute__((unused))
+int q1 = sizeof(Q EMPTY int *);
+int q2 = sizeof(const EMPTY int *);
+int q3 = sizeof(U EMPTY int *);
+int q4 = sizeof(unsigned EMPTY int *);
+int q5 = sizeof(ABI EMPTY IGN void (*)(void));
+int q6 = sizeof(OPEN ms_abi CLOSE EMPTY void (*)(void));
+void (*left)(void) EMPTY, (*right)(void) ABI;
+#define WRAPPED ABI EMPTY void (*)(void)
+int r1 = sizeof(WRAPPED);
+#define ID(x) x
+int r2 = sizeof(ABI ID(EMPTY) void (*)(void));
+int r3 = sizeof(EMPTY Q int *);
+int r4 = sizeof(Q EMPTY IGN int *);
+int r5 = sizeof(ABI EMPTY _Atomic(int) *(*)(int));
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        deps = self.rows("macro_dependencies")
+        # An empty expansion counts only between tokens of the same
+        # type. A separate declaration, an ignored attribute or the
+        # first and last tokens of the type can bound the search.
+        covered = set()
+        for n, t, _ in self.rows("type_uses"):
+            line, text = lines[n], types[t]
+            expected = []
+            if "ms_abi" in text or "noreturn" in text:
+                if "ms_abi" in text:
+                    expected.extend([("OPEN", "Partial"), ("CLOSE", "Partial")] if line == 34 else [("ABI", "Partial")])
+                if "noreturn" in text:
+                    expected.append(("NR", "Partial"))
+                if line not in (14, 22, 33, 35):
+                    expected.append(("EMPTY", "Invocation"))
+                if line == 39:
+                    expected.append(("ID", "Invocation"))
+            if line in (15, 16) and "void" in text:
+                expected.append(("T", "Full" if text == "void" else "Partial"))
+            if line in (16, 17, 37) and "void" in text:
+                expected.append(({16: "ALL", 17: "ARG", 37: "WRAPPED"}[line], "Full"))
+            if "const" in text:
+                if line != 30:
+                    expected.append(("Q", "Partial"))
+                if line in (29, 30):
+                    expected.append(("EMPTY", "Invocation"))
+            if "unsigned" in text:
+                expected.append(("EMPTY", "Invocation"))
+                if line == 31:
+                    expected.append(("U", "Partial"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  expected, (line, text))
+            if expected:
+                covered.add(line)
+        self.assertEqual(covered, set(range(9, 23)) | {24, 25} | set(range(29, 36)) | {37, 39, 40, 41, 42})
+
+    def test_macro_builtin_type_specifiers(self):
+        self.source.write_text("""\
+#define U unsigned
+#define I int
+#define S short
+#define L long
+#define E
+int a = sizeof(U int *);
+int b = sizeof(U I *);
+int c = sizeof(unsigned I *);
+int d = sizeof(S int);
+int e = sizeof(int S);
+int f = sizeof(L double);
+int g = sizeof(L L int);
+int h = sizeof(int U *);
+int i = sizeof(U E int *);
+int j = sizeof(U E L *);
+U int *p;
+int U *q;
+U I *r;
+I U *s;
+int fn(U int, U I, I U);
+int p1 = sizeof(L unsigned int);
+int p2 = sizeof(U long *);
+int p3 = sizeof(U int L);
+int p4 = sizeof(U E E int);
+#define Q const
+int p5 = sizeof(U Q int *);
+#define STORAGE static
+U STORAGE int *x;
+U int *first, *second;
+U Q I *third;
+I Q U *fourth;
+#define BUILTIN unsigned int
+BUILTIN *ptr;
+int p6 = sizeof(U E Q int *);
+""")
+        self.extract(self.command("-std=c17"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        deps = self.rows("macro_dependencies")
+        # The scalar and pointer share the sign and width. A qualifier
+        # such as `Q` belongs only to the pointer to the qualified type.
+        groups = {6: "U", 7: "UI", 8: "I", 9: "S", 10: "S", 11: "L", 12: "LL", 13: "U", 14: "UE",
+                  15: "UEL", 16: "U", 17: "U", 18: "UI", 19: "IU", 21: "L", 22: "U", 23: "UL",
+                  24: "UEE", 26: "U", 28: "U", 29: "U", 30: "UI", 31: "IU", 34: "U"}
+        covered = set()
+        for n, t, _ in self.rows("type_uses"):
+            line, col = locs[n]
+            text = types[t]
+            expected = []
+            if text != "int":
+                covered.add(line)
+                if line == 33:
+                    expected.append(("BUILTIN", "Partial" if "*" in text else "Full"))
+                else:
+                    if line == 20:
+                        group = {1: "UUIIU", 10: "U", 15: "UI", 20: "IU"}[col]
+                    else:
+                        group = groups[line]
+                    if "const" in text:
+                        group += "QE" if line == 34 else "Q"
+                    expected.extend((name, "Invocation" if name == "E" else "Partial") for name in group)
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  expected, (locs[n], text))
+        self.assertEqual(covered, groups.keys() | {20, 33})
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        self.assertCountEqual([(names[u], role) for n, u, role in deps if decls.get(n) == "x"],
+                              [("U", "Partial"), ("STORAGE", "Partial")])
+
+    def test_macro_parameter_lists_in_type_operands(self):
+        self.source.write_text('#include "factory.h"\n')
+        (self.root / "factory.h").write_text("""\
+#ifdef ALT
+#define ABI __attribute__((ms_abi))
+#define T int
+#define U short
+#else
+#define ABI __attribute__((ms_abi))
+#define T int
+#define U short
+#endif
+int a = sizeof(void (ABI *(*)(T))(U));
+int b = sizeof(void (*(ABI *)(T))(U));
+int c = sizeof(void (*(*)(T))(U));
+#define E
+#define SEP ,
+int d = sizeof(void (*(*)(T E SEP long))(U));
+int e = sizeof(void (*(*)(T))(U E SEP long));
+int f(void) { return ((void (*(*)(T E SEP long))(U))0) == 0; }
+int g = sizeof(ABI void (*(*)(T))(U));
+""")
+        flags = ("-std=c17", "--target=x86_64-unknown-linux-gnu")
+        self.extract(self.command(*flags, "-DALT"), self.command(*flags, "-UALT"), self.command(*flags, "-DALT", "-w"))
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        definitions = {u: locs[d][0] for u, name, d, _ in self.rows("macro_uses") if d in locs}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses") if locs[n][1] > 1}
+        deps = self.rows("macro_dependencies")
+        members = set(self.membership())
+        variants = {}
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag not in ("-DALT", "-UALT"):
+                continue
+            abi = 2 if flag == "-DALT" else 6
+            nodes = {n for n in written if (unit, n) in members}
+            self.assertEqual(variants.setdefault(flag, nodes), nodes)
+            self.assertEqual({locs[n][0] for n in nodes if written[n] == "void (*)(short)"}, {11, 12, 15, 17, 18})
+            self.assertEqual({locs[n][0] for n in nodes if "ms_abi" in written[n]}, {10, 11, 18})
+            for name in ("int", "short"):
+                self.assertEqual({locs[n][0] for n in nodes if written[n] == name}, {10, 11, 12, 15, 16, 17, 18})
+            # The pointer returned by the function in `sizeof` on
+            # line 12 spans both lists. Only `U` supplies its type.
+            returned = {n for n in nodes if locs[n] == (12, 16) and written[n] == "void (*)(short)"}
+            self.assertCountEqual([(definitions[u], role) for node, u, role in deps if node in returned],
+                                  [(abi + 2, "Partial")])
+            for n in nodes:
+                text = written[n]
+                expected = []
+                if "ms_abi" in text:
+                    expected.append((abi, "Partial"))
+                if "int" in text:
+                    expected.append((abi + 1, "Full" if text == "int" else "Partial"))
+                if "short" in text:
+                    expected.append((abi + 2, "Full" if text == "short" else "Partial"))
+                # The list with a second parameter of type `long`
+                # contains both `SEP` and `E`. Moving that list to the
+                # returned function makes both macros part of its type.
+                if ", long" in text:
+                    expected.extend([(13, "Invocation"), (14, "Partial")])
+                self.assertCountEqual([(definitions[u], role) for node, u, role in deps if node == n],
+                                      expected, (flag, locs[n], text))
+        self.assertEqual(variants.keys(), {"-DALT", "-UALT"})
+        self.assertTrue(variants["-DALT"].isdisjoint(variants["-UALT"]))
+
+    def test_macro_calling_convention_target(self):
+        self.source.write_text("""\
+#define ABI __attribute__((ms_abi))
+#define FAST __attribute__((fastcall))
+#define NR __attribute__((noreturn))
+void win(void) ABI NR;
+void fast(void) FAST NR;
+""")
+        self.extract(self.command("-std=c17", "--target=i386-unknown-linux-gnu"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        deps = self.rows("macro_dependencies")
+        # On 32-bit x86 Linux Clang accepts `fastcall` and ignores
+        # `ms_abi`. Both declarations still have the `noreturn` flag.
+        functions = {n: lines[n] for n, t, _ in self.rows("type_uses") if types[t] != "void"}
+        self.assertEqual(set(functions.values()), {4, 5})
+        for n, line in functions.items():
+            expected = ["NR"] if line == 4 else ["FAST", "NR"]
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n],
+                                  [(name, "Partial") for name in expected], line)
+
+    def test_macro_factory_parameter_lists(self):
+        self.source.write_text("""\
+#define T int
+#define U short
+#define V long
+#define SEP ,
+#define E
+#define K
+#define ID(x) x
+#define PARAM(empty) T empty SEP int
+#define WHOLE(x) void (*whole(T x SEP int))(U)
+void (*factory(T))(U);
+void (*plain(T))(short);
+void (*comma(T SEP int))(U);
+void (*empty(int E, int))(U);
+void (*forward(ID(T E), int))(U);
+void (*sub(PARAM(E)))(U);
+WHOLE(E);
+void (*(*multi(T E SEP int))(U K SEP short))(V);
+void (*cb(void (*inner)(T SEP int)))(U);
+void (*other(T))(U E SEP short);
+""")
+        self.extract(self.command("-std=c17"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(locs[n], names[u], role) for n, u, role in deps
+                               if written.get(n) in ("short", "int") and locs[n][0] <= 12],
+                              [((10, 16), "T", "Full"), ((10, 20), "U", "Full"), ((11, 14), "T", "Full"),
+                               ((12, 14), "T", "Full"), ((12, 26), "U", "Full")])
+        # Only the complete factory type includes both parameter
+        # lists. Each returned pointer and function keeps the macros
+        # of its own list, including any separators and empty uses.
+        outer = {10: "T", 11: "T", 12: "T SEP", 13: "E", 14: "T ID E", 15: "PARAM T E SEP",
+                 16: "T E SEP", 17: "T E SEP", 18: "T SEP", 19: "T"}
+        self.assertEqual({locs[n][0] for n, text in written.items() if "(int" in text}, outer.keys())
+        for text in ("void (*)(short)", "void (short)"):
+            self.assertEqual({locs[n][0] for n, kind in written.items() if kind == text},
+                             {10, 11, 12, 13, 14, 15, 16, 18})
+        for n, text in written.items():
+            if "(" not in text:
+                continue
+            line = locs[n][0]
+            wanted = outer[line].split() if "int" in text else []
+            if "short" in text and line != 11:
+                wanted.append("U")
+                if line in (17, 19):
+                    wanted.extend(["SEP", "K" if line == 17 else "E"])
+            if "long" in text:
+                wanted.append("V")
+            if line == 17:
+                self.assertCountEqual([locs[u][1] for node, u, _ in deps if node == n and names[u] == "SEP"],
+                                      ([20] if "int" in text else []) + ([34] if "short" in text else []), text)
+            expected = [(name, "Invocation" if name in ("E", "K") else "Partial") for name in wanted]
+            if line == 16:
+                expected.append(("WHOLE", "Full"))
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n], expected, (line, text))
+
+    def test_macro_target_function_attributes(self):
+        self.source.write_text("""\
+#define SAVE __attribute__((no_caller_saved_registers))
+#define KEEP no_caller_saved_registers
+#define COUNT 1
+#define REG __attribute__((regparm(COUNT)))
+#define ABI __attribute__((ms_abi))
+#define IGN __attribute__((nothrow))
+#define X nothrow
+#define CF __attribute__((nocf_check))
+#define FN(x) void x(void)
+void SAVE a(void);
+SAVE void b(void);
+void c(void) SAVE;
+void IGN d(void);
+__attribute__((KEEP, X)) void e(void);
+FN(g) REG;
+ABI FN(h);
+FN(i) ABI;
+void CF j(void);
+void a(void);
+void f(void (*cb)(void) SAVE);
+void y(void (*cb)(void) ABI);
+void old(cb) void (*cb)(void) SAVE; { cb(); }
+""")
+        self.extract(self.command("-std=c17", "--target=x86_64-unknown-linux-gnu", "-fcf-protection=none"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        columns = {n: int(col) for n, _, _, col, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # Clang ignores `nocf_check` when control-flow protection is
+        # off. The declaration still contains the invocation of `CF`.
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        self.assertCountEqual([(decls[n], names[u]) for n, u, _ in deps if decls.get(n) in ("d", "j")],
+                              [("d", "IGN"), ("j", "CF")])
+        expected = {10: ["SAVE"], 11: ["SAVE"], 12: ["SAVE"], 14: ["KEEP"], 15: ["REG", "COUNT", "FN"],
+                    16: ["ABI", "FN"], 17: ["ABI", "FN"], 20: ["SAVE"], 21: ["ABI"]}
+        self.assertLessEqual(expected.keys(), {lines[n] for n in written if written[n] != "void"})
+        for n, text in written.items():
+            line = lines[n]
+            if text == "void":
+                wanted = [("FN", "Full")] if 15 <= line <= 17 else []
+            elif line == 22:
+                # The callback type follows the list of names in
+                # `old(cb)`. Only the separate declaration uses `SAVE`.
+                wanted = [("SAVE", "Partial")] if columns[n] == 14 else []
+            else:
+                wanted = [(name, "Partial") for name in expected.get(line, [])]
+            self.assertCountEqual([(names[u], role) for node, u, role in deps if node == n], wanted, (line, text))
+
+    def test_macro_gaps_beside_type_exclusions(self):
+        self.source.write_text("""\
+#define E
+#define F
+#define UNUSED __attribute__((unused))
+#define NO __attribute__(())
+#define ST static
+#define ID(x) x
+#define D(x) int __attribute__((unused)) x *pd
+#define S(x) int static x *st
+#define A(x) int __attribute__((aligned(x 16))) *pf
+#define G(x) int x __attribute__((unused)) *pg
+#define BOTH(x,y) int x UNUSED y *both
+#define BETWEEN(x) int NO x UNUSED *between
+#define SLOT(x,y) int x __attribute__((aligned(16 y))) *slot
+D(E);
+int __attribute__((unused)) E *qd;
+S(E);
+int static E *plain;
+A(E);
+G(E);
+BOTH(E,F);
+BETWEEN(E);
+SLOT(E,F);
+int ID(UNUSED E) *outside;
+int ID(E UNUSED) *before;
+int ID(ST E) *after;
+int ID(E ST) *prior;
+int __attribute__((aligned(ID(E 16)))) *inside;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        attrs = {a for a, *_ in self.rows("attributes")}
+        decls = {n for n, *_ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        wrappers = {14: "D", 16: "S", 18: "A", 19: "G", 20: "BOTH", 21: "BETWEEN", 22: "SLOT"}
+        expected = [(line, kind, name, "Full") for line, name in wrappers.items() for kind in ("int", "int *")]
+        expected += [(line, "int *", "E", "Invocation") for line in range(14, 27) if line != 18]
+        expected.append((20, "int *", "F", "Invocation"))
+        self.assertCountEqual([(lines[n], written[n], names[u], role) for n, u, role in deps if n in written], expected)
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in attrs and names[u] in ("E", "F")],
+                              [(18, "E", "Invocation"), (22, "F", "Invocation"), (27, "E", "Invocation")])
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in decls and names[u] in ("E", "F")],
+                              [(line, "E", "Invocation") for line in range(14, 28)]
+                              + [(20, "F", "Invocation"), (22, "F", "Invocation")])
+
+    def test_macro_old_style_parameter_names(self):
+        self.source.write_text("""\
+#define A a
+#define B b
+#define C c
+#define R int
+#define SEP ,
+#define PAIR A, B
+R old(A, B) int B, A; { return a + b; }
+R old2(A SEP B, C) int C; int B; int A; { return c; }
+R old3(PAIR) R A; R B; { return a; }
+R (*factory(A, B))(R C) R B; R A; { return 0; }
+R (parenthesized)(A, B) R A; R B; { return a; }
+R (*modern(R A, R B))(R C);
+typedef R (*maker(R A))(R B);
+R proto(R A, R B[A]);
+""")
+        self.extract(self.command("-std=c17"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in written and names[u] != "R"],
+                              [(8, "SEP", "Partial"), (9, "PAIR", "Partial")] + [(14, "A", "Partial")] * 2)
+        self.assertCountEqual([(names[u], role) for n, u, role in deps if decls.get(n) == "old"],
+                              [(name, "Partial") for name in ("R", "A", "B", "B", "A")])
+        # The signatures of `modern` and `maker` include both
+        # parameter lists. The returned pointer and function use
+        # only the first `R` and the `R` in the last list.
+        columns = {n: int(col) for n, _, _, col, *_ in self.rows("locations")}
+        uses = {12: [1, 12, 17, 23], 13: [9, 19, 25]}
+        for n, kind in written.items():
+            if "(" in kind:
+                seen = [(columns[u], role) for node, u, role in deps if node == n and names[u] == "R"]
+                if lines[n] in uses:
+                    expected = uses[lines[n]]
+                    if kind in ("int (*)(int)", "int (int)"):
+                        expected = [expected[0], expected[-1]]
+                    self.assertCountEqual(seen, [(col, "Partial") for col in expected], (lines[n], kind))
+                else:
+                    count = {10: 2, 14: 3}.get(lines[n], 1)
+                    self.assertCountEqual([role for _, role in seen], ["Partial"] * count, (lines[n], kind))
+
+    def test_empty_macro_next_to_declarator_names(self):
+        self.source.write_text("""\
+#define E
+#define F
+#define N name
+#define X(x) void foo(int n x)
+#define Y(x) int array x [3]
+#define BOTH(a,b) int a field b [5]
+#define ARG(a,b) void g(int a N b)
+#define OUT(x) int v[4] x
+#define FIRST(x) int a x [2], b[4]
+#define SECOND(x) int aa[2], bb x [4]
+#define PREFIX(x) x int z[3]
+X(E);
+void bar(int n E);
+Y(E);
+int array2 E [4];
+BOTH(E,F);
+ARG(E,F);
+OUT(E);
+FIRST(E);
+SECOND(E);
+PREFIX(E);
+int N F [2];
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        expected = [(line, "void (int)", "E") for line in (12, 13, 17)]
+        expected += [(14, "int[3]", "E"), (15, "int[4]", "E"), (16, "int[5]", "E"), (16, "int[5]", "F"),
+                     (17, "void (int)", "F"), (19, "int[2]", "E"), (20, "int[4]", "E"), (22, "int[2]", "F")]
+        self.assertCountEqual([(lines[n], written[n], names[u], role) for n, u, role in deps
+                               if n in written and names[u] in ("E", "F", "N")],
+                              [(*row, "Invocation") for row in expected])
+        wrappers = {12: "X", 14: "Y", 16: "BOTH", 17: "ARG", 18: "OUT", 19: "FIRST", 20: "SECOND", 21: "PREFIX"}
+        self.assertCountEqual([(n, names[u], role) for n, u, role in deps if n in written and names[u] in wrappers.values()],
+                              [(n, wrappers[lines[n]], "Full") for n in written if lines[n] in wrappers])
+
+    def test_macro_bitint_width_and_sign(self):
+        self.source.write_text("""\
+#define X _BitInt
+#define N 17
+#define S signed
+#define U unsigned
+#define Q const
+#define W _BitInt(24)
+#define ID(x) x
+#define EMPTY
+#define T int
+#define D signed _BitInt(N)
+X(24) a;
+W b;
+_BitInt(N) c;
+U X(N + 1) *p, *q;
+X((N)) S v;
+Q U _BitInt(8) *r;
+D all;
+ID(S X(N)) wrap;
+X(N EMPTY + 1) e;
+X(sizeof(U X(N)) + 8) nested;
+void f(void) { (void)sizeof(S X(N) *); }
+T plain;
+""")
+        self.extract(self.command("-std=c23"))
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        types = dict(self.rows("types"))
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        parts = {
+            11: ["X"], 12: ["W"], 13: ["N"], 14: ["U", "X", "N"], 15: ["X", "N", "S"], 16: ["U"],
+            17: ["D", "N"], 18: ["S", "X", "N", "ID"], 19: ["X", "N", "EMPTY"],
+            20: ["X", "U", "X", "N"], 21: ["S", "X", "N"], 22: ["T"],
+        }
+        self.assertCountEqual([locs[n][0] for n, kind in written.items() if not kind.startswith("void")],
+                              list(parts) + [14] * 3 + [16, 21])
+        self.assertCountEqual([locs[n] for n in written if locs[n][0] in (11, 12, 13)],
+                              [(11, 1, 1), (12, 1, 1), (13, 1, 7)])
+        for n, kind in written.items():
+            line = locs[n][0]
+            expected = []
+            if not kind.startswith("void"):
+                for name in parts[line]:
+                    role = "Full" if name in ("W", "D", "ID", "T") else "Partial"
+                    expected.append((name, "Invocation" if name == "EMPTY" else role))
+                if line == 16 and kind.endswith("*"):
+                    expected.append(("Q", "Partial"))
+            self.assertCountEqual([(names[u], k) for node, u, k in deps if node == n], expected, (line, kind))
+
+    def test_macro_names_in_type_ranges(self):
+        self.source.write_text("""\
+#define ARR array
+#define NAME field
+#define FN fn
+#define FP callback
+#define CB thunk
+#define A n
+#define B b
+#define C c
+#define N 4
+#define T int
+#define P *
+#define ALIAS alias
+#define DECL(name) int name[N]
+int ARR[N];
+void FN(int A, int B[A], int (*CB)(int C));
+void (*FP)(int A, int B[N], int (*CB)(int C));
+struct S { int NAME[N]; };
+typedef int ALIAS[N];
+int (P fun)(T C);
+DECL(more);
+void f(T ARR[4]);
+int *p, NAME[N];
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        locs = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        written = {n for n, *_ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        # Both invocations of `A` in the prototype of `fn` expand to `n`.
+        # Only the second invocation supplies the array bound.
+        self.assertCountEqual([locs[u] for n, u, _ in deps if n in written and names[u] == "A"], [(15, 22)] * 2)
+        expected = [(line, "N", "Partial") for line in (14, 16, 16, 16, 16, 17, 18, 20, 22)]
+        expected += [(15, "A", "Partial")] * 2
+        expected += [(19, name, "Partial") for name in ("P", "T")] * 3
+        expected += [(19, "T", "Full"), (20, "DECL", "Full"), (20, "DECL", "Full"),
+                     (21, "T", "Full"), (21, "T", "Partial"), (21, "T", "Partial")]
+        self.assertCountEqual([(locs[n][0], names[u], role) for n, u, role in deps if n in written], expected)
+        for owner, macro in (("array", "ARR"), ("fn", "FN"), ("callback", "FP"), ("thunk", "CB"),
+                             ("n", "A"), ("b", "B"), ("field", "NAME"), ("alias", "ALIAS")):
+            self.assertTrue(any(decls.get(n) == owner and names[u] == macro for n, u, _ in deps), owner)
+
+    def test_macro_written_type_reuse(self):
+        self.source.write_text('#include "types.h"\n')
+        (self.root / "types.h").write_text("""\
+#ifdef ALT
+#define SIZE 16
+#define N 17
+#else
+#define SIZE 16
+#define N 17
+#endif
+extern int __attribute__((vector_size(SIZE))) a, b;
+extern _BitInt(N) x, *y;
+extern int plain;
+extern int ((v)) __attribute__((vector_size(SIZE))), sibling;
+#ifdef ALT
+#define E
+#else
+#define E
+#endif
+#define GAP(x) int __attribute__((unused)) x *gap
+GAP(E);
+#ifdef ALT
+#define NR __attribute__((noreturn))
+#else
+#define NR __attribute__((noreturn))
+#endif
+void stop(void) NR;
+""")
+        self.extract(self.command("-std=c23", "-DALT"), self.command("-std=c23", "-UALT"),
+                     self.command("-std=c23", "-DALT", "-w"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        definitions = {u: lines[d] for u, name, d, _ in self.rows("macro_uses")
+                       if name in ("SIZE", "N", "E", "GAP", "NR")}
+        written = {n for n, *_ in self.rows("type_uses")}
+        self.assertCountEqual([lines[n] for n in written], [8] * 4 + [9] * 6 + [10] + [11] * 3 + [18] * 4 + [24] * 4)
+        members = set(self.membership())
+        deps = self.rows("macro_dependencies")
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag in ("-DALT", "-UALT"):
+                line = 2 if flag == "-DALT" else 5
+                self.assertCountEqual([(lines[n], definitions[u], role) for n, u, role in deps
+                                       if n in written and (unit, n) in members],
+                                      [(8, line, "Partial")] * 2 + [(9, line + 1, "Partial")] * 3
+                                      + [(11, line, "Partial"), (18, 17, "Full"), (18, 17, "Full"),
+                                         (18, 13 if flag == "-DALT" else 15, "Invocation"),
+                                         (24, 20 if flag == "-DALT" else 22, "Partial")])
+
+    def test_macro_complex_declarators(self):
+        self.source.write_text("""\
+#define C _Complex
+#define Q const
+#define D double
+C long *a, *b;
+Q C long *c, *d;
+C long table[2], *tail;
+C long fun(void);
+C _Atomic D *x;
+_Atomic C D *y;
+C D _Atomic *z;
+C long (*fp)(void);
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        types = dict(self.rows("types"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([lines[n] for n in written], [4, 4, 5, 5, 6, 6, 7] + [8, 9, 10, 11] * 3)
+        for n, kind in written.items():
+            expected = [("C", "Partial")]
+            if kind.startswith("const"):
+                expected.append(("Q", "Partial"))
+            if "double" in kind:
+                expected.append(("D", "Partial"))
+            self.assertCountEqual([(names[u], k) for node, u, k in deps if node == n], expected, (lines[n], kind))
+
+    def test_macro_modifiers_on_complex_types(self):
+        self.source.write_text("""\
+#define C _Complex
+#define D double
+#define Q const
+#define CD _Complex double
+#define U unsigned
+#define L long
+#define I int
+#define ULI unsigned long int
+Q C D *c;
+Q D C *d;
+Q CD *both;
+D *real;
+C long D *l;
+long D C *r;
+D _Complex *z;
+U L I *s;
+L D *v;
+ULI *w;
+C Q D *cq;
+Q C L D *cd;
+Q L D C *dc;
+Q L C D *lc;
+U C L I *uci;
+U L L *w2;
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        types = dict(self.rows("types"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+        deps = self.rows("macro_dependencies")
+        modifiers = {
+            9: ["C", "D"], 10: ["D", "C"], 11: ["CD"], 12: ["D"],
+            13: ["C", "D"], 14: ["D", "C"], 15: ["D"], 16: ["U", "L", "I"],
+            17: ["L", "D"], 18: ["ULI"], 19: ["C", "D"], 20: ["C", "L", "D"],
+            21: ["L", "D", "C"], 22: ["L", "C", "D"], 23: ["U", "C", "L", "I"], 24: ["U", "L", "L"],
+        }
+        self.assertCountEqual([(lines[n], kind.endswith("*")) for n, kind in written.items()],
+                              [(line, pointer) for line in modifiers for pointer in (True, False)])
+        for n, kind in written.items():
+            line = lines[n]
+            pointer = kind.endswith("*")
+            role = "Full" if not pointer and line in (11, 12, 18) else "Partial"
+            expected = [(name, role) for name in modifiers[line]]
+            if pointer and line in (9, 10, 11, 19, 20, 21, 22):
+                expected.append(("Q", "Partial"))
+            self.assertCountEqual([(names[u], k) for node, u, k in deps if node == n], expected, (line, kind))
+
+    def test_alignment_macro_ownership(self):
+        for standard, alignment in [("c17", "_Alignas"), ("c23", "alignas")]:
+            with self.subTest(standard=standard):
+                self.source.write_text(f"""\
+#define SIZE 16
+#define A {alignment}
+#define FULL {alignment}(SIZE)
+#define GNU aligned
+#define T long
+#define V volatile
+#define E
+{alignment}(SIZE) int a;
+A(SIZE) int b;
+FULL int c;
+__attribute__((aligned(SIZE))) int d;
+__attribute__((GNU(SIZE))) int e;
+{alignment}(16) int f;
+int {alignment}(SIZE E) *p, *q;
+int {alignment}(T) *r;
+int {alignment}(V int *) *s;
+int __attribute__((aligned(sizeof(V int *)))) *u;
+int {alignment}(SIZE) {alignment}(16) *w;
+""")
+                self.extract(self.command(f"-std={standard}"))
+                names = {u: name for u, name, *_ in self.rows("macro_uses")}
+                owners = {v: name for v, name, *_ in self.rows("variables")}
+                attrs = {a: owners[v] for a, v, *_ in self.rows("attributes")}
+                deps = self.rows("macro_dependencies")
+                expected = [(v, "SIZE", "Partial") for v in ("a", "b", "c", "d", "e", "p", "q", "w")]
+                expected += [("b", "A", "Partial"), ("c", "FULL", "Full"), ("e", "GNU", "Partial"),
+                             ("p", "E", "Invocation"), ("q", "E", "Invocation"), ("r", "T", "Partial"),
+                             ("s", "V", "Partial"), ("u", "V", "Partial")]
+                self.assertCountEqual([(attrs[n], names[u], role) for n, u, role in deps if n in attrs], expected)
+                decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+                self.assertCountEqual([(decls[n], names[u], role) for n, u, role in deps if n in decls],
+                                      [(v, m, "Partial" if m == "FULL" else k) for v, m, k in expected])
+                locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+                self.assertCountEqual([locs[a] for a, v in attrs.items() if v in ("a", "b", "c")],
+                                      [(8, 1, len(alignment)), (9, 1, 1), (10, 1, 4)])
+                types = dict(self.rows("types"))
+                written = {n: types[t] for n, t, _ in self.rows("type_uses")}
+                self.assertCountEqual([(locs[n][0], written[n], names[u], role) for n, u, role in deps if n in written],
+                                      [(15, "long", "T", "Full"), (16, "volatile int *", "V", "Partial"),
+                                       (17, "volatile int *", "V", "Partial")])
+                args = {e: attrs[a] for a, _, e in self.rows("attribute_arg_exprs")}
+                self.assertCountEqual([(args[n], names[u], role) for n, u, role in deps if n in args],
+                                      [(v, "SIZE", "Full") for v in ("a", "b", "c", "d", "e", "p", "q", "w")]
+                                      + [("c", "FULL", "Full"), ("u", "V", "Partial")])
+
+    def test_macro_qualifiers_in_reused_declarations(self):
+        self.source.write_text('#include "types.h"\n')
+        (self.root / "types.h").write_text("""\
+#ifdef ALT
+#define Q const
+#define SIZE 16
+#else
+#define Q const
+#define SIZE 16
+#endif
+#define C _Complex
+extern Q int *a, *b;
+extern Q C long *l, *r;
+extern Q _Alignas(SIZE) _Atomic(int) *atomic;
+extern int *other;
+""")
+        self.extract(self.command("-DALT"), self.command("-UALT"), self.command("-DALT", "-w"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        definitions = {u: lines[d] for u, name, d, _ in self.rows("macro_uses") if name in ("Q", "SIZE", "C")}
+        attrs = {a for a, *_ in self.rows("attributes")}
+        self.assertEqual(len(attrs), 2)
+        types = dict(self.rows("types"))
+        pointers = {n: types[t] for n, t, _ in self.rows("type_uses") if types[t].endswith("*")}
+        self.assertCountEqual(pointers.values(), ["const int *", "const _Complex long *"] * 4
+                              + ["const _Atomic(int) *"] * 2 + ["int *"])
+        members = set(self.membership())
+        deps = self.rows("macro_dependencies")
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag in ("-DALT", "-UALT"):
+                line = 2 if flag == "-DALT" else 5
+                self.assertCountEqual([(definitions[u], role) for n, u, role in deps
+                                       if n in attrs and (unit, n) in members], [(line + 1, "Partial")])
+                self.assertCountEqual([(pointers[n], definitions[u], role) for n, u, role in deps
+                                       if n in pointers and (unit, n) in members],
+                                      [("const int *", line, "Partial")] * 2
+                                      + [("const _Complex long *", line, "Partial")] * 2
+                                      + [("const _Complex long *", 8, "Partial")] * 2
+                                      + [("const _Atomic(int) *", line, "Partial")])
+
+    def test_macro_ranges_of_atomic_qualifiers(self):
+        self.source.write_text("""\
+#define A _Atomic
+#define T int
+A T x;
+T A y;
+A(T) z;
+int size(void) { return sizeof(A T); }
+#define AT _Atomic int
+AT u;
+int more(void) { return sizeof(AT); }
+T * A ptr;
+A T *ptr2;
+A T p, *q;
+A const T r;
+T * const A s;
+""")
+        self.extract()
+        types = dict(self.rows("types"))
+        locs = {n: (int(line), int(col), int(end)) for n, _, line, col, _, end in self.rows("locations")}
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        deps = self.rows("macro_dependencies")
+        atomic = []
+        for n, t, _ in self.rows("type_uses"):
+            line, col, end = locs[n]
+            if line in (6, 9) and col < 20:
+                continue
+            if line in (8, 9):
+                expected = [("AT", "Full")]
+            elif types[t] == "int":
+                expected = [("T", "Full")]
+            elif types[t] == "int *":
+                expected = [("T", "Partial")]
+            else:
+                expected = [("A", "Partial"), ("T", "Partial")]
+            self.assertCountEqual([(uses[u], k) for e, u, k in deps if e == n], expected, (types[t], locs[n]))
+            if "_Atomic" in types[t]:
+                atomic.append((line, col, end))
+        self.assertCountEqual(atomic, [(3, 1, 3), (4, 1, 3), (5, 1, 4), (6, 32, 34),
+                                      (8, 1, 2), (9, 32, 33), (10, 1, 5), (11, 1, 5), (11, 1, 3),
+                                      (12, 1, 3), (12, 1, 3), (12, 1, 8), (13, 1, 9), (14, 1, 11)])
+
+    def test_macro_annotations_on_tags_and_enumerators(self):
+        self.source.write_text("""\
+#define UNUSED __attribute__((unused))
+#define EMPTY
+#define PACKED __attribute__((packed))
+extern struct S UNUSED x;
+void f(struct B EMPTY, int);
+enum E { X EMPTY };
+enum F { Y EMPTY, Z };
+struct S { int field; };
+struct C { int member; } PACKED;
+struct D { int other; } PACKED item;
+struct Forward EMPTY;
+enum Many { First EMPTY, Last EMPTY };
+""")
+        self.extract()
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        uses = {u: name for u, name, *_ in self.rows("macro_uses")}
+        params = {n: i for n, _, i, *_ in self.rows("param_decls")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(params[n], uses[u], k) for n, u, k in deps if n in params],
+                              [("0", "EMPTY", "Invocation")])
+        self.assertCountEqual([(decls[n], uses[u], k) for n, u, k in deps if n in decls],
+                              [("x", "UNUSED", "Partial")]
+                              + [(name, "PACKED", "Partial") for name in ("C", "D", "item")]
+                              + [(name, "EMPTY", "Invocation") for name in
+                                 ("f", "E", "X", "F", "Y", "Forward", "Many", "Many", "First", "Last")])
+        cols = {n: int(col) for n, _, _, col, *_ in self.rows("locations")}
+        self.assertCountEqual([(decls[n], cols[u]) for n, u, _ in deps if decls.get(n) in ("First", "Last")],
+                              [("First", 19), ("Last", 31)])
+
+    def test_macro_forwarding_distinct_arguments_as_one(self):
+        self.source.write_text("""\
+#define ID(x) x
+#define SUM(x, y) ID(x + y)
+#define CALL(fn, args) ID(fn args)
+#define MEMBER(base, name) ID(base->name)
+#define STR "a"
+#define COPY(x) ID(x x)
+#define TWICE(x) x x
+struct S { int v; };
+int f(int);
+int a = SUM(1, 2);
+int b = ID(1 + 2);
+int g(void) { return CALL(f, (1)); }
+int h(struct S *p) { return MEMBER(p, v); }
+const char *c = COPY(STR);
+const char *d = ID(TWICE(STR));
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        exprs = {n for n, kind, _ in self.rows("exprs") if kind in ("Add", "CallExpr", "MemberExpr", "StringLiteral")}
+        self.assertCountEqual([(lines[n], names[u], k) for n, u, k in self.rows("macro_dependencies") if n in exprs],
+                              [(line, "ID", "Full") for line in range(10, 16)]
+                              + [(10, "SUM", "Full"), (12, "CALL", "Full"), (13, "MEMBER", "Full"),
+                                 (14, "COPY", "Full"), (14, "STR", "Partial"),
+                                 (15, "TWICE", "Full"), (15, "STR", "Partial")])
+
+    def test_macro_copies_in_joined_strings(self):
+        self.source.write_text("""\
+#define S "a"
+#define TWICE(x) x x
+#define ID(x) x
+#define BOTH "a" "b"
+const char *a = TWICE(S);
+const char *b = ID(S);
+const char *c = ID(TWICE(S));
+const char *d = ID(BOTH);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        literals = {n for n, k, _ in self.rows("exprs") if k == "StringLiteral"}
+        self.assertCountEqual([(lines[n], names[u], k) for n, u, k in self.rows("macro_dependencies")
+                               if n in literals],
+                              [(5, "TWICE", "Full"), (5, "S", "Partial"),
+                               (6, "ID", "Full"), (6, "S", "Full"),
+                               (7, "ID", "Full"), (7, "TWICE", "Full"), (7, "S", "Partial"),
+                               (8, "ID", "Full"), (8, "BOTH", "Full")])
+
+    def test_macro_declarators_and_name_locations(self):
+        self.source.write_text("""\
+#define T int
+T count;
+#define N 4
+#define PTR *
+#define USED __attribute__((used))
+int a = N, *b, c;
+T PTR p, q;
+int keep USED, other;
+struct S { T field, array[N], last; };
+typedef T Vector[N], Word;
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        declarations = {n: name for n, _, _, _, _, _, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(declarations[n], names[u]) for n, u, _ in deps if n in declarations],
+                              [("count", "T"), ("a", "N"), ("p", "T"), ("p", "PTR"), ("q", "T"),
+                               ("keep", "USED"), ("S", "N"), ("S", "T"), ("field", "T"), ("array", "T"),
+                               ("array", "N"), ("last", "T"), ("Vector", "T"), ("Vector", "N"), ("Word", "T")])
+        attributes = {a for a, *_ in self.rows("attributes")}
+        self.assertEqual([(names[u], k) for n, u, k in deps if n in attributes], [("USED", "Full")])
+        types = {t for t, *_ in self.rows("type_uses")}
+        self.assertIn(("T", "Full"), {(names[u], k) for n, u, k in deps if n in types})
+        query = self.root / "locations.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(line:number, col:number, last:number, end_col:number)
+.output result
+result(line, col, last, end_col) :-
+    macro_locations(d, u, file, line, col, last, end_col), macro_uses(u, "T", _, "expansion"),
+    decl_names(d, file, _, _, _, _, "count", _).
+.decl name_range(line:number, col:number, last:number, end_col:number)
+.output name_range
+name_range(line, col, last, end_col) :-
+    macro_locations(d, u, file, line, col, last, end_col), macro_uses(u, "T", _, "expansion"),
+    decl_names(d, file, line, col, last, end_col, "count", 0).
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["line"], r["col"], r["last"], r["end_col"])
+                               for r in json.loads(output)["result"]], [(2, 1, 2, 7), (2, 3, 2, 7)])
+        self.assertEqual([(r["line"], r["col"], r["last"], r["end_col"])
+                          for r in json.loads(output)["name_range"]], [(2, 3, 2, 7)])
+
+    def test_macro_member_name_locations(self):
+        self.source.write_text("""\
+struct S { int v; };
+#define ID(x) x
+#define P p
+int f(struct S *p) { return ID(p->v); }
+int g(struct S *p) { return P->v; }
+#define FIELD v
+int h(struct S *p) { return p->FIELD; }
+#define READ(x) ((x).v)
+int i(struct S s) { return READ(s); }
+""")
+        self.extract()
+        query = self.root / "fields.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(line:number, col:number, end_col:number, name:symbol, kind:symbol)
+.output result
+result(line, col, end_col, name, kind) :-
+    field_accesses(e, file, line, _, _, _, "v", _),
+    macro_locations(e, u, file, line, col, line, end_col),
+    macro_dependencies(e, u, kind), macro_uses(u, name, _, "expansion").
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["line"], r["col"], r["end_col"], r["name"], r["kind"])
+                               for r in json.loads(output)["result"]],
+                              [(4, 32, 35, "ID", "Full"), (4, 35, 35, "ID", "Full"),
+                               (5, 29, 32, "P", "Partial"), (7, 29, 36, "FIELD", "Partial"),
+                               (7, 32, 36, "FIELD", "Partial"),
+                               (9, 28, 34, "READ", "Full")])
+
+    def test_field_macro_tokens_keep_the_name_separate_from_the_base(self):
+        self.source.write_text("""\
+struct S { int v; };
+#define P p
+#define FIELD v
+#define G (P->v)
+#define BOTH (P->FIELD)
+#define ACC(x) (p->x)
+#define TWICE(x) ((x) + (x))
+int f(struct S *p) { return P->FIELD; }
+int g(struct S *p) { return P->v; }
+int nested(struct S *p) { return G + BOTH + ACC(v); }
+int repeated(struct S *p) { return TWICE(P->FIELD); }
+int base(struct S *p) { return TWICE(P->v); }
+""")
+        self.extract()
+        names = {u: name for u, name, *_ in self.rows("macro_uses")}
+        owners = {f: name for f, name, *_ in self.rows("functions")}
+        fields = {e for e, *_, name, _ in self.rows("field_accesses") if name == "v"}
+        accesses = {e: owners[f] for e, _, f in self.rows("member_refs") if e in fields}
+        links = self.rows("field_macro_tokens")
+        self.assertCountEqual([(accesses[e], names[u]) for e, u in links],
+                              [("f", "FIELD"), ("nested", "G"), ("nested", "BOTH"),
+                               ("nested", "FIELD"), ("nested", "ACC")]
+                              + [("repeated", "TWICE"), ("repeated", "FIELD"), ("base", "TWICE")] * 2)
+        for expr, owner in accesses.items():
+            if owner == "repeated":
+                self.assertCountEqual([names[u] for e, u in links if e == expr], ["TWICE", "FIELD"])
+        deps = {(e, u) for e, u, _ in self.rows("macro_dependencies")}
+        self.assertTrue(all((e, u) in deps for e, u in links))
+
+    def test_macro_offset_field_locations(self):
+        self.source.write_text("""\
+#define OFFSET(t, m) __builtin_offsetof(t, m)
+#define INDIRECT(m) OFFSET(struct Table, m)
+#define FIELD v
+struct S { int v; };
+struct Table { struct S row; };
+int pos = OFFSET(struct S, v);
+int path = INDIRECT(row.FIELD);
+int plain = __builtin_offsetof(struct Table, row.v);
+""")
+        self.extract()
+        self.assertEqual(len(self.rows("offset_fields")), 5)
+        query = self.root / "offsets.dl"
+        query.write_text("""\
+#include "schema/cpp.dl"
+.decl result(line:number, col:number, end_col:number, field:symbol, name:symbol, kind:symbol)
+.output result
+result(line, col, end_col, field, name, kind) :-
+    offset_fields(_, _, id, site), fields(id, field, _, _, _, _, _),
+    macro_locations(site, u, _, line, col, line, end_col),
+    macro_dependencies(site, u, kind), macro_uses(u, name, _, "expansion").
+""")
+        output = self.relic("query", query, "--db", self.db, "--format", "json")
+        self.assertCountEqual([(r["line"], r["col"], r["end_col"], r["field"], r["name"], r["kind"])
+                               for r in json.loads(output)["result"]],
+                              [(6, 28, 28, "v", "OFFSET", "Full")]
+                              + [(7, 21, 23, "row", name, "Full") for name in ("OFFSET", "INDIRECT")]
+                              + [(7, 25, 29, "v", name, "Full") for name in ("OFFSET", "INDIRECT", "FIELD")])
+
+    def test_interior_macro_reuse_key(self):
+        self.source.write_text('#include "calls.h"\n')
+        (self.root / "calls.h").write_text("""\
+#ifdef ALT
+#define SEP ,
+#else
+#define SEP ,
+#endif
+int f(int, int);
+inline int g(void) { return f(1 SEP 2); }
+""")
+        self.extract(self.command("-DALT"), self.command("-UALT"), self.command("-DALT", "-w"))
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = {u: lines[d] for u, name, d, k in self.rows("macro_uses") if name == "SEP" and k == "expansion"}
+        calls = {c for c, *_ in self.rows("calls")}
+        self.assertEqual(len(calls), 2)
+        members = set(self.membership())
+        links = [(c, u) for c, u, kind in self.rows("macro_dependencies") if c in calls and kind == "Partial"]
+        self.assertEqual(len(links), 2)
+        for unit, _, flag in self.rows("compilation_args"):
+            if flag in ("-DALT", "-UALT"):
+                use, = [u for c, u in links if (unit, c) in members]
+                self.assertIn((unit, use), members)
+                self.assertEqual(uses[use], 2 if flag == "-DALT" else 4)
+
+    def test_macro_attribute_delimiters_stay_with_their_declarator(self):
+        self.source.write_text("""\
+#define T int
+#define GROUP __attribute__((used, aligned(4)))
+#define PREFIX __attribute__
+#define SEP ,
+#define PAIR int x GROUP, y
+#define OPEN __attribute__((
+#define CLOSE ))
+#define REST __attribute__((used)), z
+#define USED __attribute__((used))
+#define LABEL asm("renamed")
+T a GROUP SEP b, c;
+int left PREFIX((used)), right;
+PAIR;
+int first OPEN used CLOSE, second;
+int USED both, also;
+int w REST;
+int p, q USED, r;
+int renamed LABEL USED, unchanged;
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        decls = {n: name for n, _, _, _, _, _, name, _ in self.rows("decl_names")}
+        self.assertCountEqual([(decls[n], names[u]) for n, u, _ in self.rows("macro_dependencies") if n in decls],
+                              [("a", "T"), ("a", "GROUP"), ("b", "T"), ("b", "SEP"), ("c", "T"),
+                               ("left", "PREFIX"), ("x", "PAIR"), ("x", "GROUP"), ("y", "PAIR"),
+                               ("first", "OPEN"), ("first", "CLOSE"), ("both", "USED"), ("also", "USED"),
+                               ("w", "REST"), ("z", "REST"), ("q", "USED"), ("renamed", "LABEL"),
+                               ("renamed", "USED")])
+
+    def test_macro_declaration_boundaries(self):
+        self.source.write_text("""\
+#define NOINLINE __attribute__((noinline))
+int first(void) { return 0; }
+NOINLINE int next(void) { return 1; }
+#define NIL
+int left NIL, right;
+#define N 4
+int old(a, b) int a[N], b; { return b; }
+int reversed(d, c) int c[N], d; { return d; }
+""")
+        self.extract(self.command("-std=c17"))
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+        deps = self.rows("macro_dependencies")
+        self.assertCountEqual([(decls[n], names[u], k) for n, u, k in deps if n in decls],
+                              [("next", "NOINLINE", "Partial"), ("left", "NIL", "Invocation"),
+                               ("old", "N", "Partial"), ("a", "N", "Partial"),
+                               ("reversed", "N", "Partial"), ("c", "N", "Partial")])
+
+    def test_macro_unnamed_fields_and_parameters(self):
+        self.source.write_text("""\
+#define T unsigned
+#define W 3
+#define COLON :
+#define R restrict
+#define Q const
+struct A { T :W, payload; };
+struct B { T before, :W, payload; };
+struct C { T spare:W, payload; };
+struct D { T COLON W, :W, payload; };
+int g(int *R, int *R x, T Q, Q T);
+""")
+        self.extract()
+        names = {u: n for u, n, *_ in self.rows("macro_uses")}
+        deps = self.rows("macro_dependencies")
+        fields = {n: name for n, *_, name, _ in self.rows("decl_names")
+                  if name in ("before", "spare", "payload")}
+        self.assertCountEqual([(fields[n], names[u]) for n, u, _ in deps if n in fields],
+                              [("payload", "T")] * 4 + [("before", "T"), ("spare", "T"), ("spare", "W")])
+        params = {n: i for n, _, i, *_ in self.rows("param_decls")}
+        self.assertCountEqual([(params[n], names[u]) for n, u, _ in deps if n in params],
+                              [("0", "R"), ("1", "R"), ("2", "T"), ("2", "Q"), ("3", "T"), ("3", "Q")])
+
+    def test_macro_reuse_excludes_earlier_declarators(self):
+        self.source.write_text("""\
+#define A 1
+#define B 1
+#define T int
+T a = SELECT, *b, c[3], d;
+T untouched = 0, *ptr = (int *)SELECT, more[SELECT];
+""")
+        commands = [self.command("-DSELECT=A"), self.command("-DSELECT=B")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            decls = {n: name for n, *_, name, _ in self.rows("decl_names")}
+            self.assertCountEqual([decls[d] for d, *_ in self.rows("var_decls")],
+                                  ["a", "a", "b", "c", "d", "untouched", "ptr", "ptr", "more", "more"])
+            names = {u: n for u, n, *_ in self.rows("macro_uses")}
+            deps = self.rows("macro_dependencies")
+            members = set(self.membership())
+            for unit, _, flag in self.rows("compilation_args"):
+                if flag.startswith("-DSELECT="):
+                    self.assertCountEqual([(decls[d], names[u]) for d, u, _ in deps
+                                           if d in decls and (unit, d) in members and names[u] in ("A", "B")],
+                                          [(name, flag.split("=")[1]) for name in ("a", "ptr", "more")])
+
+    def test_cpp_keeps_existing_macro_links(self):
+        self.source.write_text("#define N 1\nint a = 1 + N;\n")
+        self.extract(self.command("-x", "c++"))
+        self.assertFalse(self.rows("macro_dependencies"))
+        self.assertTrue(self.rows("expr_macro_tokens"))
+        self.assertTrue(self.rows("macro_generated_by"))
 
     def test_directives(self):
         self.load_fixture("directives")
