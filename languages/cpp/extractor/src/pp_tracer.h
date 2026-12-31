@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -44,8 +45,14 @@ class PPTracer : public PPCallbacks {
   struct Conditional {
     uint32_t opener = 0;
     bool branch_selected = false;
+    SourceLocation parent;
   };
   llvm::DenseMap<SourceLocation, Conditional> conditionals;
+  struct Region {
+    unsigned offset;
+    SourceLocation opener;
+  };
+  llvm::DenseMap<FileID, std::vector<Region>> regions;
 
   // A skipped range can arrive after Clang closes the block. For example,
   // after `#if 1` the skipped range can start at `#elif 0` and include `#else`.
@@ -328,10 +335,37 @@ public:
     return id;
   }
 
+  // Find the condition around a token so a tag can keep its type ID
+  // when a build omits an optional declarator. Only one branch of each
+  // condition supplies tokens to the AST. Its opening directive suffices
+  // to identify the branch within one reading of the file.
+  SourceLocation conditional_region(SourceLocation loc) const {
+    while (loc.isValid()) {
+      auto [file, offset] = sm.getDecomposedExpansionLoc(loc);
+      if (auto it = regions.find(file); it != regions.end()) {
+        const auto &changes = it->second;
+        // Use the last change before the token. For the opening
+        // directive itself, this gives the enclosing condition.
+        auto next = std::lower_bound(changes.begin(), changes.end(), offset,
+                                     [](const Region &region, unsigned pos) { return region.offset < pos; });
+        if (next != changes.begin() && std::prev(next)->opener.isValid())
+          return std::prev(next)->opener;
+      }
+      // Outside a local condition, a header inherits the condition
+      // around its `#include`, even through other headers.
+      loc = sm.getIncludeLoc(file);
+    }
+    return {};
+  }
+
   void open_cond(SourceLocation loc, const char *kind, const std::string &condition, int taken) {
     // Keep the condition result even if the `#if` lies outside the project.
     // A `#line` directive can give the matching `#else` a path in the project.
-    conditionals[loc] = {emit_cond(loc, kind, condition, 0, taken), taken == 1};
+    auto [file, offset] = sm.getDecomposedLoc(loc);
+    auto &changes = regions[file];
+    auto parent = changes.empty() ? SourceLocation() : changes.back().opener;
+    changes.push_back({offset, loc});
+    conditionals[loc] = {emit_cond(loc, kind, condition, 0, taken), taken == 1, parent};
   }
 
   void emit_branch(SourceLocation loc, SourceLocation if_loc, const char *kind, const std::string &condition,
@@ -409,7 +443,14 @@ public:
   }
 
   void Endif(SourceLocation Loc, SourceLocation IfLoc) override {
-    emit_cond(Loc, "endif", "", conditionals.lookup(IfLoc).opener, -1);
+    auto block = conditionals.lookup(IfLoc);
+    emit_cond(Loc, "endif", "", block.opener, -1);
+    // An invalid `#ifdef` can have no entry. Keep the outer condition
+    // active until its own `#endif`.
+    auto [file, offset] = sm.getDecomposedLoc(Loc);
+    auto &changes = regions[file];
+    if (!changes.empty() && changes.back().opener == IfLoc)
+      changes.push_back({offset, block.parent});
     conditionals.erase(IfLoc);
   }
 

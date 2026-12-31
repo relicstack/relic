@@ -47,7 +47,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 28)
+        self.assertEqual(self.metadata["schema_version"], 29)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -71,6 +71,15 @@ class FactTests(unittest.TestCase):
         flags = {name: flag for _, name, _, flag in self.facts["functions"]}
         self.assertEqual(flags["report"], "1")
         self.assertEqual(flags["classify"], "0")
+
+    def test_function_declaration_types(self):
+        declarations = {d for d, _, _ in self.facts["func_decls"]}
+        links = self.facts["func_decl_types"]
+        self.assertCountEqual([d for d, _ in links], declarations)
+        signatures = {t for _, t in links}
+        self.assertNotIn("0", signatures)
+        self.assertTrue(signatures.issubset(t for t, _ in self.facts["types"]))
+        self.assertTrue(signatures.issubset(t for t, _ in self.facts["func_ret_types"]))
 
     def test_branch_edges(self):
         functions = {fid: name for fid, name, _, _ in self.facts["functions"]}
@@ -414,6 +423,657 @@ int *c(int *p) { return __builtin_addressof(*p); }
             (11, "written"), (13, "written"),
         ])
         self.assertEqual(len({sites[d] for d in sites if lines[d] in (7, 8, 9)}), 1)
+        signatures = {lines[d]: t for d, t in self.rows("func_decl_types")}
+        types = dict(self.rows("types"))
+        self.assertEqual([types[signatures[line]] for line in (3, 4, 5, 6)],
+                         ["int ()", "int (void)", "int (int)", "int (int, ...)"])
+        self.assertEqual(len({signatures[line] for line in (3, 4, 5, 6)}), 4)
+        self.assertEqual(signatures[13], signatures[5])
+
+    def test_function_types_at_redeclarations(self):
+        self.source.write_text("""\
+int f();
+int f(int n);
+int f();
+int f(int x) { return x; }
+int (*callback)(int) = f;
+""")
+        self.extract(self.command("-std=c17"))
+        sites = self.rows("func_decls")
+        self.assertEqual(len({f for _, f, _ in sites}), 1)
+        links = self.rows("func_decl_types")
+        self.assertCountEqual([d for d, _ in links], [d for d, _, _ in sites])
+        lines = {d: int(line) for d, _, line, *_ in self.rows("decl_names")}
+        signatures = {lines[d]: t for d, t in links}
+        first, prototype = signatures[1], signatures[2]
+        self.assertNotEqual(first, prototype)
+        self.assertEqual(signatures, {1: first, 2: prototype, 3: prototype, 4: prototype})
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(t, types[r]) for t, r in self.rows("func_ret_types")],
+                              [(first, "int"), (prototype, "int")])
+        self.assertEqual([(t, i, types[p]) for t, i, p in self.rows("func_param_types")],
+                         [(prototype, "0", "int")])
+        pointer, = [t for _, name, _, t, _ in self.rows("variables") if name == "callback"]
+        self.assertIn([pointer, "Pointer", prototype], self.rows("derived_types"))
+
+    def test_function_types_with_unnamed_records_in_a_macro(self):
+        (self.root / "shared.h").write_text("""\
+#define DECL(name, T) int name(struct { T n; } *);
+#define ALL DECL(first, int) DECL(second, long) DECL(third, int)
+ALL
+_Static_assert(!__builtin_types_compatible_p(__typeof__(first), __typeof__(third)), "distinct");
+""")
+        self.source.write_text('#include "shared.h"\n__typeof__(first) *callback = first;\n')
+        flags = ("-std=c17", "--target=x86_64-linux-gnu")
+        first = self.command(*flags)
+        self.source = self.root / "other.c"
+        self.source.write_text('#include "shared.h"\n')
+        self.extract(first, self.command(*flags))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        links = dict(self.rows("func_decl_types"))
+        signatures = {names[f]: links[d] for d, f, _ in self.rows("func_decls")}
+        self.assertCountEqual(signatures, ["first", "second", "third"])
+        self.assertEqual(len(set(signatures.values())), 3)
+        self.assertCountEqual(links.values(), signatures.values())
+        pointers = {p: t for p, kind, t in self.rows("derived_types") if kind == "Pointer"}
+        callback, = [t for _, name, _, t, _ in self.rows("variables") if name == "callback"]
+        self.assertEqual(pointers[callback], signatures["first"])
+        params = {sig: pointers[p] for sig, _, p in self.rows("func_param_types")}
+        self.assertEqual(len(set(params.values())), 3)
+        self.assertCountEqual([(name, size) for name, sig in signatures.items()
+                               for t, size, _ in self.rows("user_type_sizes") if t == params[sig]],
+                              [("first", "4"), ("second", "8"), ("third", "4")])
+
+    def test_function_types_with_callback_tags(self):
+        self.source.write_text("""\
+#define DECL(T) typedef int (*T)(struct S { struct I { int n; } x; } *);
+#define BOTH DECL(A) DECL(B)
+BOTH
+int a(A);
+int b(B);
+int again(A);
+struct Shared;
+int c(int (*)(struct Shared *));
+int d(int (*)(struct Shared *));
+""")
+        self.extract(self.command("-std=c17"))
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        links = dict(self.rows("func_decl_types"))
+        signatures = {names[f]: links[d] for d, f, _ in self.rows("func_decls")}
+        self.assertNotEqual(signatures["a"], signatures["b"])
+        self.assertEqual(signatures["a"], signatures["again"])
+        self.assertEqual(signatures["c"], signatures["d"])
+        for name in ("S", "I"):
+            tags = [t for _, t, n, _ in self.rows("tag_decls") if n == name]
+            self.assertEqual(len(tags), 2)
+            self.assertNotEqual(*tags)
+
+    def test_external_callback_tag_scopes(self):
+        self.source.write_text('#include "api.h"\nint x(A); int y(B);\n')
+        declarations = [
+            "typedef int (*A)(struct S *); typedef int (*B)(struct S *);",
+            "typedef __typeof__((int (*)(struct S *))0) A; typedef __typeof__((int (*)(struct S *))0) B;",
+        ]
+        with tempfile.TemporaryDirectory() as external:
+            for callbacks in declarations:
+                for shared in (False, True):
+                    with self.subTest(callbacks=callbacks, shared=shared):
+                        prefix = "struct S;\n" if shared else ""
+                        (Path(external) / "api.h").write_text(prefix + callbacks + "\nint external_api(void);\n")
+                        self.extract(self.command("-std=c17", "-I", external))
+                        signatures = dict(self.rows("func_decl_types"))
+                        self.assertEqual(len(signatures), 2)
+                        self.assertEqual(len(set(signatures.values())), 1 if shared else 2)
+                        self.assertCountEqual([name for _, _, name, _ in self.rows("linker_symbols")], ["x", "y"])
+                        self.assertEqual(self.rows("tag_decls"), [])
+                        self.assertEqual(self.rows("typedef_decls"), [])
+                        files = dict(self.rows("files"))
+                        self.assertEqual({files[f] for _, f, *_ in self.rows("locations")}, {str(self.source)})
+
+    def test_unnamed_external_types_in_c_and_cpp(self):
+        self.source.write_text("""\
+#include "api.h"
+void use(P);
+void other(Q);
+void object_type(__typeof__(object) *);
+void field_type(__typeof__(((struct Holder *)0)->field) *);
+""")
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "alias.h").write_text("typedef struct { int n; } *NAME;\n")
+            (Path(external) / "api.h").write_text("""\
+#define NAME P
+#include "alias.h"
+#undef NAME
+#ifdef __cplusplus
+template<class T> struct Wrapper { T field; };
+extern "C" {
+#endif
+#define NAME Q
+#include "alias.h"
+#undef NAME
+static struct { int n; } object;
+struct Holder { struct { int n; } field; };
+#ifdef __cplusplus
+}
+#endif
+""")
+            c = self.command("-std=c17", "-I", external)
+            cpp = self.command("-x", "c++", "-std=c++17", "-I", external)
+            for order in ((c, cpp), (cpp, c)):
+                with self.subTest(first=order[0]["arguments"]):
+                    self.extract(*order)
+                    names = {f: name for f, name, *_ in self.rows("functions")}
+                    links = dict(self.rows("func_decl_types"))
+                    signatures = {(names[f], links[d]) for d, f, _ in self.rows("func_decls")}
+                    self.assertCountEqual([n for n, _ in signatures], ["use", "other", "object_type", "field_type"])
+                    self.assertEqual(len({t for _, t in signatures}), 4)
+                    self.assertEqual(self.rows("tag_decls"), [])
+                    self.assertEqual(self.rows("typedef_decls"), [])
+                    self.assertEqual(self.rows("fields"), [])
+                    # The project refers to `object` in `__typeof__(object)`.
+                    # Both commands share its type. Its declaration stays external.
+                    self.assertEqual(len({t for _, n, _, t, _ in self.rows("variables") if n == "object"}), 1)
+                    self.assertEqual(self.rows("var_decls"), [])
+                    files = dict(self.rows("files"))
+                    self.assertEqual({files[f] for _, f, *_ in self.rows("locations")}, {str(self.source)})
+
+    def test_callback_tags_in_a_repeated_header(self):
+        (self.root / "prototype.h").write_text("int NAME(int (*)(struct { int n; } *));\n")
+        (self.root / "wrapper.h").write_text('#include "prototype.h"\n')
+        (self.root / "shared.h").write_text("""\
+#ifndef SECOND_ONLY
+#define NAME first
+#include "wrapper.h"
+#undef NAME
+#endif
+#ifndef FIRST_ONLY
+#define NAME second
+#include "wrapper.h"
+#endif
+#if !defined(FIRST_ONLY) && !defined(SECOND_ONLY)
+_Static_assert(!__builtin_types_compatible_p(__typeof__(first), __typeof__(second)), "distinct");
+#endif
+""")
+        self.source.write_text('#include "shared.h"\n')
+        both = self.command("-std=c17", "-DBOTH")
+        self.source = self.root / "other.c"
+        self.source.write_text('#include "shared.h"\n')
+        commands = (both, self.command("-std=c17", "-DFIRST_ONLY"), self.command("-std=c17", "-DSECOND_ONLY"))
+        for order in (commands, commands[::-1]):
+            with self.subTest(first=order[0]["arguments"]):
+                self.extract(*order)
+                links = self.rows("func_decl_types")
+                self.assertEqual(len(links), 2)
+                self.assertEqual(len({sig for _, sig in links}), 2)
+                self.assertEqual(len({t for _, t, *_ in self.rows("tag_decls")}), 2)
+                members = set(self.membership())
+                names = {f: name for f, name, *_ in self.rows("functions")}
+                self.assertCountEqual([(arg, names[f]) for d, f, _ in self.rows("func_decls")
+                                       for u, _, arg in self.rows("compilation_args")
+                                       if arg.startswith("-D") and (u, d) in members],
+                                      [("-DBOTH", "first"), ("-DBOTH", "second"),
+                                       ("-DFIRST_ONLY", "first"), ("-DSECOND_ONLY", "second")])
+
+    def test_unnamed_record_in_a_shared_c_and_cpp_header(self):
+        (self.root / "shared.h").write_text("struct S { struct { int n; } x; };\n")
+        self.source.write_text('#include "shared.h"\n')
+        self.extract(self.command("-std=c17"), self.command("-x", "c++", "-std=c++17"))
+        (member,) = [t for _, name, t, *_ in self.rows("fields") if name == "x"]
+        self.assertEqual({t for _, t, name, _ in self.rows("tag_decls") if not name}, {member})
+
+    def test_unnamed_return_types_in_a_repeated_header(self):
+        self.source.write_text("""\
+#define NAME first
+#define OTHER left
+#include "result.h"
+#undef NAME
+#undef OTHER
+#define NAME second
+#define OTHER right
+#include "result.h"
+_Static_assert(!__builtin_types_compatible_p(__typeof__(first), __typeof__(second)), "distinct");
+""")
+        for extra in ("", ", OTHER(void)"):
+            with self.subTest(extra=extra):
+                (self.root / "result.h").write_text("struct { int n; } NAME(void)" + extra + ";\n")
+                self.extract(self.command("-std=c17"))
+                names = {f: name for f, name, *_ in self.rows("functions")}
+                links = dict(self.rows("func_decl_types"))
+                signatures = {names[f]: links[d] for d, f, _ in self.rows("func_decls")}
+                results = dict(self.rows("func_ret_types"))
+                self.assertNotEqual(signatures["first"], signatures["second"])
+                self.assertNotEqual(results[signatures["first"]], results[signatures["second"]])
+                self.assertCountEqual([t for _, t, *_ in self.rows("tag_decls")],
+                                      [results[signatures["first"]], results[signatures["second"]]])
+                if extra:
+                    self.assertEqual(signatures["first"], signatures["left"])
+                    self.assertEqual(signatures["second"], signatures["right"])
+
+    def test_return_types_in_alternative_branches(self):
+        (self.root / "literal.h").write_text("""\
+struct { int n; }
+#ifdef ALT
+A(void)
+#else
+B(void)
+#endif
+;
+""")
+        (self.root / "wrapper.h").write_text('#include "literal.h"\n')
+        self.source.write_text("""\
+#define ALT
+#include "wrapper.h"
+#undef ALT
+#include "wrapper.h"
+__typeof__(A) *cb = A;
+_Static_assert(!__builtin_types_compatible_p(__typeof__(A), __typeof__(B)), "distinct");
+""")
+        both = self.command("-std=c17", "-DBOTH")
+        self.source = self.root / "other.c"
+        self.source.write_text('#include "literal.h"\n')
+        commands = (both, self.command("-std=c17", "-DALT"), self.command("-std=c17", "-UALT"))
+        for order in (commands, commands[::-1]):
+            with self.subTest(first=order[0]["arguments"]):
+                self.extract(*order)
+                names = {f: name for f, name, *_ in self.rows("functions")}
+                links = dict(self.rows("func_decl_types"))
+                signatures = {names[f]: links[d] for d, f, _ in self.rows("func_decls")}
+                self.assertNotEqual(signatures["A"], signatures["B"])
+                self.assertCountEqual(links.values(), signatures.values())
+                results = dict(self.rows("func_ret_types"))
+                self.assertNotEqual(results[signatures["A"]], results[signatures["B"]])
+                self.assertCountEqual([t for _, t, *_ in self.rows("tag_decls")],
+                                      [results[signatures["A"]], results[signatures["B"]]])
+                pointer, = [t for _, name, _, t, _ in self.rows("variables") if name == "cb"]
+                self.assertIn([pointer, "Pointer", signatures["A"]], self.rows("derived_types"))
+                members = set(self.membership())
+                self.assertCountEqual([(arg, names[f]) for d, f, _ in self.rows("func_decls")
+                                       for u, _, arg in self.rows("compilation_args")
+                                       if arg in ("-DBOTH", "-DALT", "-UALT") and (u, d) in members],
+                                      [("-DBOTH", "A"), ("-DBOTH", "B"), ("-DALT", "A"), ("-UALT", "B")])
+
+    def test_repeated_tag_without_a_declarator(self):
+        (self.root / "size.h").write_text('_Static_assert(sizeof(struct { int n; }) > 0, "");\n')
+        (self.root / "wrapper.h").write_text('#include "size.h"\n')
+        self.source.write_text("""\
+#line 6 "repeat.c"
+#include "wrapper.h"
+#line 6 "repeat.c"
+#include "wrapper.h"
+""")
+        self.extract(self.command("-std=c17"))
+        tags = {t for _, t, *_ in self.rows("tag_decls")}
+        self.assertEqual(len(tags), 2)
+        self.assertCountEqual([t for _, name, _, t, *_ in self.rows("fields") if name == "n"], tags)
+
+    def test_grouped_return_type_by_command(self):
+        optional_last = """\
+struct { int n; } first(void)
+#ifdef EXTRA
+, second(void)
+#endif
+;
+"""
+        optional_first = """\
+struct { int n; }
+#ifdef EXTRA
+first(void),
+#endif
+second(void);
+"""
+        self.source.write_text('#include "group.h"\n')
+        single = self.command("-std=c17")
+        self.source = self.root / "other.c"
+        self.source.write_text('#include "group.h"\n')
+        cases = [
+            (optional_first, "-DEXTRA"),
+            (optional_last, "-DEXTRA"),
+            (optional_first.replace("EXTRA", "NAME").replace("first", "NAME"), "-DNAME=first"),
+            (optional_last.replace("EXTRA", "NAME").replace("second", "NAME"), "-DNAME=second"),
+        ]
+        for header, flag in cases:
+            (self.root / "group.h").write_text(header)
+            both = self.command("-std=c17", flag)
+            for commands in ((single, both), (both, single)):
+                with self.subTest(header=header, first=commands[0]["file"]):
+                    self.extract(*commands)
+                    self.assertCountEqual([name for _, name, *_ in self.rows("functions")], ["first", "second"])
+                    self.assertEqual(len({t for _, t, *_ in self.rows("tag_decls")}), 1)
+                    self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_grouped_return_type_with_optional_macro(self):
+        definitions = """\
+#define LEADING first(void),
+#define LAST second(void)
+#ifdef EXTRA
+#define FIRST first(void),
+#define NESTED LEADING
+#define TRAILING , second(void)
+#else
+#define FIRST
+#define NESTED
+#define TRAILING
+#endif
+"""
+        commands = (self.command("-std=c17", "-DEXTRA"), self.command("-std=c17", "-UEXTRA"))
+        for group in ("FIRST second(void)", "first(void) TRAILING", "FIRST LAST", "NESTED LAST"):
+            self.source.write_text(definitions + "struct { int n; } " + group + ";\n")
+            for order in (commands, commands[::-1]):
+                with self.subTest(group=group, first=order[0]["arguments"]):
+                    self.extract(*order)
+                    self.assertCountEqual([name for _, name, *_ in self.rows("functions")], ["first", "second"])
+                    self.assertEqual(len({t for _, t, *_ in self.rows("tag_decls")}), 1)
+                    self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_grouped_return_type_with_nested_guards(self):
+        (self.root / "config.h").write_text("""\
+#ifndef CONFIG_H
+#define CONFIG_H
+#define LAST second(void)
+#define EXTRA_NAME third(void),
+#ifdef EXTRA
+#define FIRST first(void),
+#else
+#define FIRST
+#endif
+#ifdef MORE
+#define THIRD EXTRA_NAME
+#else
+#define THIRD
+#endif
+#endif
+""")
+        literal = """\
+struct { int n; }
+#if 1
+#ifdef EXTRA
+first(void),
+#endif
+#ifdef MORE
+third(void),
+#endif
+second(void);
+#endif
+"""
+        macros = '#include "config.h"\nstruct { int n; } FIRST THIRD LAST;\n'
+        commands = [self.command("-std=c17", first, third)
+                    for first in ("-DEXTRA", "-UEXTRA") for third in ("-DMORE", "-UMORE")]
+        for source in (literal, macros):
+            self.source.write_text(source)
+            for order in (commands, commands[::-1]):
+                with self.subTest(source=source, first=order[0]["arguments"]):
+                    self.extract(*order)
+                    self.assertCountEqual([n for _, n, *_ in self.rows("functions")], ["first", "second", "third"])
+                    self.assertEqual(len({t for _, t, *_ in self.rows("tag_decls")}), 1)
+                    self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_grouped_return_type_across_includes(self):
+        (self.root / "extra.inc").write_text("first(void),\n")
+        (self.root / "wrapper.h").write_text('#if 1\n#endif\n#include "extra.inc"\n')
+        (self.root / "invalid.h").write_text('#ifdef 3\n#else\n#endif\n#include "extra.inc"\n')
+        (self.root / "tag.inc").write_text("struct { int n; }\n")
+        (self.root / "guarded.h").write_text("""\
+#ifndef INNER
+#define INNER
+#include "tag.inc"
+#endif
+""")
+        optional_name = """\
+struct { int n; }
+#ifdef EXTRA
+#include "extra.inc"
+#endif
+second(void);
+"""
+        included_tag = """\
+#ifndef OUTER
+#define OUTER
+#include "tag.inc"
+#ifdef EXTRA
+first(void),
+#endif
+second(void);
+#endif
+"""
+        cases = [
+            (optional_name, False),
+            (optional_name.replace("extra.inc", "wrapper.h"), False),
+            (optional_name.replace("extra.inc", "invalid.h"), True),
+            (included_tag, False),
+            (included_tag.replace("tag.inc", "guarded.h"), False),
+        ]
+        commands = (self.command("-std=c17", "-DEXTRA"), self.command("-std=c17", "-UEXTRA"))
+        for source, partial in cases:
+            self.source.write_text(source)
+            for order in (commands, commands[::-1]):
+                with self.subTest(source=source, first=order[0]["arguments"]):
+                    self.extract(*order, allow_partial=partial)
+                    statuses = {arg: status for unit, _, _, status in self.rows("compilations")
+                                for u, _, arg in self.rows("compilation_args")
+                                if u == unit and arg in ("-DEXTRA", "-UEXTRA")}
+                    self.assertEqual(statuses, {"-DEXTRA": "0" if partial else "1", "-UEXTRA": "1"})
+                    self.assertCountEqual([name for _, name, *_ in self.rows("functions")], ["first", "second"])
+                    self.assertEqual(len({t for _, t, *_ in self.rows("tag_decls")}), 1)
+                    self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_grouped_return_type_after_an_invalid_ifdef(self):
+        # Clang can omit the invalid `#ifdef` from its callbacks. Its
+        # `#endif` must leave `second` in the same condition as the record.
+        self.source.write_text("""\
+#if 1
+struct { int n; }
+#ifdef 3
+#else
+#ifdef EXTRA
+first(void),
+#endif
+#endif
+second(void);
+#endif
+""")
+        self.extract(self.command("-std=c17"), self.command("-std=c17", "-DEXTRA"), allow_partial=True)
+        self.assertEqual([status for *_, status in self.rows("compilations")], ["0", "0"])
+        self.assertCountEqual([name for _, name, *_ in self.rows("functions")], ["first", "second"])
+        self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_file_scope_tag_in_an_unnamed_record(self):
+        (self.root / "shared.h").write_text("""\
+extern struct { struct I { int n; } x; } v;
+int use(struct I *);
+""")
+        self.source.write_text('#include "shared.h"\n')
+        direct = self.command("-std=c17")
+        self.source = self.root / "other.c"
+        self.source.write_text('struct I;\n#include "shared.h"\n')
+        forward = self.command("-std=c17")
+        for commands in ((direct, forward), (forward, direct)):
+            with self.subTest(first=commands[0]["file"]):
+                self.extract(*commands)
+                tags = {t for _, t, name, _ in self.rows("tag_decls") if name == "I"}
+                self.assertEqual(len(tags), 1)
+                self.assertEqual({t for _, name, t, *_ in self.rows("fields") if name == "x"}, tags)
+                self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), 1)
+
+    def test_callback_field_with_an_optional_record_alias(self):
+        cases = [
+            ("int (*cb)(struct S *);", "#ifdef EXTRA\nA,\n#endif\nB;", "((B *)0)->cb"),
+            ("int (*cb)(struct S *);", "B\n#ifdef EXTRA\n, A\n#endif\n;", "((B *)0)->cb"),
+            ("int (*cb)(struct S *);", "#ifdef EXTRA\nA,\n#endif\n*B;", "((B)0)->cb"),
+            ("struct { int (*cb)(struct S *); } i;", "#ifdef EXTRA\nA,\n#endif\nB;", "((B *)0)->i.cb"),
+        ]
+        commands = (self.command("-std=c17", "-DEXTRA"), self.command("-std=c17", "-UEXTRA"))
+        for field, aliases, member in cases:
+            self.source.write_text(f"typedef struct {{ {field} }}\n{aliases}\nint use(__typeof__({member}));\n")
+            for order in (commands, commands[::-1]):
+                with self.subTest(field=field, aliases=aliases, first=order[0]["arguments"]):
+                    self.extract(*order)
+                    tags = {t for _, t, name, _ in self.rows("tag_decls") if name == "S"}
+                    self.assertEqual(len(tags), 1)
+                    signature, = {t for _, t in self.rows("func_decl_types")}
+                    pointer, = {t for _, name, t, *_ in self.rows("fields") if name == "cb"}
+                    self.assertIn([signature, "0", pointer], self.rows("func_param_types"))
+                    targets = {p: t for p, kind, t in self.rows("derived_types") if kind == "Pointer"}
+                    self.assertEqual({targets[p] for s, _, p in self.rows("func_param_types")
+                                      if s == targets[pointer]}, tags)
+
+    def test_callback_fields_in_a_repeated_header(self):
+        fields = [
+            ("struct NAME { int (*cb)(struct S *); };", "((struct A *)0)->cb", "((struct B *)0)->cb"),
+            ("typedef struct { int (*cb)(struct S *); } NAME;", "((A *)0)->cb", "((B *)0)->cb"),
+            ("typedef struct { int (*cb)(struct S *); } *NAME;", "((A)0)->cb", "((B)0)->cb"),
+            ("typedef struct { struct { int (*cb)(struct S *); } i; } NAME;", "((A *)0)->i.cb", "((B *)0)->i.cb"),
+            ("struct { int (*cb)(struct S *); } NAME;", "A.cb", "B.cb"),
+            ("struct { struct { struct { int (*cb)(struct S *); } i; } j; } NAME;", "A.j.i.cb", "B.j.i.cb"),
+        ]
+        for header, left, right in fields:
+            (self.root / "record.h").write_text(header + "\n")
+            self.source.write_text(f"""\
+#ifdef SHARED
+struct S;
+#endif
+#define NAME A
+#include "record.h"
+#undef NAME
+#define NAME B
+#include "record.h"
+int x(__typeof__({left}));
+int y(__typeof__({right}));
+#ifdef SHARED
+_Static_assert(__builtin_types_compatible_p(__typeof__(x), __typeof__(y)), "shared");
+#else
+_Static_assert(!__builtin_types_compatible_p(__typeof__(x), __typeof__(y)), "distinct");
+#endif
+""")
+            for flag, count in (("-USHARED", 2), ("-DSHARED", 1)):
+                with self.subTest(header=header, flag=flag):
+                    self.extract(self.command("-std=c17", flag))
+                    tags = {t for _, t, name, _ in self.rows("tag_decls") if name == "S"}
+                    self.assertEqual(len(tags), count)
+                    self.assertEqual(len({t for _, name, t, *_ in self.rows("fields") if name == "cb"}), count)
+                    self.assertEqual(len({t for _, t in self.rows("func_decl_types")}), count)
+
+    def test_callback_fields_in_local_blocks(self):
+        (self.root / "local.h").write_text("struct T { int (*cb)(struct S *); };\n")
+        (self.root / "body.h").write_text("""\
+void FN(void) {
+    {
+#include "local.h"
+        int FIRST(__typeof__(((struct T *)0)->cb));
+    }
+    {
+#include "local.h"
+        int SECOND(__typeof__(((struct T *)0)->cb));
+    }
+}
+""")
+        self.source.write_text("""\
+#define FN f
+#define FIRST a
+#define SECOND b
+#include "body.h"
+#undef FN
+#undef FIRST
+#undef SECOND
+#define FN g
+#define FIRST c
+#define SECOND d
+#include "body.h"
+""")
+        self.extract(self.command("-std=c17"))
+        for name in ("S", "T"):
+            self.assertEqual(len({t for _, t, n, _ in self.rows("tag_decls") if n == name}), 4)
+        self.assertEqual(len({t for _, name, t, *_ in self.rows("fields") if name == "cb"}), 4)
+        names = {f: name for f, name, *_ in self.rows("functions")}
+        links = dict(self.rows("func_decl_types"))
+        signatures = {names[f]: links[d] for d, f, _ in self.rows("func_decls")}
+        self.assertEqual(len({signatures[name] for name in ("a", "b", "c", "d")}), 4)
+
+    def test_local_tags_in_a_repeated_statement(self):
+        (self.root / "loop.h").write_text("""\
+for (struct T { int n; } x = {0}; x.n; ) {
+    int NAME(struct T *);
+}
+""")
+        (self.root / "wrapper.h").write_text('#include "loop.h"\n')
+        (self.root / "function.h").write_text("""\
+static inline void f(void) {
+#define NAME a
+#include "wrapper.h"
+#undef NAME
+#define NAME b
+#include "wrapper.h"
+#undef NAME
+}
+""")
+        self.source.write_text('#include "function.h"\n')
+        direct = self.command("-std=c17")
+        (self.root / "caller.h").write_text('#include "function.h"\n')
+        self.source = self.root / "other.c"
+        self.source.write_text('#include "caller.h"\n')
+        indirect = self.command("-std=c17")
+        for commands in ((direct, indirect), (indirect, direct)):
+            with self.subTest(first=commands[0]["file"]):
+                self.extract(*commands)
+                tags = {t for _, t, name, _ in self.rows("tag_decls") if name == "T"}
+                self.assertEqual(len(tags), 2)
+                names = {f: name for f, name, *_ in self.rows("functions")}
+                links = dict(self.rows("func_decl_types"))
+                signatures = {links[d] for d, f, _ in self.rows("func_decls") if names[f] in ("a", "b")}
+                self.assertEqual(len(signatures), 2)
+                pointers = {p: t for p, kind, t in self.rows("derived_types") if kind == "Pointer"}
+                self.assertEqual({pointers[p] for s, _, p in self.rows("func_param_types") if s in signatures},
+                                 tags)
+
+    def test_nested_record_after_a_callback_forward_declaration(self):
+        self.source.write_text("""\
+typedef int (*A)(struct S *, struct S { struct I { int n; } x; } *);
+typedef int (*B)(struct S *, struct S { struct I { int n; } x; } *);
+int foo(A);
+int bar(B);
+""")
+        self.extract(self.command("-std=c17"))
+        tags = self.rows("tag_decls")
+        forward = [t for _, t, name, defined in tags if name == "S" and defined == "0"]
+        self.assertEqual(len(set(forward)), 2)
+        self.assertCountEqual(forward, [t for _, t, name, defined in tags if name == "S" and defined == "1"])
+        inner = {t for _, t, name, _ in tags if name == "I"}
+        self.assertEqual(len(inner), 2)
+        fields = {record: t for _, name, t, record, *_ in self.rows("fields") if name == "x"}
+        self.assertCountEqual([fields[t] for t in forward], inner)
+
+    def test_variadic_type_by_command(self):
+        self.source.write_text("int f(PARAMS);\n")
+        options = ("-DPARAMS=int", "-DPARAMS=int,...")
+        for flags in (options, options[::-1]):
+            with self.subTest(flags=flags):
+                self.extract(*(self.command("-std=c17", flag) for flag in flags))
+                members = set(self.membership())
+                variadic, = [sig for sig, in self.rows("func_variadic_types")]
+                self.assertEqual(len({f for _, f, _ in self.rows("func_decls")}), 1)
+                self.assertCountEqual([(arg, sig == variadic) for d, sig in self.rows("func_decl_types")
+                                       for u, _, arg in self.rows("compilation_args")
+                                       if arg in flags and (u, d) in members],
+                                      [("-DPARAMS=int", False), ("-DPARAMS=int,...", True)])
+
+    def test_variadic_callback_type(self):
+        self.source.write_text("void use(int (*cb)(int, ...));\n")
+        self.extract(self.command("-std=c17"))
+        (_, outer), = self.rows("func_decl_types")
+        pointer, = [p for t, i, p in self.rows("func_param_types") if t == outer and i == "0"]
+        callback, = [t for p, kind, t in self.rows("derived_types") if p == pointer and kind == "Pointer"]
+        self.assertEqual(self.rows("func_variadic_types"), [[callback]])
+        self.assertEqual(dict(self.rows("types"))[callback], "int (int, ...)")
+
+    def test_old_style_function_type(self):
+        self.source.write_text("int h(x) char x; { return x; }\n")
+        self.extract(self.command("-std=c17"))
+        (site, sig), = self.rows("func_decl_types")
+        types = dict(self.rows("types"))
+        self.assertEqual(self.rows("func_prototypes"), [[site, "none"]])
+        self.assertEqual(types[sig], "int (int)")
+        self.assertEqual([(t, i, types[p]) for t, i, p in self.rows("func_param_types")],
+                         [(sig, "0", "int")])
+        self.assertEqual([types[t] for _, t, _ in self.rows("param_decl_types")], ["char"])
 
     def test_field_variants(self):
         self.source.write_text("""\
@@ -612,10 +1272,31 @@ void use(int a, int b) { BOTH(a,b) }
         self.source.write_text("int f();")
         self.extract(self.command("-std=c17"), self.command("-std=c23"))
         members = set(self.membership())
-        self.assertCountEqual([(arg, kind) for d, kind in self.rows("func_prototypes")
+        signatures = dict(self.rows("func_decl_types"))
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(arg, kind, types[signatures[d]]) for d, kind in self.rows("func_prototypes")
                                for unit, _, arg in self.rows("compilation_args")
                                if arg.startswith("-std=") and (unit, d) in members],
-                              [("-std=c17", "none"), ("-std=c23", "written")])
+                              [("-std=c17", "none", "int ()"), ("-std=c23", "written", "int (void)")])
+
+    def test_inherited_function_type_by_command(self):
+        self.source.write_text("""\
+#ifdef T
+int f(T);
+#endif
+int f();
+""")
+        options = ("-DT=int", "-DT=long", "-UT")
+        for flags in (options, options[::-1]):
+            with self.subTest(flags=flags):
+                self.extract(*(self.command("-std=c17", flag) for flag in flags))
+                members = set(self.membership())
+                lines = {d: line for d, _, line, *_ in self.rows("decl_names")}
+                types = dict(self.rows("types"))
+                self.assertCountEqual([(arg, types[t]) for d, t in self.rows("func_decl_types")
+                                       for u, _, arg in self.rows("compilation_args")
+                                       if lines[d] == "4" and arg in flags and (u, d) in members],
+                                      [("-DT=int", "int (int)"), ("-DT=long", "int (long)"), ("-UT", "int ()")])
 
     def test_prototype_visibility(self):
         self.source.write_text("void g(void) { extern int f(int); }\nint f();\nint abs();\n")
@@ -623,8 +1304,12 @@ void use(int a, int b) { BOTH(a,b) }
         lines = {node: int(line) for node, _, line, *_ in self.rows("locations")}
         names = {fid: name for fid, name, *_ in self.rows("functions")}
         kinds = dict(self.rows("func_prototypes"))
-        self.assertCountEqual([(names[fid], lines[d], kinds[d]) for d, fid, _ in self.rows("func_decls")], [
-            ("g", 1, "written"), ("f", 1, "written"), ("f", 2, "none"), ("abs", 3, "inherited"),
+        signatures = dict(self.rows("func_decl_types"))
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(names[fid], lines[d], kinds[d], types[signatures[d]])
+                               for d, fid, _ in self.rows("func_decls")], [
+            ("g", 1, "written", "void (void)"), ("f", 1, "written", "int (int)"),
+            ("f", 2, "none", "int ()"), ("abs", 3, "inherited", "int (int)"),
         ])
 
     def test_typedef_chains(self):
@@ -935,6 +1620,9 @@ __typeof__(g) h;
         self.assertCountEqual([(*sites[d], types[t], spelling) for d, t, spelling in self.rows("func_decl_returns")],
                               [("read_count", "0", "int", "Count"), ("read_count", "1", "int", "int"),
                                ("inspect", "0", "void", "void"), ("process", "0", "int", "int")])
+        signatures = dict(self.rows("func_decl_types"))
+        read_count, = {signatures[d] for d, (name, _) in sites.items() if name == "read_count"}
+        self.assertEqual(types[read_count], "int (int *)")
 
     def test_return_type_before_merging_declarations(self):
         self.source.write_text("""\
@@ -954,6 +1642,10 @@ int (*callback(void))(int);
                               [("1", "int (*)[4]", "int (*)[4]"), ("2", "int (*)[]", "int (*)[]"),
                                ("4", "unsigned int", "unsigned int"), ("5", "enum E", "enum E"),
                                ("7", "struct S *", "struct S *"), ("8", "int (*)(int)", "int (*)(int)")])
+        # Both function types include the bound that the first declaration supplies.
+        returns = dict(self.rows("func_ret_types"))
+        self.assertCountEqual([(lines[d], types[returns[t]]) for d, t in self.rows("func_decl_types")
+                               if lines[d] in {"1", "2"}], [("1", "int (*)[4]"), ("2", "int (*)[4]")])
 
     def test_return_spelling_in_each_language_mode(self):
         self.source.write_text("struct { int x; } make(void);\n_Bool ready(void);\n")
@@ -1291,6 +1983,9 @@ int later(int x) { return x; }
         self.assertEqual([span for n, _, *span in self.rows("locations") if n == site],
                          [["1", "27", "1", "31"]])
         self.assertEqual([text for d, _, text in self.rows("func_decl_returns") if d == site], ["int"])
+        types = dict(self.rows("types"))
+        self.assertCountEqual([(sites[d], types[t]) for d, t in self.rows("func_decl_types") if d in sites],
+                              [("0", "int ()"), ("1", "int (int)")])
 
     def test_implicit_function_in_one_build(self):
         self.source.write_text("""\
@@ -1313,6 +2008,8 @@ int f(void) { return later(1); }
         self.extract(self.command("-std=gnu89"))
         site, = [n for n, kind in self.rows("generated_nodes") if kind == "Declaration"]
         self.assertEqual(dict(self.rows("func_prototypes"))[site], "inherited")
+        signature = dict(self.rows("func_decl_types"))[site]
+        self.assertEqual(dict(self.rows("types"))[signature], "int (const char *, ...)")
 
     def test_library_declaration_without_call(self):
         self.source.write_text("int (*p)(const char *, ...) = printf;\n")

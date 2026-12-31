@@ -23,6 +23,7 @@
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <cstdint>
@@ -31,6 +32,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace clang;
@@ -51,12 +53,16 @@ public:
   // to match each attribute to the function that declares it.
   class DeclarationIndex : public DynamicRecursiveASTVisitor {
     SourceManager &sm;
+    const PPTracer &tracer;
 
   public:
-    explicit DeclarationIndex(SourceManager &sm) : sm(sm) {}
+    DeclarationIndex(SourceManager &sm, const PPTracer &tracer) : sm(sm), tracer(tracer) {}
     std::unordered_map<const TagDecl *, const char *> scopes;
     std::unordered_set<const TagDecl *> declarations;
     llvm::DenseMap<const TagDecl *, const FunctionDecl *> tag_functions;
+    llvm::DenseSet<const TagDecl *> prototype_tags;
+    llvm::DenseMap<const TagDecl *, const NamedDecl *> tag_declarators;
+    llvm::DenseMap<const TagDecl *, SourceLocation> tag_blocks;
 
     std::vector<const NamedDecl *> symbols;
 
@@ -76,11 +82,28 @@ public:
     llvm::DenseMap<const FunctionDecl *, SourceLocation> preceding;
 
     bool TraverseDecl(Decl *decl) override {
-      if (!decl || !in_project(decl->getLocation(), sm))
+      if (!decl)
         return true;
-      if (auto *tag = dyn_cast<TagDecl>(decl))
-        declarations.insert(tag);
-      if (decl->getLocation().isValid() && !decl->isImplicit() && !decl->isInvalidDecl()) {
+      // An external C header can declare two callbacks that each introduce
+      // a different `struct S`. Index their parameter scopes so a project
+      // declaration that uses a callback gets the correct type ID.
+      bool project = !external && in_project(decl->getLocation(), sm);
+      if (!project && decl->getLangOpts().CPlusPlus) {
+        index_external_cpp(decl);
+        return true;
+      }
+      if (auto *tag = dyn_cast<TagDecl>(decl)) {
+        // A tag can occur without a declarator. Keep its entry so
+        // repeated definitions can still get separate type IDs.
+        if (!tag->getLangOpts().CPlusPlus && !tag->isImplicit())
+          tag_declarators.try_emplace(tag->getCanonicalDecl(), nullptr);
+        if (project) {
+          declarations.insert(tag);
+          if (block.isValid())
+            tag_blocks[tag] = block;
+        }
+      }
+      if (project && decl->getLocation().isValid() && !decl->isImplicit() && !decl->isInvalidDecl()) {
         if (auto *item = dyn_cast<DeclaratorDecl>(decl); item && !isa<ParmVarDecl>(item))
           if (item->getBeginLoc().isValid()) {
             auto &group = groups[item->getBeginLoc()];
@@ -99,6 +122,9 @@ public:
       }
       auto *previous_function = parameter_function;
       auto *previous = owner;
+      auto *previous_declarator = declarator;
+      if (isa<TypedefNameDecl, DeclaratorDecl>(decl) && !isa<ParmVarDecl>(decl))
+        declarator = cast<NamedDecl>(decl);
       if (isa<TypedefNameDecl>(decl))
         owner = "Typedef";
       else if (auto *param = dyn_cast<ParmVarDecl>(decl)) {
@@ -111,9 +137,28 @@ public:
           parameter_function = fn;
       } else if (isa<TagDecl>(decl))
         owner = nullptr;
+      bool was_external = external;
+      external = !project;
       bool ok = DynamicRecursiveASTVisitor::TraverseDecl(decl);
+      external = was_external;
+      declarator = previous_declarator;
       owner = previous;
       parameter_function = previous_function;
+      return ok;
+    }
+
+    // Skip external function bodies. Keep expressions in declarations.
+    // For example, `typedef __typeof__((int (*)(struct S *))0) A;` can
+    // introduce `struct S` in the parameter list inside the cast.
+    // Two blocks in a function can include the same header. Save the
+    // opening brace to distinguish the local tags in those blocks.
+    bool TraverseCompoundStmt(CompoundStmt *stmt) override {
+      if (external)
+        return true;
+      auto previous = block;
+      block = stmt->getLBracLoc();
+      bool ok = DynamicRecursiveASTVisitor::TraverseCompoundStmt(stmt);
+      block = previous;
       return ok;
     }
 
@@ -122,27 +167,146 @@ public:
       // in `typedef int A[sizeof(struct T { int n; })];` defines `struct T`.
       // The recursive visit reaches `T` while the owner is still the alias.
       // This gives `T` the scope `"Typedef"` in `type_decl_scopes`.
-      if (owner)
-        if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned()) {
-          scopes[tag.getDecl()] = owner;
-          // A callback parameter can declare a tag. For example, in
-          // `void f(void (*cb)(struct S *));`, Clang can put the declaration
-          // of `S` at file scope in the AST. Save the link to `f` while
-          // visiting its parameter list. A use of an existing tag does
-          // not change the function that declared the tag.
-          if (parameter_function)
-            tag_functions[tag.getDecl()] = parameter_function;
-        }
+      auto tag = loc.getAs<TagTypeLoc>();
+      if (!tag || !tag.getTypePtr()->isTagOwned())
+        return true;
+      auto *decl = tag.getDecl();
+      bool parameter = owner && StringRef(owner) == "Prototype" && !decl->getLangOpts().CPlusPlus;
+      auto *canonical = decl->getCanonicalDecl();
+      if (parameter)
+        prototype_tags.insert(canonical);
+      if (block.isValid())
+        tag_blocks[decl] = block;
+      if (owner && !external) {
+        scopes[decl] = owner;
+        // A callback parameter can declare a tag. For example, in
+        // `void f(void (*cb)(struct S *));`, Clang can put the declaration
+        // of `S` at file scope in the AST. Save the link to `f` while
+        // visiting its parameter list. A use of an existing tag does
+        // not change the function that declared the tag.
+        if (parameter_function)
+          tag_functions[decl] = parameter_function;
+      }
+
+      // In `struct { int n; } f(void), g(void);`, both functions return
+      // the same unnamed record. If one name is inside an extra
+      // `#ifdef`, prefer the other name so both builds share the type.
+      // If the names are in separate branches, keep the first active
+      // name to distinguish two inclusions of the header.
+      // The same rule applies to `typeof(void (*)(struct S *)) a, b;`,
+      // where both variables share the callback type.
+      // An unnamed record can have a `typedef` name for linkage. Check
+      // all its aliases so nested tags can use the same rule.
+      if (parameter || (!decl->isImplicit() && !decl->getDeclName()))
+        index_declarator(canonical, declarator);
       return true;
     }
 
   private:
+    // Match unnamed types in external C headers across C and C++ builds.
+    // In `typedef struct { int n; } *P;`, both builds need `P` to identify
+    // the record. Check only written types and fields. Skip templates,
+    // initializers and function bodies.
+    void index_external_cpp(Decl *decl) {
+      if (decl->isImplicit() || decl->isInvalidDecl() || decl->isTemplated())
+        return;
+      if (auto *linkage = dyn_cast<LinkageSpecDecl>(decl)) {
+        if (linkage->getLanguage() == LinkageSpecLanguageIDs::C)
+          for (auto *item : linkage->decls())
+            index_external_cpp(item);
+        return;
+      }
+      if (auto *record = dyn_cast<RecordDecl>(decl)) {
+        if (record->isThisDeclarationADefinition() && (record->isStruct() || record->isUnion()) &&
+            !isa<ClassTemplateSpecializationDecl>(record))
+          for (auto *item : record->decls())
+            if (isa<FieldDecl, RecordDecl>(item))
+              index_external_cpp(item);
+        return;
+      }
+      TypeSourceInfo *info = nullptr;
+      if (auto *alias = dyn_cast<TypedefDecl>(decl))
+        info = alias->getTypeSourceInfo();
+      else if (isa<FieldDecl, VarDecl>(decl) && !isa<VarTemplateSpecializationDecl>(decl))
+        info = cast<DeclaratorDecl>(decl)->getTypeSourceInfo();
+      if (info)
+        for (auto loc = info->getTypeLoc(); loc; loc = loc.getNextTypeLoc())
+          if (auto tag = loc.getAs<TagTypeLoc>();
+              tag && tag.getTypePtr()->isTagOwned() && !tag.getDecl()->getDeclName() && !tag.getDecl()->isImplicit())
+            index_declarator(tag.getDecl()->getCanonicalDecl(), cast<NamedDecl>(decl));
+    }
+
+    // Keep a single name for all uses of a tag, including those in
+    // another declarator of the same declaration.
+    void index_declarator(const TagDecl *tag, const NamedDecl *name) {
+      auto &first = tag_declarators[tag];
+      if (name && name->getIdentifier() && name->getLocation().isValid() &&
+          (!first || prefer_declarator(tag->getLocation(), name->getLocation(), first->getLocation())))
+        first = name;
+    }
+
+    using RegionRank = std::pair<size_t, size_t>;
+
+    // Rank each name against the tag so the choice stays consistent
+    // for groups of three or more names. Prefer fewer conditions on
+    // the name alone. For example, two names can share a header guard
+    // while only one has an extra `#ifdef`. If the counts match, prefer
+    // the name that shares more of the tag's enclosing conditions.
+    RegionRank region_rank(SourceLocation tag, SourceLocation name) const {
+      auto conditions = [&](SourceLocation loc) {
+        llvm::SmallVector<SourceLocation, 4> path;
+        for (auto r = tracer.conditional_region(loc); r.isValid(); r = tracer.conditional_region(r))
+          path.push_back(r);
+        return path;
+      };
+      auto tag_path = conditions(tag);
+      auto name_path = conditions(name);
+      while (!tag_path.empty() && !name_path.empty() && tag_path.back() == name_path.back()) {
+        tag_path.pop_back();
+        name_path.pop_back();
+      }
+      return {name_path.size(), tag_path.size()};
+    }
+
+    // Find a name that stays with the tag when a macro supplies an
+    // optional declarator. In `struct { int n; } FIRST second(void);`,
+    // `FIRST` can expand to `first(void),` or to no tokens. Prefer
+    // `second`. If both names come from macros, check the conditions
+    // around their definitions too. Use source order to break ties.
+    bool prefer_declarator(SourceLocation tag, SourceLocation candidate, SourceLocation current) const {
+      auto candidate_rank = region_rank(tag, candidate);
+      auto current_rank = region_rank(tag, current);
+      if (candidate_rank != current_rank)
+        return candidate_rank < current_rank;
+      if (candidate.isMacroID() != current.isMacroID())
+        return candidate.isFileID();
+      auto left = candidate;
+      auto right = current;
+      auto spelling = sm.getSpellingLoc(tag);
+      while (left.isMacroID() || right.isMacroID()) {
+        // A shorter expansion has no extra conditions at the remaining
+        // levels. Compare from the innermost expansion outwards.
+        candidate_rank = left.isMacroID() ? region_rank(spelling, sm.getSpellingLoc(left)) : RegionRank{};
+        current_rank = right.isMacroID() ? region_rank(spelling, sm.getSpellingLoc(right)) : RegionRank{};
+        if (candidate_rank != current_rank)
+          return candidate_rank < current_rank;
+        left = sm.getImmediateMacroCallerLoc(left);
+        right = sm.getImmediateMacroCallerLoc(right);
+      }
+      return sm.isBeforeInTranslationUnit(candidate, current);
+    }
+
+    bool external = false;
+    SourceLocation block;
+    const NamedDecl *declarator = nullptr;
     const char *owner = nullptr;
     const FunctionDecl *parameter_function = nullptr;
   };
 
   void extract(TranslationUnitDecl *unit) {
     decl_index.TraverseDecl(unit);
+    if (!ctx.getLangOpts().CPlusPlus)
+      find_repeated_tags();
     // Record linker names for C before `reuse_decl` can skip a shared
     // header. Linux and Darwin can use the same header but give a
     // function different linker names. This pass records `linker_symbols`
@@ -439,6 +603,8 @@ public:
     emit_function(function, fn);
     auto site = node_id(fn);
     writer.row(Rel::func_decls, site, function, 0);
+    if (auto signature = emit_type(fn->getType()))
+      writer.row(Rel::func_decl_types, site, signature);
     writer.row(Rel::generated_nodes, site, "Declaration");
     auto result = fn->getReturnType();
     writer.row(Rel::func_decl_returns, site, emit_type(result), return_spelling(result));
@@ -697,6 +863,10 @@ public:
     // Use `func_id` to find all declarations of the same function.
     uint32_t decl_id = node_id(fd);
     writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    // In C17, `int f(); int f(int n);` gives one function two types.
+    // Use the type that Clang resolved at each declaration.
+    if (auto signature = emit_type(fd->getType()))
+      writer.row(Rel::func_decl_types, decl_id, signature);
     emit_decl_name(decl_id, fd);
     // Use the return type from each declaration. For example, after
     // `int (*f(void))[4];`, the function type for `int (*f(void))[];`
@@ -3170,6 +3340,106 @@ private:
   // callback signatures.
   enum class TypeUse { Fact, Field, FieldPointee };
 
+  // Find different C tags that still have the same key. For example,
+  // a header with `_Static_assert(sizeof(struct { int n; }) > 0, "");`
+  // declares an unnamed record each time a file includes the header.
+  // Mark both records before either can receive a type ID.
+  void find_repeated_tags() {
+    std::unordered_map<std::string, const TagDecl *> seen;
+    for (const auto &entry : decl_index.tag_declarators) {
+      auto *tag = entry.first;
+      auto key = tag_position(tag);
+      if (key.empty())
+        continue;
+      auto [it, inserted] = seen.try_emplace(std::move(key), tag);
+      if (!inserted) {
+        repeated_tags.insert(it->second);
+        repeated_tags.insert(tag);
+      }
+    }
+  }
+
+  // Trace the tag and its `#include` directives to the enclosing file.
+  // Use physical offsets because `#line` can give two tokens the same
+  // line and column. An invalid `stop` selects the entire include path.
+  std::string tag_source_path(SourceLocation loc, FileID stop = {}) const {
+    auto &sm = ctx.getSourceManager();
+    std::string key;
+    while (loc.isValid()) {
+      auto [file, offset] = sm.getDecomposedExpansionLoc(loc);
+      if (file.isInvalid())
+        break;
+      auto path = absolute_name(sm.getBufferName(sm.getExpansionLoc(loc)));
+      key += ":source(" + path + "@" + std::to_string(offset) + macro_position(loc) + ")";
+      if (file == stop)
+        break;
+      loc = sm.getIncludeLoc(file);
+    }
+    return key;
+  }
+
+  // Distinguish tags that can share a type USR. For example, in
+  // `int a(void (*)(struct S *));` and
+  // `int b(void (*)(struct S *));`, each callback declares its own
+  // `struct S` if no earlier declaration is visible. Clang can put both
+  // tags at file scope in the AST. Check the parameter list that declares
+  // the tag or an enclosing record.
+  std::string tag_position(const TagDecl *tag) const {
+    // A macro can define two unnamed records at the same expansion
+    // position. Without a tag or a `typedef` name, the type USR can be
+    // the same for both. Apply the same rule to a header in C and C++.
+    bool local = tag->getDeclContext()->isFunctionOrMethod() || (!tag->isImplicit() && !tag->hasNameForLinkage());
+    // In `struct { struct I { int n; } x; } v;` at file scope in C,
+    // `struct I` must match a prior file declaration. The unnamed
+    // parent alone gives `I` no local scope. Check for a prototype
+    // that declares a parent, including a forward declaration.
+    for (auto *parent = tag; parent && !local; parent = dyn_cast<TagDecl>(parent->getLexicalDeclContext()))
+      local = decl_index.prototype_tags.contains(parent->getCanonicalDecl());
+    if (!local)
+      return {};
+    auto loc = tag->getLocation();
+    std::string key = ":local(" + source_site(loc) + macro_position(loc) + ")";
+    // A header can declare `int NAME(struct { int n; } *);` twice under
+    // different definitions of `NAME`. Use the expanded name so a command
+    // that reads only one declaration keeps the same type ID for it.
+    //
+    // A header can also define a callback field named `cb` in both
+    // `struct A` and `struct B`. Follow all enclosing records to find
+    // the names even if the inner records have no names.
+    // In `typedef struct { int (*cb)(struct S *); } A, B;`, Clang can
+    // use `A` for linkage. If an `#ifdef` surrounds only `A,`, use the
+    // indexed name `B` in both builds for `struct S`. The index also
+    // supplies variable names after Clang visits the record.
+    for (auto *parent = tag; parent; parent = dyn_cast<TagDecl>(parent->getLexicalDeclContext())) {
+      auto *first = decl_index.tag_declarators.lookup(parent->getCanonicalDecl());
+      if (parent != tag) {
+        auto pos = parent->getLocation();
+        auto *alias = first ? nullptr : parent->getTypedefNameForAnonDecl();
+        std::string name = alias ? alias->getNameAsString() : parent->getNameAsString();
+        key += ":record(" + name + "@" + source_site(pos) + macro_position(pos) + ")";
+      }
+      if (first)
+        key += ":declarator(" + first->getNameAsString() + ")";
+    }
+    if (auto block = decl_index.tag_blocks.lookup(tag); block.isValid()) {
+      key += ":block(" + source_site(block) + macro_position(block) + ")";
+      if (auto *fn = type_function(tag)) {
+        auto pos = fn->getLocation();
+        key += ":function(" + fn->getNameAsString() + "@" + source_site(pos) + macro_position(pos) + ")";
+        // A header can start a new scope, for example in a `for` loop.
+        // Trace each inclusion up to the function to separate its local
+        // tags. Files that include the whole function still share its IDs.
+        auto &sm = ctx.getSourceManager();
+        auto function_file = sm.getFileID(sm.getExpansionLoc(pos));
+        if (sm.getFileID(sm.getExpansionLoc(loc)) != function_file)
+          key += tag_source_path(loc, function_file);
+      }
+    }
+    if (repeated_tags.contains(tag))
+      key += tag_source_path(loc);
+    return key;
+  }
+
   // Include C type information that Clang can omit from a type USR.
   // Preserve the differences through pointers, arrays and function types.
   // For example, an array of callbacks must distinguish `int (*)()` from
@@ -3299,11 +3569,10 @@ private:
     // Use `#define BLOCK { struct Tmp; struct Tmp { int n; }; }` and
     // `#define BOTH BLOCK BLOCK`. In `void f(void) { BOTH }` use the first
     // declaration in each block. Each forward declaration then shares
-    // an ID with its own definition.
-    if (auto *tag = type->getAsTagDecl(); tag && tag->getDeclContext()->isFunctionOrMethod()) {
-      auto loc = tag->getCanonicalDecl()->getLocation();
-      suffix += ":local(" + source_site(loc) + macro_position(loc) + ")";
-    }
+    // an ID with its own definition. The macro path also separates
+    // two unnamed records in one expansion, even with identical fields.
+    if (auto *tag = type->getAsTagDecl())
+      suffix += tag_position(tag->getCanonicalDecl());
     if (type.hasAddressSpace())
       suffix += ":as" + std::to_string(static_cast<unsigned>(type.getAddressSpace()));
     return suffix;
@@ -3528,6 +3797,8 @@ private:
         if (ret_id)
           writer.row(Rel::func_ret_types, id, ret_id);
         if (auto fpt = dyn_cast<FunctionProtoType>(ft)) {
+          if (fpt->isVariadic())
+            writer.row(Rel::func_variadic_types, id);
           unsigned i = 0;
           for (QualType param : fpt->getParamTypes()) {
             auto param_id = emit_type(param);
@@ -3877,6 +4148,10 @@ private:
         // `struct S { int n; } NAME;` with `-DNAME=` and with `-DNAME=x`.
         // Only the first build gives a standalone tag.
         sites.AddBoolean(standalone_tag(tag));
+        // A macro can define two identical records at the same invocation.
+        // Keep both declarations when the records have different type IDs.
+        if (auto position = visitor.tag_position(tag->getCanonicalDecl()); !position.empty())
+          sites.AddString(position);
         // With `-fpack-struct=1`, the only field in `struct S { int n; };`
         // still starts at byte zero. The alignment of `S` can change even
         // when all field positions stay the same.
@@ -4165,7 +4440,8 @@ private:
   ASTContext &ctx;
   PPTracer &tracer;
   FactWriter &writer;
-  DeclarationIndex decl_index{ctx.getSourceManager()};
+  DeclarationIndex decl_index{ctx.getSourceManager(), tracer};
+  llvm::DenseSet<const TagDecl *> repeated_tags;
   const FunctionDecl *current_function = nullptr;
   const LambdaExpr *pending_lambda = nullptr;
   struct NameScope {

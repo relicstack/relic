@@ -289,6 +289,28 @@ compilation_nodes(unit, node) :-
 .decl func_decls(decl_id:Id, func_id:Id, is_definition:number)
 .input func_decls
 
+// `func_decl_types(decl_id, type_id)`: the complete function type that
+// Clang resolves at a declaration or definition. In C17, a later prototype
+// can specify the parameters of a function that already has a declaration.
+//   e.g. `int f(); int f(int n);` -> `(d1, <int ()>)`
+//                                    `(d2, <int (int)>)`
+//   Both declarations have the same function ID. Only the second type
+//   specifies a parameter. A later `int f();` in the same scope inherits
+//   that prototype. For `void g(int a[4]);`, C adjusts the array parameter
+//   to a pointer. The function type is `void (int *)`. Use `param_decl_types`
+//   for the array type before that adjustment.
+//   For an implicit declaration, Clang supplies the function type.
+// joins:
+//   `decl_id` : join `func_decls(decl_id, func_id, _)` for the function,
+//               `func_decl_returns(decl_id, _, spelling)` for the written
+//               return type or `get_location(decl_id, ...)` for the declaration
+//   `type_id` : join `types(type_id, name)` for the canonical type name,
+//               `func_ret_types(type_id, result)` for the return type,
+//               `func_param_types(type_id, index, arg)` for each parameter type
+//               or `func_variadic_types(type_id)` for a variadic function
+.decl func_decl_types(decl_id:Id, type_id:Id)
+.input func_decl_types
+
 // `func_decl_returns(decl_id, type_id, spelling)`: the return type at one
 // declaration. A function can use different type names.
 //   e.g. `typedef int Count; Count f(void); int f(void) { return 1; }` -> `(d1, <int>, "Count")`
@@ -1520,16 +1542,35 @@ compilation_nodes(unit, node) :-
 // type. The first parameter has index `0`.
 //   e.g. `int (*p)(char *, int);` -> `(<function type>, 0, <char *>)`
 //                                    `(<function type>, 1, <int>)`
-//   Only a prototype with parameters has rows. In C17, `int f();` leaves
-//   the parameters unspecified. The prototype `int f(void);` has no
-//   parameters. Both give no rows. Use `func_prototypes` to distinguish
-//   them. In C23 and C++, `int f();` also specifies no parameters.
+//   In C17, an initial `int f();` leaves the parameters unspecified.
+//   The prototype `int f(void);` has no parameters. Both give no rows.
+//   Use `func_prototypes` to distinguish them. In C23 and C++, `int f();`
+//   also specifies no parameters.
+//   An old-style C17 definition can supply parameter types without a
+//   prototype. In `int h(x) char x; { return x; }`, Clang promotes
+//   `char` to `int` in the function type. Parameter `0` has type `int`
+//   in `func_param_types` and type `char` in `param_decl_types`.
 // joins:
 //   `type_id`     : join `types(type_id, name)` for the function type's spelling
 //   `arg_type_id` : join `types(arg_type_id, arg_name)` for the spelling of
 //                   the parameter type
 .decl func_param_types(type_id:Id, index:number, arg_type_id:Id)
 .input func_param_types
+
+// `func_variadic_types(type_id)`: a function type that accepts additional
+// arguments after the fixed parameters. Use the type ID when two commands
+// give the same function different parameter lists.
+//   e.g. `int report(int code, ...);` -> `(<int (int, ...)>)`
+//   Only `code` has a row in `func_param_types`. The ellipsis belongs to
+//   the function type. In `void use(int (*cb)(int, ...));`, only the type
+//   of the function that `cb` points to is variadic.
+// joins:
+//   `type_id` : join `types(type_id, name)` for the canonical type name,
+//               `func_decl_types(decl_id, type_id)` for a declaration or
+//               `derived_types(pointer, "Pointer", type_id)` for a pointer
+//               to the function type
+.decl func_variadic_types(type_id:Id)
+.input func_variadic_types
 
 // `user_type_sizes(type_id, byte_size, alignment)`: the size and alignment
 // of a complete structure, union, class or enum, in bytes. Assume a target
