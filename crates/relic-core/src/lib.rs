@@ -6,7 +6,7 @@ pub use config::{Config, Language};
 
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
@@ -325,20 +325,31 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Prepare a temporary directory and run `query` with Souffle.
-/// Return the query results from CSV or JSON files.
-///
-/// Do not change the database. Put these facts in a temporary directory:
-///   1. Add the extracted database facts.
-///   2. Add policy facts from `cfg.data_dir` if their file names do not occur in the database.
-///   3. Replace facts with the user's `--input` values when the names match.
-///
-/// Remove the temporary directory when this function returns.
+/// Run `query` with literal inputs so the query server treats each value as data.
 pub fn run_query(
     cfg: &Config,
     query: &Path,
     db: &Path,
     inputs: &[(String, String)],
+) -> Result<QueryOutput> {
+    run_query_with_files(cfg, query, db, inputs, &[])
+}
+
+/// Prepare a temporary directory and run `query` with Souffle.
+/// Return the query results from CSV or JSON files.
+///
+/// Keep the database unchanged. For each relation, use the first available source.
+///   1. Combine the user's `--input` values and `--input-file` rows.
+///   2. Link the extracted database facts for the remaining relations.
+///   3. Link policy facts from `cfg.data_dir` for relations that still have no file.
+///
+/// Remove the temporary directory when this function returns.
+pub fn run_query_with_files(
+    cfg: &Config,
+    query: &Path,
+    db: &Path,
+    inputs: &[(String, String)],
+    input_files: &[(String, String)],
 ) -> Result<QueryOutput> {
     // Schema 8 stores constants as JSON. Older databases contain
     // tab-separated values and cannot recover the original line breaks.
@@ -353,11 +364,11 @@ pub fn run_query(
     let run = tempfile::tempdir()?;
     let run_dir = run.path();
 
+    write_inputs(inputs, input_files, run_dir)?;
     symlink_facts(db, run_dir)?;
     if let Some(data) = &cfg.data_dir {
         symlink_facts(data, run_dir)?;
     }
-    write_inputs(inputs, run_dir)?;
 
     let out = tempfile::tempdir()?;
     let mut cmd = Command::new(&cfg.souffle);
@@ -398,19 +409,52 @@ fn symlink_facts(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-// Write user inputs to `<relation>.facts`. Write one row for each value.
-// Combine repeated --input values for the same relation.
-// Replace an existing file for that relation.
-fn write_inputs(inputs: &[(String, String)], dst: &Path) -> Result<()> {
-    let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (key, val) in inputs {
-        grouped.entry(key).or_default().push(val);
+// Keep each `<relation>.facts` file inside the temporary directory.
+fn check_input_relation(relation: &str) -> Result<()> {
+    if Path::new(relation).file_name() != Some(relation.as_ref()) {
+        bail!("expected a nonempty relation name without a path, got `{relation}`");
     }
-    for (relation, values) in grouped {
+    Ok(())
+}
+
+// Combine repeated `--input` and `--input-file` arguments for the same relation
+// in one temporary `<relation>.facts` file. Write one row for each value or input line.
+fn write_inputs(
+    inputs: &[(String, String)],
+    input_files: &[(String, String)],
+    dst: &Path,
+) -> Result<()> {
+    #[derive(Default)]
+    struct Sources<'a> {
+        values: Vec<&'a str>,
+        paths: Vec<&'a str>,
+    }
+
+    let mut grouped: BTreeMap<&str, Sources> = BTreeMap::new();
+    for (relation, value) in inputs {
+        check_input_relation(relation).context("invalid --input relation")?;
+        grouped.entry(relation).or_default().values.push(value);
+    }
+    for (relation, path) in input_files {
+        check_input_relation(relation)
+            .with_context(|| format!("invalid --input-file {relation}={path}"))?;
+        grouped.entry(relation).or_default().paths.push(path);
+    }
+    for (relation, sources) in grouped {
+        // Even an empty input file must replace the default facts for this run.
         let file = dst.join(format!("{relation}.facts"));
-        let _ = std::fs::remove_file(&file); // Remove the existing link, if there is one.
-        let body: String = values.iter().map(|v| format!("{v}\n")).collect();
-        std::fs::write(&file, body)?;
+        let mut out = BufWriter::new(std::fs::File::create_new(file)?);
+        for value in sources.values {
+            writeln!(out, "{value}")?;
+        }
+        for path in sources.paths {
+            let context = || format!("reading --input-file {relation}={path}");
+            let input = std::fs::File::open(path).with_context(context)?;
+            for line in BufReader::new(input).lines() {
+                writeln!(out, "{}", line.with_context(context)?)?;
+            }
+        }
+        out.flush()?;
     }
     Ok(())
 }
@@ -1099,17 +1143,87 @@ mod tests {
     #[test]
     fn write_inputs_groups_and_overrides() {
         let dir = tempfile::tempdir().unwrap();
-        // The --input value must replace this default value.
-        std::fs::write(dir.path().join("target_name.facts"), "stale\n").unwrap();
+        let db = tempfile::tempdir().unwrap();
+        // The `--input` values must replace this default for one run.
+        let default = db.path().join("target_name.facts");
+        std::fs::write(&default, "stale\n").unwrap();
 
         let inputs = vec![
             ("target_name".to_string(), "run".to_string()),
             ("target_name".to_string(), "get_input".to_string()),
         ];
-        write_inputs(&inputs, dir.path()).unwrap();
+        write_inputs(&inputs, &[], dir.path()).unwrap();
+        symlink_facts(db.path(), dir.path()).unwrap();
 
         let body = std::fs::read_to_string(dir.path().join("target_name.facts")).unwrap();
         assert_eq!(body, "run\nget_input\n");
+        assert_eq!(std::fs::read_to_string(default).unwrap(), "stale\n");
+    }
+
+    #[test]
+    fn write_inputs_combines_file_rows_and_literal_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first list.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, " one \t1\r\n\r\ntwo").unwrap();
+        std::fs::write(&second, "three\n").unwrap();
+        let path = first.to_str().unwrap();
+        let inputs = [("names".into(), path.into())];
+        let files = [
+            ("names".into(), path.into()),
+            ("names".into(), second.to_str().unwrap().into()),
+        ];
+        write_inputs(&inputs, &files, dir.path()).unwrap();
+
+        let body = std::fs::read_to_string(dir.path().join("names.facts")).unwrap();
+        assert_eq!(body, format!("{path}\n one \t1\n\ntwo\nthree\n"));
+    }
+
+    #[test]
+    fn empty_input_file_overrides_defaults_for_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let default = data.path().join("names.facts");
+        std::fs::write(&default, "original\n").unwrap();
+        let empty = dir.path().join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        let files = [("names".into(), empty.to_str().unwrap().into())];
+        write_inputs(&[], &files, dir.path()).unwrap();
+        symlink_facts(data.path(), dir.path()).unwrap();
+
+        assert_eq!(std::fs::read(dir.path().join("names.facts")).unwrap(), b"");
+        assert_eq!(std::fs::read_to_string(default).unwrap(), "original\n");
+    }
+
+    #[test]
+    fn write_inputs_reports_missing_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.txt");
+        let files = [("names".into(), path.to_str().unwrap().into())];
+        let check_error = || {
+            let run = tempfile::tempdir().unwrap();
+            let err = write_inputs(&[], &files, run.path()).unwrap_err();
+            assert!(err
+                .to_string()
+                .contains(&format!("--input-file names={}", path.display())));
+        };
+        check_error();
+        std::fs::write(&path, [0xff]).unwrap();
+        check_error();
+    }
+
+    #[test]
+    fn write_inputs_rejects_empty_names_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("names.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        for name in ["", ".", "..", "./names", "names/", "sub/names"] {
+            let inputs = [(name.into(), path.to_str().unwrap().into())];
+            let literal = write_inputs(&inputs, &[], dir.path()).unwrap_err();
+            let file = write_inputs(&[], &inputs, dir.path()).unwrap_err();
+            assert!(literal.to_string().contains("invalid --input relation"));
+            assert!(file.to_string().contains("invalid --input-file"));
+        }
     }
 
     #[test]

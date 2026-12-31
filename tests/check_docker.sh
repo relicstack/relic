@@ -172,6 +172,9 @@ cat > 'local query.dl' <<'DL'
 result(name) :- local_allocator(name).
 DL
 relic --query-library "$library" query 'local query.dl' --db example-db --format json > local.json
+printf 'first\nsecond\n' > 'allocator names.txt'
+relic --query-library "$library" query 'local query.dl' --db example-db \
+    --input-file 'alloc_func=allocator names.txt' --format json > allocators.json
 relic --query-library="../${library##*/}" query 'local query.dl' --db example-db --format json > relative.json
 
 # The next run must use the bundled library again.
@@ -223,6 +226,7 @@ callers = results("callers.json")
 assert all(r["file"] == source and r["beg_line"] == r["end_line"] for r in callers), callers
 assert sorted((r["caller"], r["beg_line"], r["beg_col"]) for r in callers) == expected, callers
 assert results("local.json") == results("relative.json") == [{"name": "my_malloc"}]
+assert sorted(row["name"] for row in results("allocators.json")) == ["first", "second"]
 for name in ("who.json", "build-db.json", "commands-db.json"):
     assert positions(name) == expected, (name, positions(name))
 assert positions("repeated.json") == sorted([*expected, ("retry", 6, 12)]), positions("repeated.json")
