@@ -136,6 +136,50 @@ The compiler can also supply a length at the end of a C source file.
 If the file contains only `int values[];`, the declared type is `int[]`
 and the resolved type is `int[1]`.
 
+## Find the function type at each declaration
+
+In C17, a declaration can leave the parameters unspecified. A later
+prototype can give their types. These three declarations refer to the
+same function.
+
+```c
+int f();
+int f(int n);
+int f();
+```
+
+Join `func_decl_types` on the declaration ID to find the complete type
+that Clang resolved on each line. Use `func_prototypes` to see whether
+each declaration has a written prototype, an inherited prototype or none.
+
+```datalog
+#include "schema/cpp.dl"
+
+.decl result(line:number, signature:symbol, prototype:symbol)
+.output result
+result(line, signature, prototype) :-
+    func_decls(d, f, _), functions(f, "f", _, _),
+    locations(d, _, line, _, _, _), func_prototypes(d, prototype),
+    func_decl_types(d, t), types(t, signature).
+```
+
+| Line | Signature | Prototype |
+|---|---|---|
+| 1 | `int ()` | `none` |
+| 2 | `int (int)` | `written` |
+| 3 | `int (int)` | `inherited` |
+
+Line 3 inherits the prototype from line 2. Both declarations have the
+same type ID. Join `func_ret_types(t, result)` on that ID for the return
+type. Join `func_param_types(t, 0, arg)` for the first parameter type.
+Line 1 has no parameter type to join.
+
+For `int report(int code, ...);`, `func_param_types` gives one fixed
+parameter. Join `func_decl_types(d, t)` to `func_variadic_types(t)` to
+find the declarations that accept additional arguments. The join uses
+the type ID because different compiler options can change the parameter
+list of the same function.
+
 ## Compare a prototype with its definition
 
 A prototype can use different type names and parameter names than the

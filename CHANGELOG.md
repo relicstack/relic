@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Schema 29 links each [function declaration](docs/writing-a-query.md#find-the-function-type-at-each-declaration)
+  to its complete type in `func_decl_types`. Use `func_variadic_types` to
+  find function and callback types that accept additional arguments.
+  Rebuild existing databases with `relic create-db`.
 - Schema 28 links inferred variable types to their placeholders. It records
   implicit function declarations, block literals and scalable vector shapes.
   Calls and returns inside a block now belong to that block. Rebuild existing
