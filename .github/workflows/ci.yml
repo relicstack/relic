@@ -100,7 +100,7 @@ jobs:
           echo "Dir::Cache::archives \"$RUNNER_TEMP/relic-debs\";" | sudo tee /etc/apt/apt.conf.d/99relic-cache
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake git curl ca-certificates gnupg bear ccache
+            build-essential cmake git curl ca-certificates gnupg bear=3.0.18-1 ccache
 
       - name: Install LLVM/Clang 22
         run: |

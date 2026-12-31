@@ -6,7 +6,19 @@
   On systems with SELinux, the host policy must allow Docker to read
   the project directory and write the database.
 - **C++.** Support for classes, templates and virtual dispatch is incomplete.
-- **Build coverage.** Build tracing misses files that were already up to date.
+- **Build coverage.** Start with a clean build. Run every build through
+  `relic create-db --build`. A trace can miss a target that you built
+  outside Relic. Relic cannot check the contents of objects that the
+  build moves or deletes. It cannot detect a change of compiler flags
+  outside Relic if the object keeps the same contents and modification
+  time. A trace can also keep a command for a source file that the
+  build no longer uses. Run a [full build with `--rebuild`](writing-a-query.md#update-a-database)
+  after removing a target. Bear can omit one of two commands that
+  compile the same source in different directories. A path such as
+  `link/../src/a.c` can also refer to the wrong file if a tool removes
+  `link/..` before it follows the symbolic link. Check that the recorded
+  paths and commands match the build. Use `--compile-commands` with
+  a complete compilation database if commands are missing.
   Queries that join only on shared function or variable IDs can combine
   results from [different compilations](writing-a-query.md#compare-compilations).
 - **Preprocessing.** Macro expansions can share locations or lose

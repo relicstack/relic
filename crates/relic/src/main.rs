@@ -32,7 +32,8 @@ enum Command {
         /// Use a compile_commands.json file or its directory. Do not use with --build.
         #[arg(long)]
         compile_commands: Option<PathBuf>,
-        /// Use Bear to record this build command. Do not use with --compile-commands.
+        /// Use Bear to record this build command. Run every build through Relic.
+        /// Do not use with `--compile-commands`.
         #[arg(long)]
         build: Option<String>,
         /// Extract declarations only from this directory. You must give this option.
@@ -41,6 +42,10 @@ enum Command {
         /// Keep partial source facts from failed compilations. Relic always keeps commands and diagnostics.
         #[arg(long)]
         allow_partial: bool,
+        /// Extract all commands again. With `--build`, clean the build first.
+        /// Only commands from the new build supply facts.
+        #[arg(long)]
+        rebuild: bool,
     },
     /// Run a query on a database.
     Query {
@@ -107,6 +112,7 @@ fn main() -> anyhow::Result<()> {
             build,
             project_root,
             allow_partial,
+            rebuild,
         } => relic_core::create_db(
             &cfg,
             &relic_core::CreateDbOpts {
@@ -118,6 +124,7 @@ fn main() -> anyhow::Result<()> {
                 build: build.as_deref(),
                 project_root: Some(&project_root),
                 allow_partial,
+                rebuild,
             },
         )?,
         Command::Query {
@@ -160,6 +167,25 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuild_requests_fresh_extraction() {
+        let cli = Cli::try_parse_from([
+            "relic",
+            "create-db",
+            "--rebuild",
+            "--project-root",
+            ".",
+            "--lang",
+            "cpp",
+            "--build",
+            "make -B",
+            "-o",
+            "db",
+        ])
+        .unwrap();
+        assert!(matches!(cli.cmd, Command::CreateDb { rebuild: true, .. }));
+    }
 
     #[test]
     fn query_keeps_literal_values_separate_from_input_files() {

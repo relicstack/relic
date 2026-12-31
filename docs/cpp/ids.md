@@ -156,7 +156,12 @@ from a single counter that starts at 1.
   each syntax node, so a second visit to the same node gets the same ID.
   Two occurrences of `n` still have distinct expression IDs.
 
-Compare IDs for equality within one database. They can change between
-extractions and their order says nothing about execution. The CLI records
-the extractor's next available ID in `relic-db.json`. Resuming extraction
-would also require the mapping from shared keys to IDs.
+Compare IDs for equality within one database snapshot. An
+[update](../writing-a-query.md#update-a-database) can change IDs even
+when the database directory stays the same. Their order says nothing
+about execution.
+
+The CLI records the extractor's next available ID in `relic-db.json`.
+The extraction cache also stores the mapping from shared keys to IDs.
+For example, if one file calls `twice` and another defines it, an
+update must keep the call and definition linked to one function ID.

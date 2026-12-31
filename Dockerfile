@@ -6,9 +6,10 @@
 FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f AS toolchain
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Base toolchain. `bear` is needed only for `create-db --build`.
+# `create-db --build` and `scripts/relic-project-onboarding/tpm.sh` use
+# `bear` to record compiler commands.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake git curl ca-certificates gnupg bear python3 \
+        build-essential cmake git curl ca-certificates gnupg bear=3.0.18-1 python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Clang/LLVM 22 - the extractor links libclang-cpp / LLVM 22. Not in the 22.04

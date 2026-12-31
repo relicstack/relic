@@ -19,7 +19,7 @@ target_include_directories(relic-cpp-extractor SYSTEM PRIVATE
   ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
 
 target_compile_options(relic-cpp-extractor PRIVATE -fno-rtti)
-target_link_libraries(relic-cpp-extractor PRIVATE clang-cpp LLVM)
+target_link_libraries(relic-cpp-extractor PRIVATE clang-cpp LLVM ${CMAKE_DL_LIBS})
 
 # Run these commands in `languages/cpp/extractors/clang` to check for memory errors.
 # Replace `<file>` with the source path and `<flags>` with the compiler options.

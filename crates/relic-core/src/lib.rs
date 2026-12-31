@@ -1,7 +1,9 @@
 //! relic-core runs the C++ extractor and Souffle.
 //! It does not parse C++ code or evaluate Datalog rules.
 
+mod build;
 mod config;
+mod snapshot;
 pub use config::{Config, Language};
 
 use anyhow::{bail, Context, Result};
@@ -44,14 +46,23 @@ pub struct DbMeta {
     /// Record the build command or compilation database path.
     /// Use None when Relic extracts source files directly.
     pub build: Option<String>,
+    /// Identify the project whose declarations the extractor recorded.
+    #[serde(default)]
+    pub project_root: Option<PathBuf>,
+    /// Keep a Bear trace only for builds that started in the same directory.
+    #[serde(default)]
+    pub build_directory: Option<PathBuf>,
+    /// Check the saved commands before completing the next Bear trace.
+    #[serde(default)]
+    pub build_sha256: Option<String>,
     /// Record if the user requested facts from failed compilations.
     #[serde(default)]
     pub allow_partial: bool,
     /// Record the creation time in seconds since the Unix epoch.
     pub created_unix: u64,
-    /// Record the first id that the extractor did not use.
-    /// A future incremental extractor must start here to prevent id conflicts.
-    /// The value 0 means that this id is not known.
+    /// Record the first ID that the extractor did not use.
+    /// Compare the ID counter with the saved generation before reuse.
+    /// The value `0` means that this ID is not known.
     #[serde(default)]
     pub next_id: u32,
 }
@@ -79,13 +90,18 @@ pub struct CreateDbOpts<'a> {
     pub project_root: Option<&'a Path>,
     /// Keep facts from failed compilations if true.
     pub allow_partial: bool,
+    /// Extract facts only from the new commands. Check saved output
+    /// paths to detect objects that a recovery build skipped.
+    pub rebuild: bool,
 }
 
 /// Extract facts into `opts.out`. Then write `relic-db.json`.
 pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
-    if opts.project_root.is_none() {
-        bail!("--project-root is required to limit extraction to project files");
-    }
+    let root = opts
+        .project_root
+        .context("--project-root is required to limit extraction to project files")?;
+    let root = std::fs::canonicalize(root)
+        .with_context(|| format!("locating project root {}", root.display()))?;
     let language = cfg.languages.get(opts.lang).with_context(|| {
         format!(
             "unknown language `{}`; known: {}",
@@ -99,57 +115,74 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
     let out_abs = std::fs::canonicalize(opts.out)?;
     let extractor = std::fs::canonicalize(&language.extractor)
         .with_context(|| format!("locating extractor {}", language.extractor.display()))?;
-    let root = match opts.project_root {
-        Some(p) => Some(
-            std::fs::canonicalize(p)
-                .with_context(|| format!("locating project root {}", p.display()))?,
-        ),
-        None => None,
-    };
+    if opts.compile_commands.is_some() && opts.build.is_some() {
+        bail!("--compile-commands and --build are mutually exclusive");
+    }
 
+    let mut update = snapshot::Update::start(&out_abs)?;
+    // Keep the temporary compilation database until the extractor completes.
+    let traced = opts
+        .build
+        .map(|cmd| {
+            build::trace(
+                &mut update,
+                &cfg.bear,
+                &extractor,
+                cmd,
+                opts.lang,
+                &root,
+                opts.rebuild,
+            )
+        })
+        .transpose()?;
+    let previous = if opts.rebuild {
+        None
+    } else {
+        update.reusable(opts.lang, opts.allow_partial, &root)
+    };
+    // Direct compiler options such as `-Iinclude` use the output directory
+    // as the working directory. Write the new files to a separate generation
+    // so a crash cannot truncate any files in the current database.
     let mut command = Command::new(&extractor);
     command
         .current_dir(&out_abs)
-        .args(root_arg(root.as_deref()));
+        .arg(format!("--project-root={}", root.display()))
+        .arg(format!("--facts-dir={}", update.stage().display()))
+        .arg(format!(
+            "--write-cache={}",
+            update.stage().join("cache").display()
+        ));
+    if let Some((old, _)) = &previous {
+        command.arg(format!("--read-cache={}", old.join("cache").display()));
+    }
     if opts.allow_partial {
         command.arg("--allow-partial");
     }
 
-    // Keep this temporary directory until the extractor completes.
-    let traced;
-    let (sources, build_note): (Vec<String>, Option<String>) =
-        match (opts.compile_commands, opts.build) {
-            (Some(_), Some(_)) => {
-                bail!("--compile-commands and --build are mutually exclusive")
-            }
-            (Some(cc), None) => {
-                let dir = compile_db_dir(cc)?;
-                let files = add_compile_commands(&mut command, &dir)?;
-                (files, Some(format!("compile-commands: {}", cc.display())))
-            }
-            (None, Some(cmd)) => {
-                traced = tempfile::tempdir()?;
-                trace_build(&cfg.bear, cmd, traced.path())?;
-                let files = add_compile_commands(&mut command, traced.path())?;
-                (files, Some(format!("build: {cmd}")))
-            }
-            (None, None) => {
-                if opts.sources.is_empty() {
-                    bail!("no sources; pass source files, --compile-commands, or --build");
-                }
-                let mut abs = Vec::with_capacity(opts.sources.len());
-                for src in opts.sources {
-                    abs.push(
-                        std::fs::canonicalize(src)
-                            .with_context(|| format!("locating source {}", src.display()))?,
-                    );
-                }
-                // Resolve @file arguments from the directory where the user ran Relic.
-                command.env("RELIC_RESPONSE_DIR", std::env::current_dir()?);
-                command.args(&abs).arg("--").args(opts.clang_args);
-                (abs.iter().map(|p| p.display().to_string()).collect(), None)
-            }
-        };
+    let (sources, build_note) = if let Some(cc) = opts.compile_commands {
+        let dir = compile_db_dir(cc)?;
+        let files = add_compile_commands(&mut command, &dir)?;
+        (files, Some(format!("compile-commands: {}", cc.display())))
+    } else if let Some(trace) = &traced {
+        let note = format!("build: {}", opts.build.unwrap());
+        let files = add_compile_commands(&mut command, trace.directory.path())?;
+        (files, Some(note))
+    } else {
+        if opts.sources.is_empty() {
+            bail!("no sources; pass source files, --compile-commands, or --build");
+        }
+        let mut abs = Vec::with_capacity(opts.sources.len());
+        for src in opts.sources {
+            abs.push(
+                std::fs::canonicalize(src)
+                    .with_context(|| format!("locating source {}", src.display()))?,
+            );
+        }
+        // Resolve `@file` arguments from the directory where the user ran Relic.
+        command.env("RELIC_RESPONSE_DIR", std::env::current_dir()?);
+        command.args(&abs).arg("--").args(opts.clang_args);
+        (abs.iter().map(|p| p.display().to_string()).collect(), None)
+    };
 
     // The extractor returns 3 after it records all compilation results.
     // Stop on other errors, such as an invalid extractor option or a crash.
@@ -160,23 +193,57 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
     if !status.success() && status.code() != Some(COMPILATION_ERRORS) {
         bail!("extractor {} failed with {status}", extractor.display());
     }
-    flatten_facts(&out_abs)?;
+    let unchanged = update.stage().join("unchanged").is_file();
+    let facts = if unchanged {
+        let (old, _) = previous
+            .as_ref()
+            .context("extractor reported reuse without a database")?;
+        old.as_path()
+    } else {
+        update.stage()
+    };
     let direct = build_note.is_none();
-    let meta = DbMeta {
+    // A build can replace an object without changing the compiler command.
+    // Refresh its metadata even when the extractor reused all facts. The
+    // next build can then verify the object if it skips that command.
+    let inventory = traced
+        .map(|trace| build::inventory(trace, facts))
+        .transpose()?
+        .flatten();
+    let mut meta = DbMeta {
         version: DB_META_VERSION,
         schema_version: Some(SCHEMA_VERSION),
         languages: vec![opts.lang.to_string()],
         sources,
         clang_args: opts.clang_args.to_vec(),
         build: build_note,
+        project_root: Some(root),
+        build_directory: opts.build.map(|_| std::env::current_dir()).transpose()?,
+        build_sha256: inventory
+            .as_ref()
+            .map(|bytes| build::save(update.stage(), bytes))
+            .transpose()?,
         allow_partial: opts.allow_partial,
         created_unix: unix_now(),
-        next_id: take_id_state(&out_abs),
+        next_id: snapshot::next_id(facts)?,
     };
+    if unchanged {
+        // The user can name the same commands in a different way, such as
+        // passing a directory instead of its `compile_commands.json` path.
+        // Update the metadata in that case, even if all facts are reusable.
+        let (old, previous_meta) = previous.as_ref().unwrap();
+        meta.created_unix = previous_meta.created_unix;
+        if meta == *previous_meta {
+            return update.unchanged();
+        }
+        std::fs::remove_file(update.stage().join("unchanged"))?;
+        snapshot::copy_facts(old, update.stage())?;
+    }
     std::fs::write(
-        out_abs.join(DB_META_FILE),
+        update.stage().join(DB_META_FILE),
         serde_json::to_string_pretty(&meta)?,
     )?;
+    update.publish()?;
     if !status.success() {
         if opts.allow_partial {
             eprintln!("relic: kept partial facts from failed compilations (--allow-partial)");
@@ -191,58 +258,16 @@ pub fn create_db(cfg: &Config, opts: &CreateDbOpts) -> Result<()> {
     Ok(())
 }
 
-// Return the extractor's --project-root argument when the user gives a root.
-fn root_arg(project_root: Option<&Path>) -> Vec<String> {
-    match project_root {
-        Some(p) => vec![format!("--project-root={}", p.display())],
-        None => Vec::new(),
-    }
-}
-
-// Use the compilation database for all commands that refer to each file.
+// Let the extractor read the full list from `compile_commands.json`.
+// Passing each path as an argument can exceed the operating system limit.
+// An empty list removes the final source from a previous extraction.
 fn add_compile_commands(command: &mut Command, db_dir: &Path) -> Result<Vec<String>> {
-    let files = cc_files(&db_dir.join("compile_commands.json"))?;
-    if files.is_empty() {
-        bail!("compilation database {} lists no files", db_dir.display());
-    }
-    command.arg("-p").arg(db_dir).args(&files);
-    Ok(files)
-}
-
-// Read the next unused id from `id_state.json` into the database metadata.
-// Remove `id_state.json` after the read. Return 0 if the id is not available.
-fn take_id_state(out_abs: &Path) -> u32 {
-    #[derive(serde::Deserialize)]
-    struct IdState {
-        next_id: u32,
-    }
-    let path = out_abs.join("id_state.json");
-    let next_id = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<IdState>(&text).ok())
-        .map(|s| s.next_id)
-        .unwrap_or(0);
-    let _ = std::fs::remove_file(&path);
-    next_id
-}
-
-// Move files from `out/facts/` to `out/`.
-fn flatten_facts(out_abs: &Path) -> Result<()> {
-    let facts_subdir = out_abs.join("facts");
-    if facts_subdir.is_dir() {
-        for entry in std::fs::read_dir(&facts_subdir)? {
-            let path = entry?.path();
-            if let Some(name) = path.file_name() {
-                std::fs::rename(&path, out_abs.join(name))?;
-            }
-        }
-        std::fs::remove_dir_all(&facts_subdir)?;
-    }
-    Ok(())
+    command.arg("-p").arg(db_dir);
+    build::sources(&db_dir.join("compile_commands.json"))
 }
 
 // Find the directory that contains the given `compile_commands.json` file.
-// The extractor's -p option takes this directory.
+// The extractor's `-p` option takes this directory.
 fn compile_db_dir(path: &Path) -> Result<PathBuf> {
     let abs = std::fs::canonicalize(path)
         .with_context(|| format!("locating compile db {}", path.display()))?;
@@ -254,60 +279,6 @@ fn compile_db_dir(path: &Path) -> Result<PathBuf> {
     } else {
         Ok(abs.parent().unwrap_or(Path::new(".")).to_path_buf())
     }
-}
-
-// Use Bear to write `compile_commands.json` in `out_dir`.
-// Run `cmd` through `sh -c` so it can contain a shell command or script.
-// Continue after a build error if Bear wrote the compilation database.
-fn trace_build(bear: &Path, cmd: &str, out_dir: &Path) -> Result<()> {
-    let cc = out_dir.join("compile_commands.json");
-    let status = Command::new(bear)
-        .arg("--output")
-        .arg(&cc)
-        .arg("--")
-        .arg("sh")
-        .arg("-c")
-        .arg(cmd)
-        .status()
-        .with_context(|| {
-            format!(
-                "running {} (is it installed? `apt install bear`)",
-                bear.display()
-            )
-        })?;
-    if !cc.is_file() {
-        bail!("bear produced no compile_commands.json (build exited {status})");
-    }
-    if !status.success() {
-        eprintln!("relic: build exited {status}; extracting the units that compiled");
-    }
-    Ok(())
-}
-
-// Pass each source path once. Clang looks up all commands for each path.
-// The compilations relation records the individual commands.
-fn cc_files(cc_json: &Path) -> Result<Vec<String>> {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        file: String,
-        directory: String,
-    }
-    let text = std::fs::read_to_string(cc_json)?;
-    let entries: Vec<Entry> = serde_json::from_str(&text)?;
-    let mut files: Vec<String> = entries
-        .into_iter()
-        .map(|e| {
-            let p = Path::new(&e.file);
-            if p.is_absolute() {
-                p.display().to_string()
-            } else {
-                Path::new(&e.directory).join(p).display().to_string()
-            }
-        })
-        .collect();
-    files.sort();
-    files.dedup();
-    Ok(files)
 }
 
 /// Read `relic-db.json` from a database directory.
@@ -351,6 +322,13 @@ pub fn run_query_with_files(
     inputs: &[(String, String)],
     input_files: &[(String, String)],
 ) -> Result<QueryOutput> {
+    // A query resolves database links before Soufflé opens the files.
+    // Keep that generation available until Soufflé has finished reading.
+    let database =
+        std::fs::File::open(db).with_context(|| format!("reading facts dir {}", db.display()))?;
+    database
+        .lock_shared()
+        .context("locking database for a query")?;
     // Schema 8 stores constants as JSON. Older databases contain
     // tab-separated values and cannot recover the original line breaks.
     // Bare fact directories supplied directly to Souffle have no metadata.
@@ -396,7 +374,9 @@ fn symlink_facts(src: &Path, dst: &Path) -> Result<()> {
         std::fs::read_dir(src).with_context(|| format!("reading facts dir {}", src.display()))?
     {
         let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("facts") {
+        if path.extension().and_then(|e| e.to_str()) != Some("facts")
+            || snapshot::obsolete_link(&path)
+        {
             continue;
         }
         let link = dst.join(path.file_name().unwrap());
@@ -1009,6 +989,7 @@ mod tests {
             build: None,
             project_root: None,
             allow_partial: false,
+            rebuild: false,
         };
 
         let err = create_db(&cfg, &opts).unwrap_err();
@@ -1247,6 +1228,9 @@ mod tests {
             sources: vec!["/abs/foo.c".into()],
             clang_args: vec!["-I".into(), "inc".into()],
             build: Some("make -j".into()),
+            project_root: Some("/abs".into()),
+            build_directory: Some("/abs".into()),
+            build_sha256: None,
             allow_partial: true,
             created_unix: 42,
             next_id: 7,

@@ -21,8 +21,13 @@ On Linux, for example Ubuntu 22.04, install these tools to build Relic.
 - Rust 1.101.0 with Cargo. You can use [rustup](https://rustup.rs/).
 
 Install [Soufflé 2.4](https://souffle-lang.github.io/install) to run
-queries or tests with the native engine. Install Bear if you use
-`create-db --build`.
+queries or tests with the native engine.
+
+For `create-db --build`, install Bear to record compiler commands.
+The Docker image and CI use Bear 3.0.18. On Ubuntu 22.04, run
+`sudo apt-get install bear=3.0.18-1` to install the same package.
+On Ubuntu 24.04, the tested package is `bear=3.1.3-1build4` (Bear 3.1.3).
+Run `bear --version` to check the version on your `PATH`.
 
 ### Tests and formatting
 

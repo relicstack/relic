@@ -60,6 +60,25 @@ with the function name. Reuse `example-db` for
 [your own query](docs/writing-a-query.md). Add `--format json` to the
 query command for machine-readable results.
 
+### Update a database
+
+After you edit `example.c`, repeat the same `create-db` command.
+Relic checks the source, headers and compiler options. It reports how
+many commands it reused and how many it extracted again.
+
+For a project with `build/compile_commands.json`, run this command
+from the project root. This gives Docker access to the source files
+and the build directory. Repeat the command after each change.
+
+```sh
+./relic create-db --compile-commands build --lang cpp --project-root . -o db
+```
+
+If `compile_commands.json` is in the project root, use `--compile-commands .`.
+Only the commands in the current file contribute facts. Add `--rebuild`
+to extract all commands again. See [database updates](docs/writing-a-query.md#update-a-database)
+for build tracing, disk space and recovery.
+
 ## Explore and contribute
 
 - [Browse included queries](https://github.com/relicstack/relic-queries/blob/main/CATALOG.md).

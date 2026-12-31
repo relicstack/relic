@@ -153,7 +153,8 @@ run these commands for each new source file.
 ./relic query example.dl --db db
 ```
 
-Use a fresh database for each source. The database schema must match
+Reuse `db` for the next example. Run `create-db` again after you change
+the source or the engine. A query requires a database that matches
 the engine's schema exactly.
 
 ## Find the type of a variable declaration
@@ -747,8 +748,46 @@ in `compilation_node_ranges` and expands them when a query uses
 
 Clang can remove a compiler wrapper before Relic records the arguments.
 If Relic cannot interpret the wrapper options, it omits the argument
-rows and marks the command as failed. Check recorded arguments for
-sensitive macro values and private paths before sharing a database.
+rows and marks the command as failed. Before sharing a database, check
+the recorded arguments for sensitive macro values and private paths.
+Check the hidden cache too. It can contain paths outside the project,
+including directories that Clang searched for headers.
+
+### Update a database
+
+Suppose `compile_commands.json` lists one command each for `a.c` and
+`b.c`. Run this command to create or update `db`.
+
+```sh
+./relic create-db --compile-commands . --lang cpp --project-root . -o db
+```
+
+`relic: reused 2 commands, extracted 0` means Relic kept both sets of
+facts. If both files include `common.h`, changing that header makes
+Relic extract both files again. If you pass source files directly,
+give the full list on each run.
+
+Alternatively, create a separate database with `--build`. Bear records
+only the commands that run. Start with a clean build in the project root.
+
+```sh
+make clean
+./relic create-db --build make --lang cpp --project-root . -o make-db
+```
+
+Repeat only the `create-db` command for each update. Run every build
+through Relic with the same build command, working directory, project
+root and language. If any of these change or a build fails or stops
+early, clean the build and use `--rebuild`.
+
+```sh
+make clean
+./relic create-db --build make --rebuild --lang cpp --project-root . -o make-db
+```
+
+Allow space for the current database and its replacement. Copy the
+full directory with `cp -a db copy`. Compare [IDs](cpp/ids.md#how-the-extractor-assigns-ids)
+only within one database version. See the [build limitations](limitations.md).
 
 ### Precompiled headers
 
@@ -844,8 +883,15 @@ facts. The `allow_partial` field in `relic-db.json` records this choice.
 
 With direct source files, a compilation failure returns a nonzero exit
 status after Relic writes the database, unless you use `--allow-partial`.
-With `--compile-commands` or `--build`, Relic warns about failed commands
-and finishes the database in either mode.
+With `--compile-commands` or a successful `--build` trace, Relic warns
+about Clang failures and finishes the database in either mode.
+
+If the build command itself fails during an update, Relic keeps the
+previous database. It contains no new diagnostics from that build.
+On the first build, Relic can save the commands that Bear recorded,
+including the command that failed. In either case,
+[record a full build again](#update-a-database)
+after you correct the build error.
 
 ## When the result looks wrong
 

@@ -185,9 +185,13 @@ relic query "$PWD/who_calls.dl" --db "$PWD/example-db" --input target_name=emit 
 # Test Bear with the launcher's read-only `/tmp`. Extract the same file
 # with a compilation database that contains the host's absolute path.
 cp relic-queries/tests/cpp/get_callers/example.c example.c
-printf 'all:\n\tclang-22 -c example.c -o example.o\n' > Makefile
-relic create-db --build 'make -B' --lang cpp --project-root . -o build-db
+printf 'example.o: example.c\n\tclang-22 -c example.c -o example.o\n' > Makefile
+relic create-db --build make --lang cpp --project-root . -o build-db
 test -f example.o
+# The next container sees a current object. Bear records no new
+# command, so Relic must find the saved command for `example.o`.
+relic create-db --build make --lang cpp --project-root . -o build-db 2> build-reuse.log
+grep -Fxq 'relic: reused 1 command, extracted 0' build-reuse.log
 python3 - <<'PY'
 import json
 from pathlib import Path
@@ -197,9 +201,17 @@ command = {"directory": str(Path.cwd()), "file": "example.c",
 Path("compile_commands.json").write_text(json.dumps([command]))
 PY
 relic create-db --compile-commands compile_commands.json --lang cpp --project-root . -o commands-db
+# Each launcher call starts another container. An unchanged build must
+# reuse the command even if Docker assigns different file IDs.
+relic create-db --compile-commands compile_commands.json --lang cpp --project-root . -o commands-db 2> reuse.log
+grep -Fxq 'relic: reused 1 command, extracted 0' reuse.log
 for db in build-db commands-db; do
     relic query who_calls.dl --db "$db" --input target_name=emit --format json > "$db.json"
 done
+printf '\nvoid added(void) { emit(4); }\n' >> example.c
+relic create-db --compile-commands compile_commands.json --lang cpp --project-root . -o commands-db 2> changed.log
+grep -Fxq 'relic: reused 0 commands, extracted 1' changed.log
+relic query who_calls.dl --db commands-db --input target_name=emit --format json > changed.json
 
 python3 - <<'PY'
 import json
@@ -229,6 +241,8 @@ assert results("local.json") == results("relative.json") == [{"name": "my_malloc
 assert sorted(row["name"] for row in results("allocators.json")) == ["first", "second"]
 for name in ("who.json", "build-db.json", "commands-db.json"):
     assert positions(name) == expected, (name, positions(name))
+changed = results("changed.json")
+assert sorted(row["caller"] for row in changed) == ["added", "publish", "send_pair", "send_pair"], changed
 assert positions("repeated.json") == sorted([*expected, ("retry", 6, 12)]), positions("repeated.json")
 
 

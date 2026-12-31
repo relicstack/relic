@@ -43,6 +43,8 @@
 //   The example shows one phase. The numbers illustrate the units.
 //   Add the three phases to estimate the cost of a command,
 //   including a failed attempt.
+//   When Relic reuses a command, `compilation_timings` keeps the times
+//   from the last extraction of that command.
 //   `"frontend"` : command setup, parsing, preprocessor callbacks and cleanup
 //   `"ast"`      : macro indexing and the syntax tree traversal. Both times
 //                  are `0` if the compiler never supplied a translation unit.

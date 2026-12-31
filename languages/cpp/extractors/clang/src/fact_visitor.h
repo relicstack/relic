@@ -5058,8 +5058,10 @@ private:
     std::string where = source_site(d->getLocation());
     if (where.empty())
       return "";
+    // A cached declaration must have the same key in the next process.
+    // LLVM can use a different seed for `ComputeHash` in each process.
     return std::string(kind) + ":" + usr.str().str() + "@" + where + "#" + std::to_string(hash.CalculateHash()) + ":" +
-           std::to_string(deps.sites.ComputeHash());
+           std::to_string(deps.sites.computeStableHash());
   }
 
   // Resolve a file name to the absolute path that `emit_location` uses.

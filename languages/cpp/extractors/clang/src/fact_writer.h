@@ -5,11 +5,13 @@
 #pragma once
 
 #include "rel.h"
+#include "unit_facts.h"
 
 #include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
 #include "llvm/ADT/SmallString.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/JSON.h"
 #include <array>
 #include <chrono>
@@ -31,8 +33,17 @@ class FactWriter {
   std::unordered_map<std::string, std::ofstream> files;
   // Use the same ID for the same key across translation units. For example,
   // two source files can include the same header and refer to one file ID.
-  std::unordered_map<std::string, uint32_t> labels;
-  uint32_t next_id = 1; // An ID of `0` means no entity.
+  incremental::IdState &ids;
+  incremental::UnitFacts *recording = nullptr;
+  std::unordered_set<uint32_t> command_files;
+
+  // Reserve `0` for a missing entity. Stop before an ID exceeds the
+  // range of the signed `number` type that Soufflé reads from the file.
+  uint32_t allocate_id() {
+    if (ids.next > incremental::IdState::limit)
+      llvm::report_fatal_error("Relic ran out of IDs. Rebuild the database from scratch.");
+    return ids.next++;
+  }
 
   std::ofstream &file(const std::string &table) {
     auto it = files.find(table);
@@ -61,26 +72,27 @@ class FactWriter {
 
 public:
   uint32_t label(const std::string &key) {
-    auto it = labels.find(key);
-    if (it != labels.end())
-      return it->second;
-    uint32_t new_id = next_id++;
-    auto entry = labels.emplace(key, new_id).first;
-    if (staging)
-      new_labels.push_back(&entry->first);
-    return new_id;
+    auto [it, inserted] = ids.labels.try_emplace(key);
+    if (inserted) {
+      it->second = allocate_id();
+      if (staging)
+        new_labels.push_back(&it->first);
+    }
+    if (recording)
+      recording->label(it->second);
+    return it->second;
   }
 
   uint32_t file_id(const std::filesystem::path &path) {
     std::string filename = path.string();
-    // All locations in a file share the same directory path. Check `labels`
-    // first to avoid creating the folder records again. For a new file,
-    // keep the path and the records together so a failed command can
-    // discard both.
-    std::string key = "file:" + filename;
-    if (auto it = labels.find(key); it != labels.end())
-      return it->second;
-    uint32_t id = label(key);
+    // All locations in a file share the same directory path. Record the
+    // file and its folders once per command. For example, when two commands
+    // read a header, either command must supply the file rows if the other
+    // command is removed. Keep the path and the rows together so a failed
+    // command can discard both.
+    uint32_t id = label("file:" + filename);
+    if (!command_files.insert(id).second)
+      return id;
     row(Rel::files, id, filename);
     auto folder = path.parent_path();
     auto folder_id = label("folder:" + folder.string());
@@ -112,7 +124,8 @@ public:
   void begin_compilation(const std::string &path, const std::string &directory, const std::vector<std::string> &args,
                          const std::vector<std::string> &written) {
     ast_cpu = ast_elapsed = {};
-    compilation = next_id++;
+    compilation = allocate_id();
+    command_files.clear();
     main_file = file_id(path);
     working_dir = directory;
     events.clear();
@@ -170,11 +183,10 @@ public:
     if (!keep) {
       // Remove only the declarations that the failed command introduced.
       // A later command must be able to extract the same declarations again.
-      for (auto *key : new_decls)
-        extracted_decls.erase(*key);
+      discard_declarations();
       for (auto *key : new_labels)
-        labels.erase(*key);
-      nodes.clear();
+        ids.labels.erase(*key);
+      command_files.clear();
     }
     new_decls.clear();
     new_labels.clear();
@@ -203,6 +215,10 @@ public:
     headers.clear();
     directives.clear();
     diagnostics.clear();
+    write_ranges();
+  }
+
+  void write_ranges() {
     // A shared header can add thousands of nodes to each command. Store
     // consecutive node IDs in visit order as ranges that include both ends.
     // Start a new range at each gap. An ID in a gap can identify an entity.
@@ -223,7 +239,9 @@ public:
   // When `reuse_decl` skips a visit, both commands share the saved node IDs.
   // Entity and type IDs are common to commands that use the same keys.
   uint32_t fresh_id() {
-    uint32_t id = next_id++;
+    uint32_t id = allocate_id();
+    if (recording)
+      recording->node(id);
     nodes.push_back(id);
     return id;
   }
@@ -233,8 +251,11 @@ public:
   // can occur in several commands. Count the event once per command.
   uint32_t event_id(const std::string &key) {
     auto id = label(key);
-    if (events.insert(id).second)
+    if (events.insert(id).second) {
+      if (recording)
+        recording->node(id);
       nodes.push_back(id);
+    }
     return id;
   }
 
@@ -249,6 +270,8 @@ public:
   // visit the declaration and call `finish_decl` to save its node IDs.
   bool reuse_decl(const std::string &key) {
     auto [it, inserted] = extracted_decls.try_emplace(key);
+    if (recording)
+      recording->declaration(key, !inserted);
     if (inserted) {
       new_decls.push_back(&it->first);
       return false;
@@ -262,15 +285,42 @@ public:
   }
 
   void finish_decl(const std::string &key, size_t start) {
+    if (recording)
+      recording->steps.put(incremental::UnitFacts::End);
     auto &decl = extracted_decls.at(key);
     decl.last_compilation = compilation;
     decl.ids.assign(nodes.begin() + start, nodes.end());
   }
 
+  // Capture a single command from `begin_compilation` through its timing
+  // rows. Pass `nullptr` to stop recording before the next command.
+  void capture(incremental::UnitFacts *unit) { recording = unit; }
+
+  // Check that the command still visits or reuses each declaration as
+  // before. For example, after removing the first command that included
+  // a header, Clang must visit the header declarations in the next command.
+  // Commit the rows only when all declaration visits still agree.
+  bool replay(uint32_t unit, llvm::StringRef steps, llvm::StringRef rows) {
+    if (!unit || unit >= ids.next)
+      return false;
+    compilation = unit;
+    nodes.clear();
+    std::vector<uint32_t> used;
+    if (!restore_nodes(steps, used) || !restore_rows(rows, false)) {
+      discard_declarations();
+      return false;
+    }
+    new_decls.clear();
+    ids.used.insert(used.begin(), used.end());
+    restore_rows(rows, true);
+    write_ranges();
+    return true;
+  }
+
   // Finish the JSON array even if no command supplied a constant.
   // Check all output streams before the CLI marks the database complete.
   // Save the next available ID for the CLI to put in `relic-db.json`.
-  // The value of `next_id` marks where a later extraction could start
+  // The value of `next_id` marks where a later extraction can start
   // without assigning an existing ID to a new entity.
   bool finish() {
     file("const_values") << "]\n";
@@ -282,14 +332,15 @@ public:
       }
     }
     std::ofstream state(dir + "/id_state.json");
-    state << "{\"next_id\": " << next_id << "}\n";
+    state << "{\"next_id\": " << ids.next << "}\n";
     state.close();
     if (!state)
       llvm::errs() << "Cannot finish writing id_state.json\n";
     return state.good();
   }
 
-  FactWriter(std::string d, std::filesystem::path root) : project_root(std::move(root)), dir(std::move(d)) {
+  FactWriter(std::string d, std::filesystem::path root, incremental::IdState &state)
+      : project_root(std::move(root)), dir(std::move(d)), ids(state) {
     if (!project_root.empty()) {
       project_root = std::filesystem::absolute(project_root).lexically_normal();
       if (project_root.filename().empty() && project_root.has_relative_path())
@@ -307,6 +358,7 @@ public:
     // even if the project contributes no nodes.
     if (!project_root.empty()) {
       auto id = label("folder:" + project_root.string());
+      ids.used.insert(id);
       row(Rel::folders, id, project_root.string());
       row(Rel::project_roots, id);
     }
@@ -344,7 +396,75 @@ public:
   }
 
 private:
+  void discard_declarations() {
+    for (auto *key : new_decls)
+      extracted_decls.erase(*key);
+    new_decls.clear();
+    nodes.clear();
+  }
+
+  // Repeat the visitor's calls to `reuse_decl` and `finish_decl` to
+  // rebuild the list of nodes for each declaration. A declaration can
+  // contain another declaration. Keep the start of each unfinished list.
+  bool restore_nodes(llvm::StringRef steps, std::vector<uint32_t> &used) {
+    using namespace incremental;
+    Reader in{steps};
+    std::vector<std::pair<std::string, size_t>> open;
+    while (!in.bytes.empty()) {
+      uint32_t step, id;
+      llvm::StringRef key;
+      if (!in.get(step))
+        return false;
+      switch (step) {
+      case UnitFacts::Label:
+      case UnitFacts::Node:
+        if (!in.get(id) || !id || id >= ids.next)
+          return false;
+        if (step == UnitFacts::Label)
+          used.push_back(id);
+        else
+          nodes.push_back(id);
+        break;
+      case UnitFacts::Begin:
+      case UnitFacts::Reuse:
+        if (!in.get(key) || reuse_decl(key.str()) != (step == UnitFacts::Reuse))
+          return false;
+        if (step == UnitFacts::Begin)
+          open.emplace_back(key.str(), node_count());
+        break;
+      case UnitFacts::End:
+        if (open.empty())
+          return false;
+        finish_decl(open.back().first, open.back().second);
+        open.pop_back();
+        break;
+      default:
+        return false;
+      }
+    }
+    return open.empty();
+  }
+
+  // Check the entire row list before adding a row to the output. This
+  // lets Clang replace an unreadable command without leaving partial rows.
+  bool restore_rows(llvm::StringRef rows, bool emit) {
+    incremental::Reader in{rows};
+    while (!in.bytes.empty()) {
+      uint32_t relation;
+      llvm::StringRef line;
+      if (!in.get(relation) || relation >= static_cast<uint32_t>(Rel::count) || !in.get(line))
+        return false;
+      if (emit)
+        record(static_cast<Rel>(relation), line.str());
+    }
+    return true;
+  }
+
   void record(Rel rel, std::string line) {
+    // Save the row before removing duplicates across commands. For example,
+    // if two commands emit the same type, either can be its only user later.
+    if (recording)
+      recording->row(rel, line);
     size_t index = static_cast<size_t>(rel);
     auto [it, inserted] = seen[index].insert(std::move(line));
     if (!inserted)
@@ -360,7 +480,7 @@ private:
   std::array<std::unordered_set<std::string>, static_cast<size_t>(Rel::count)> seen;
   // Hold new rows until `end_compilation` decides which rows to keep.
   bool staging = false;
-  // The sets in `seen` and the maps `labels` and `extracted_decls` keep
+  // The sets in `seen` and the maps `ids.labels` and `extracted_decls` keep
   // element addresses valid as they grow. Save pointers only to new
   // entries. A failed command can then remove its own rows and keys
   // without losing data from earlier commands.
