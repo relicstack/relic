@@ -24,14 +24,12 @@ call and distinguishes the two calls on line 3.
 
 ## Extract the example
 
-Skip this step if you already created `example-db` for this file in the
-[Docker quickstart](../README.md#find-calls-to-a-function).
-
-Save the C code above as `example.c` in a new directory. Run this command
-there to create the database.
+If you created `example-db` in the [quickstart](../README.md#find-calls-to-a-function),
+skip this step. Otherwise, save the code above as `example.c` beside
+[`relic`](../README.md#install-the-launcher).
 
 ```sh
-relic create-db example.c --lang cpp --project-root . -o example-db
+./relic create-db example.c --lang cpp --project-root . -o example-db
 ```
 
 ## Choose the facts
@@ -53,13 +51,7 @@ column for a node ID.
 
 ## Join the facts
 
-Save the rule below as `who_calls.dl` beside `example.c`. Run the query
-from the same directory. The launcher shares the current directory and
-its contents with Docker. If you save the query in `rules/`, pass
-`rules/who_calls.dl` to `relic query`. The image supplies the files for
-`#include "lib/stdlib.dl"` and `#include "schema/cpp.dl"`.
-Check for matching files beside the query and in the working directory.
-The preprocessor searches these locations first for quoted includes.
+Save the rule below as `who_calls.dl` beside `example.c`.
 
 ```souffle
 #include "lib/stdlib.dl"
@@ -97,7 +89,7 @@ See [how IDs work](cpp/ids.md) for a second example.
 ## Run and check the result
 
 ```sh
-relic query who_calls.dl --db example-db --input target_name=emit
+./relic query who_calls.dl --db example-db --input target_name=emit
 ```
 
 Expect three rows in any order.
@@ -123,12 +115,12 @@ relation `alloc_func`. It returns one row per argument of each matching
 call.
 
 Save [`sample.c`](https://raw.githubusercontent.com/relicstack/relic-queries/main/tests/cpp/get_alloc_sites/sample.c)
-in a new project directory. Use the [Docker launcher](../README.md#install-the-launcher)
-to run these commands there.
+and [`get_alloc_sites.dl`](https://raw.githubusercontent.com/relicstack/relic-queries/main/queries/get_alloc_sites.dl)
+beside `relic`. Run the query with the default allocator list.
 
 ```sh
-relic create-db sample.c --lang cpp --project-root . -o alloc-db
-relic query /relic/queries/queries/get_alloc_sites.dl --db alloc-db
+./relic create-db sample.c --lang cpp --project-root . -o alloc-db
+./relic query get_alloc_sites.dl --db alloc-db
 ```
 
 The [bundled list](https://github.com/relicstack/relic-queries/blob/main/data/cpp/alloc_func.facts)
@@ -136,43 +128,29 @@ matches `malloc`, `calloc` and `realloc`. To replace the list for one run,
 give one `--input` per name. Relic treats a file path as an allocator name.
 
 ```sh
-relic query /relic/queries/queries/get_alloc_sites.dl --db alloc-db \
+./relic query get_alloc_sites.dl --db alloc-db \
   --input alloc_func=malloc --input alloc_func=my_malloc
 ```
 
 Only `malloc` and `my_malloc` match this time. The result includes
-`my_malloc(n)` on line 9.
+`my_malloc(n)` on line 9. The rows for `calloc` and `realloc` disappear
+because the two `--input` values replace the default list.
 
-### Use a local list (optional)
-
-To keep an extra name for later runs, put a copy of the
-[query repository](https://github.com/relicstack/relic-queries)
-in `relic-queries/` beside `alloc-db`. Copy the helpers and data to
-`alloc-demo/` so you can edit the list without changing the repository.
-Add one name per line. Put `--query-library` before `query` to select the copy.
-
-```sh
-mkdir alloc-demo &&
-  cp -R relic-queries/lib relic-queries/data alloc-demo/ &&
-  printf '%s\n' my_malloc >> alloc-demo/data/cpp/alloc_func.facts
-relic --query-library alloc-demo query relic-queries/queries/get_alloc_sites.dl \
-  --db alloc-db
-```
-
-The query now finds all four allocators. Without `--input alloc_func=...`,
-Relic uses `alloc_func.facts` from the database if present. Otherwise, it
-reads `data/cpp/alloc_func.facts` from the selected library.
+To match all four allocators, [add `my_malloc` to a copy of the default
+list](build.md#use-a-local-query-library). Without `--input alloc_func=...`,
+Relic reads `alloc_func.facts` from the database if present. Otherwise,
+it reads `data/cpp/alloc_func.facts` from the selected library.
 
 ## Use the development schema
 
 The image from `main` includes the [schema](../model/schema/cpp.dl)
-for the remaining examples. Unless an example gives other instructions,
-save the C source as `example.c` and the query as `example.dl` in a new
-directory. Run these commands there.
+for the remaining examples. Save the C source as `example.c` and the query
+as `example.dl` beside `relic`. Unless the example gives other instructions,
+run these commands for each new source file.
 
 ```sh
-relic create-db example.c --lang cpp --project-root . -o db
-relic query example.dl --db db
+./relic create-db example.c --lang cpp --project-root . -o db
+./relic query example.dl --db db
 ```
 
 Use a fresh database for each source. The database schema must match
@@ -222,7 +200,7 @@ and the resolved type is `int[1]`.
 
 In C17, a declaration can leave the parameters unspecified. A later
 prototype can give their types. Add `--clang=-std=c17` to the
-`relic create-db` command for this example. In C23, `int f();` declares
+`./relic create-db` command for this example. In C23, `int f();` declares
 a function with no parameters and conflicts with line 2.
 
 ```c
@@ -523,7 +501,7 @@ The range in `locations` can include a declaration name or omit a type
 operand. Use `macro_dependencies` to find which macros supply the type.
 For example, this C23 declaration uses macros for the width of an
 integer and the name of an array. Add `--clang=-std=c23` to the
-`relic create-db` command for this example.
+`./relic create-db` command for this example.
 
 ```c
 #define WIDTH 17
@@ -607,7 +585,7 @@ result(id, value) :- exprs(id, "StringLiteral", _), const_values(id, value, _).
 ```
 
 The CLI and server read each JSON tuple as one row. Add `--format json`
-to `relic query`. The two rows have the values `"a\tb\n"` and `"a\tb\\n"`.
+to `./relic query`. The two rows have the values `"a\tb\n"` and `"a\tb\\n"`.
 JSON represents a newline as `\n` and a backslash followed by `n` as `\\n`.
 The table view escapes control characters and backslashes to keep each
 result on one line. For your own queries, use JSON output for any symbol
@@ -700,7 +678,7 @@ including earlier ones that a later entry replaces.
 
 Suppose a build compiles the same file with `-DFLAG=1` and `-DFLAG=0`.
 To find out which command selects each declaration, save this source
-as `example.c` in a new directory.
+as `example.c` in the directory that contains `relic`.
 
 ```c
 #if FLAG
@@ -725,7 +703,7 @@ print(json.dumps([
     for flag in (1, 0)
 ]))
 PY
-relic create-db --compile-commands . --lang cpp --project-root . -o db
+./relic create-db --compile-commands . --lang cpp --project-root . -o db
 ```
 
 Each distinct combination of source path, working directory and ordered
@@ -756,7 +734,7 @@ result(flag, name) :-
     variables(var, name, "Global", _, _).
 ```
 
-Run `relic query example.dl --db db`. The two rows are
+Run `./relic query example.dl --db db`. The two rows are
 `-DFLAG=1  first` and `-DFLAG=0  second`. The final `1`
 in `compilations` selects commands that Clang processed successfully.
 
@@ -778,27 +756,10 @@ Suppose a build precompiles `common.h` once and uses `common.pch` to
 compile `a.c` and `b.c`. Relic can identify the source files that
 loaded the precompiled header (PCH).
 
-Build `common.pch` with the same Clang build that Relic uses for
-extraction. With Docker, use `clang-22` inside the same Relic image.
-Clang can reject a PCH from the host even when the major version matches.
-Use the same language standard, target and macro definitions when you
-build and load the PCH. Keep `common.h`, its included headers and
-`common.pch` available at the paths the compiler used.
+[Build `common.pch`](build.md#build-a-precompiled-header) with the same
+Clang build that Relic uses. In `compile_commands.json`, use
+`-include-pch common.pch` for `a.c` and `b.c`.
 
-From the project directory that contains `common.h`, run Clang in the
-image. Give Docker the same physical working directory as the launcher.
-For rootless Docker, use `--user 0:0`.
-
-```sh
-project=$(pwd -P)
-docker run --rm --platform linux/amd64 --network none \
-  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
-  -v "$project:$project" -w "$project" --entrypoint clang-22 \
-  "${RELIC_IMAGE:-ghcr.io/relicstack/relic:main}" -x c-header common.h -o common.pch
-```
-
-The command writes `common.pch` beside `common.h`. In
-`compile_commands.json`, use `-include-pch common.pch` for `a.c` and `b.c`.
 Join the compilation ID in `precompiled_headers` to `compilations`
 to find the main source file for each load.
 
@@ -873,7 +834,7 @@ database. Run the command in the project directory that contains
 The source and build paths in that file must be available inside Docker.
 
 ```sh
-relic create-db --compile-commands . \
+./relic create-db --compile-commands . \
   --lang cpp --project-root . -o partial-db --allow-partial
 ```
 

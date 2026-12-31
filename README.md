@@ -20,40 +20,29 @@ to edit, run and debug queries on sample code.
 
 ## Quickstart with Docker
 
-Use Bash, curl and a local Docker installation that can run
-`linux/amd64` containers. The native tools run on Linux.
-
 ### Install the launcher
 
-Download the [`relic` script](scripts/relic) and the published
-image from `main`. The image includes the engine, schema and query library.
-For a release, use the instructions at the matching Git tag.
+Pull the image and save the [Relic script](scripts/relic) in your project directory.
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-curl -fsSL https://raw.githubusercontent.com/relicstack/relic/main/scripts/relic \
-  -o "$HOME/.local/bin/relic"
-chmod +x "$HOME/.local/bin/relic"
-export PATH="$HOME/.local/bin:$PATH"
 docker pull --platform linux/amd64 ghcr.io/relicstack/relic:main
+curl -fsSLO https://raw.githubusercontent.com/relicstack/relic/main/scripts/relic
+chmod +x relic
 ```
 
 ### Find calls to a function
 
-To find calls to `emit`, run these commands in the directory that contains
-[`example.c`](https://raw.githubusercontent.com/relicstack/relic-queries/main/tests/cpp/get_callers/example.c).
-For your own code, replace `example.c` with your file name and `emit` with
-the function name. The Docker image includes `get_callers.dl`.
+Save [`example.c`](https://raw.githubusercontent.com/relicstack/relic-queries/main/tests/cpp/get_callers/example.c)
+and [`get_callers.dl`](https://raw.githubusercontent.com/relicstack/relic-queries/main/queries/get_callers.dl)
+beside the script. Run these commands to find calls to `emit`.
 
 ```sh
-relic create-db example.c --lang cpp --project-root . -o example-db
-relic query /relic/queries/queries/get_callers.dl --db example-db --input target_name=emit
+./relic create-db example.c --lang cpp --project-root . -o example-db
+./relic query get_callers.dl --db example-db --input target_name=emit
 ```
 
-In the example, `send_pair` calls `emit` twice on line 3. On line 10,
-`publish` calls `emit` through the function pointer `callback`. Look for
-these three rows in any order. The `file` column shows the full path to
-`example.c`.
+Expect three rows in any order. The `file` column shows the full path
+to `example.c`, shortened here for readability.
 
 ```text
 caller     file           beg_line  end_line  beg_col
@@ -62,8 +51,14 @@ send_pair  .../example.c  3         3         14
 publish    .../example.c  10        10        5
 ```
 
-Reuse `example-db` for [your own query](docs/writing-a-query.md).
-Add `--format json` to a query command for machine-readable results.
+`send_pair` calls `emit` twice on line 3. The `beg_col` values show where
+each call starts, at columns 5 and 14. On line 10, `publish` calls
+`callback(3)`. Relic finds this call because `callback` points to `emit`.
+
+For your own code, replace `example.c` with your file name and `emit`
+with the function name. Reuse `example-db` for
+[your own query](docs/writing-a-query.md). Add `--format json` to the
+query command for machine-readable results.
 
 ## Explore and contribute
 
