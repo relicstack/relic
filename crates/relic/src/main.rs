@@ -52,6 +52,9 @@ enum Command {
         /// Supply a key=value input, for example, --input target_name=run. Repeat for more inputs.
         #[arg(long = "input", value_parser = parse_kv)]
         inputs: Vec<(String, String)>,
+        /// Read one row per line from a file. Repeat to combine files.
+        #[arg(long = "input-file", value_name = "RELATION=PATH", value_parser = parse_kv)]
+        input_files: Vec<(String, String)>,
         /// Select the output format.
         #[arg(long, value_enum, default_value_t = Format::Table)]
         format: Format,
@@ -85,7 +88,7 @@ enum Format {
     Json,
 }
 
-// Read one `key=value` pair from --input.
+// Split `--input` and `--input-file` at the first `=` to keep any `=` in the value or path.
 fn parse_kv(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -121,9 +124,11 @@ fn main() -> anyhow::Result<()> {
             query,
             db,
             inputs,
+            input_files,
             format,
         } => {
-            let output = relic_core::run_query(&cfg, &query, &db, &inputs)?;
+            let output =
+                relic_core::run_query_with_files(&cfg, &query, &db, &inputs, &input_files)?;
             let rendered = match format {
                 Format::Table => relic_core::render_table(&output),
                 Format::Json => relic_core::render_json(&output),
@@ -150,4 +155,42 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_keeps_literal_values_separate_from_input_files() {
+        let cli = Cli::try_parse_from([
+            "relic",
+            "query",
+            "query.dl",
+            "--db",
+            "db",
+            "--input-file",
+            "names=first list.txt",
+            "--input",
+            "names=first list.txt",
+            "--input-file=names=second=list.txt",
+        ])
+        .unwrap();
+        let Command::Query {
+            inputs,
+            input_files,
+            ..
+        } = cli.cmd
+        else {
+            panic!("expected the query command");
+        };
+        assert_eq!(inputs, [("names".into(), "first list.txt".into())]);
+        assert_eq!(
+            input_files,
+            [
+                ("names".into(), "first list.txt".into()),
+                ("names".into(), "second=list.txt".into()),
+            ]
+        );
+    }
 }
