@@ -8,10 +8,10 @@
 > **Relic 0.1 is an early preview for C on Linux.** The CLI, fact schema
 > and query results can change. See the [known limitations](docs/limitations.md).
 
-Relic is an open-source code analysis engine. It uses Clang to turn a
-build into a database of functions, calls, types and other facts. You can
-run [Soufflé](https://souffle-lang.github.io/) Datalog queries against the
-database.
+Relic is an open-source code analysis engine. It uses your project's
+build settings to analyze source code. It stores facts about functions,
+calls and types in a database. You can run
+[Soufflé](https://souffle-lang.github.io/) Datalog queries against the database.
 
 CodeQL inspired Relic. Our long-term goal is to match its analysis coverage
 and eventually surpass it. Relic is not a toy, see [the TPM example](docs/example.md) or try the [Relic Playground](https://relicstack.github.io/relic-playground/) to edit, run and debug queries on sample codes.
