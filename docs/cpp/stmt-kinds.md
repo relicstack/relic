@@ -1,7 +1,13 @@
 # Statement kinds
 
+The braces around a branch change the parent of the call inside it.
+Consider a function that sends a message only when `ready` is true.
+
 ```c
-if (ready) { send(); }
+void send(void);
+void notify(int ready) {
+    if (ready) { send(); }
+}
 ```
 
 The `if` is an `IfStmt`. Its `then` child is a `CompoundStmt`, the block
@@ -19,14 +25,31 @@ stmts(block, "CompoundStmt", fn),
 stmt_child(block, first, 0, fn)
 ```
 
-To handle either spelling, start at the `then` child and use the query
-library's `descendant_or_self` helper. A child can be a statement or an
-expression. Look up its ID in `stmts` or `exprs` respectively.
+In `notify`, `first` is the ID of `send()`. Without braces, there is no
+`CompoundStmt` for the branch. To find the call in both forms, use
+these conditions with the query library.
+
+```souffle
+stmts(branch, "IfStmt", fn),
+stmt_role(branch, part, "then", fn),
+descendant_or_self(part, call),
+exprs(call, "CallExpr", fn)
+```
+
+With braces, `descendant_or_self` finds the call inside the block.
+Without braces, `part` and `call` have the same ID. A child can be a
+statement in `stmts` or an expression in `exprs`.
+
+Child indexes start at 0. Empty positions count. For example, in
+`for (;;) break;`, the body has index 4. Use `stmt_role` with the role
+`body` to find the body without counting empty positions.
 
 The tables list common kinds. Run `cut -f2 stmts.facts | sort -u` inside
 a database to see the names that occur in that build.
 
 ## Core C statements
+
+These kinds can occur in C and C++. Some require compiler extensions.
 
 | kind | example / meaning |
 |---|---|
@@ -47,7 +70,8 @@ a database to see the names that occur in that build.
 | `IndirectGotoStmt` | `goto *p;` (GNU computed goto) |
 | `LabelStmt` | `label: ...` a labeled statement |
 | `AttributedStmt` | `[[likely]] stmt;`, `__attribute__((fallthrough));` |
-| `GCCAsmStmt` | `asm("nop")` GNU inline assembly |
+| `GCCAsmStmt` | `asm("nop");` GNU inline assembly |
+| `CapturedStmt` | a region that Clang captures for a directive such as `#pragma omp parallel` |
 
 ## C++ statements
 
@@ -61,11 +85,11 @@ a database to see the names that occur in that build.
 | `CXXCatchStmt` | `catch (E &e) { ... }` |
 | `CoreturnStmt` | `co_return e;` |
 | `CoroutineBodyStmt` | *(internal)* the synthesized body of a coroutine |
-| `CapturedStmt` | *(internal)* a captured region (OpenMP / Clang blocks) |
 
 ## Microsoft / structured exception handling
 
-Appear only in MS-compatibility mode (`-fms-extensions`).
+These statements require Microsoft extensions. Use `-fms-extensions`
+on a target that supports the statement.
 
 | kind | example / meaning |
 |---|---|

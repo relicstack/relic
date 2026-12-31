@@ -1,32 +1,42 @@
 # Writing a query
 
-Start with this call in [callgraph.c](../tests/cpp/callgraph.c#L10-L13).
+Which functions call `emit`? The [example source](https://github.com/relicstack/relic-queries/blob/main/tests/cpp/get_callers/example.c)
+contains two direct calls and an indirect call.
 
 ```c
-void mid(int x) {
-    void (*fp)(int) = leaf;
-    fp(x);
+void emit(int);
+void send_pair(void) {
+    emit(1); emit(2);
 }
+void retry(int i) {
+    if (i) retry(i - 1);
+}
+void publish(void) {
+    void (*callback)(int) = emit;
+    callback(3);
+}
+void idle(void) {}
 ```
 
-The call spells the target as `fp`. Our query will look for `leaf` and
-report `mid` and the position of `fp(x)`.
-
-Run the commands from the engine directory after you build Relic and check
-out the query library under `queries/`. See the [README](../README.md).
+The call on line 10 names `callback`. Line 9 initializes this function
+pointer with the address of `emit`. We want a query that finds this
+call and distinguishes the two calls on line 3.
 
 ## Extract the example
 
-```sh
-./target/release/relic create-db tests/cpp/callgraph.c --lang cpp --project-root tests/cpp -o example-db
-```
+Skip this step if you already created `example-db` for this file in the
+[Docker quickstart](../README.md#find-calls-to-a-function).
 
-The same database also contains `twice_same_line`. Two calls there share a
-line number. We will use the column number to tell them apart.
+Save the C code above as `example.c` in a new directory. Run this command
+there to create the database.
+
+```sh
+relic create-db example.c --lang cpp --project-root . -o example-db
+```
 
 ## Choose the facts
 
-Open the [C and C++ schema](../model/schema/cpp.dl). A relation is a table.
+Open the [fact schema](../model/schema/cpp.dl). A relation is a table.
 Each `.decl` lists its columns in order. These relations identify a call
 and its enclosing function.
 
@@ -35,14 +45,21 @@ and its enclosing function.
 | `calls(call_id, caller_id, callee_id, kind)` | The call expression and the function that contains it |
 | `functions(func_id, name, kind, is_variadic)` | The name of a function identified by ID |
 
-Use the helpers in `queries/lib/stdlib.dl` for two more steps.
+The image supplies [`lib/stdlib.dl`](https://github.com/relicstack/relic-queries/blob/main/lib/stdlib.dl).
+Use two helpers from this file.
 `call_get_target_name` resolves direct calls and known indirect targets.
 `get_location` returns the file, start line, end line, start column and end
 column for a node ID.
 
 ## Join the facts
 
-Save the following text in `who_calls.dl` in the engine directory.
+Save the rule below as `who_calls.dl` beside `example.c`. Run the query
+from the same directory. The launcher shares the current directory and
+its contents with Docker. If you save the query in `rules/`, pass
+`rules/who_calls.dl` to `relic query`. The image supplies the files for
+`#include "lib/stdlib.dl"` and `#include "schema/cpp.dl"`.
+Check for matching files beside the query and in the working directory.
+The preprocessor searches these locations first for quoted includes.
 
 ```souffle
 #include "lib/stdlib.dl"
@@ -63,41 +80,103 @@ result(caller, line, column) :-
 
 ## Trace one row
 
-Read the rule from top to bottom for the call on line 12. Each repeated
+Read the rule from top to bottom for the call on line 10. Each repeated
 variable joins two tables on the same value. Each `_` ignores one column.
 
 | Condition | Value it supplies |
 | --- | --- |
-| `target_name` | The command line supplies `leaf`. |
-| `call_get_target_name` | One possible `call` is the expression `fp(x)`. |
+| `target_name` | The command line supplies `emit`. |
+| `call_get_target_name` | One possible `call` is the expression `callback(3)`. |
 | `calls` | The same `call` gives us the ID of the enclosing function. |
-| `functions` | The name for that `caller_id` is `mid`. |
-| `get_location` | The position of `call` is line 12, column 5. |
+| `functions` | The name for that `caller_id` is `publish`. |
+| `get_location` | The position of `call` is line 10, column 5. |
 
-Joining the location on `caller_id` would give you the start of `mid`.
+Joining the location on `caller_id` would give you the start of `publish` on line 8.
 See [how IDs work](cpp/ids.md) for a second example.
 
 ## Run and check the result
 
 ```sh
-./target/release/relic query who_calls.dl --db example-db --input target_name=leaf
+relic query who_calls.dl --db example-db --input target_name=emit
 ```
 
-Expect five rows in any order.
+Expect three rows in any order.
 
 ```text
-caller           line  column
-mid              12    5
-twice_same_line  46    5
-twice_same_line  46    14
-twice_same_line  47    5
-nested_args      53    26
+caller     line  column
+send_pair  3     5
+send_pair  3     14
+publish    10    5
 ```
 
-The two calls on line 46 have different columns. If you omit the column
+The two calls on line 3 have different columns. If you omit the column
 from the output, Soufflé merges those rows. When you extend the example
 to several files, include the file name as well. For scripts, append
 `--format json` to the query command.
+
+## Choose the allocator list
+
+The [allocation example](https://github.com/relicstack/relic-queries/blob/main/tests/cpp/get_alloc_sites/sample.c)
+uses `malloc`, `calloc`, `realloc` and a project function called `my_malloc`.
+The query `get_alloc_sites.dl` reads allocator names from the input
+relation `alloc_func`. It returns one row per argument of each matching
+call.
+
+Save [`sample.c`](https://raw.githubusercontent.com/relicstack/relic-queries/main/tests/cpp/get_alloc_sites/sample.c)
+in a new project directory. Use the [Docker launcher](../README.md#install-the-launcher)
+to run these commands there.
+
+```sh
+relic create-db sample.c --lang cpp --project-root . -o alloc-db
+relic query /relic/queries/queries/get_alloc_sites.dl --db alloc-db
+```
+
+The [bundled list](https://github.com/relicstack/relic-queries/blob/main/data/cpp/alloc_func.facts)
+matches `malloc`, `calloc` and `realloc`. To replace the list for one run,
+give one `--input` per name. Relic treats a file path as an allocator name.
+
+```sh
+relic query /relic/queries/queries/get_alloc_sites.dl --db alloc-db \
+  --input alloc_func=malloc --input alloc_func=my_malloc
+```
+
+Only `malloc` and `my_malloc` match this time. The result includes
+`my_malloc(n)` on line 9.
+
+### Use a local list (optional)
+
+To keep an extra name for later runs, put a copy of the
+[query repository](https://github.com/relicstack/relic-queries)
+in `relic-queries/` beside `alloc-db`. Copy the helpers and data to
+`alloc-demo/` so you can edit the list without changing the repository.
+Add one name per line. Put `--query-library` before `query` to select the copy.
+
+```sh
+mkdir alloc-demo &&
+  cp -R relic-queries/lib relic-queries/data alloc-demo/ &&
+  printf '%s\n' my_malloc >> alloc-demo/data/cpp/alloc_func.facts
+relic --query-library alloc-demo query relic-queries/queries/get_alloc_sites.dl \
+  --db alloc-db
+```
+
+The query now finds all four allocators. Without `--input alloc_func=...`,
+Relic uses `alloc_func.facts` from the database if present. Otherwise, it
+reads `data/cpp/alloc_func.facts` from the selected library.
+
+## Use the development schema
+
+The image from `main` includes the [schema](../model/schema/cpp.dl)
+for the remaining examples. Unless an example gives other instructions,
+save the C source as `example.c` and the query as `example.dl` in a new
+directory. Run these commands there.
+
+```sh
+relic create-db example.c --lang cpp --project-root . -o db
+relic query example.dl --db db
+```
+
+Use a fresh database for each source. The database schema must match
+the engine's schema exactly.
 
 ## Find the type of a variable declaration
 
@@ -115,7 +194,7 @@ pairs each line with both types. Use the declaration ID to find the type
 on each line. The query compares the declared type with the type that
 the compiler resolved after it read earlier declarations and initializers.
 
-```datalog
+```souffle
 #include "lib/stdlib.dl"
 
 .decl result(file:symbol, line:number, declared:symbol, resolved:symbol)
@@ -126,11 +205,14 @@ result(file, line, declared, resolved) :-
     get_location(d, file, line, _, _, _).
 ```
 
-The two types agree on both lines. The first line gives `int[]` and the
-second gives `int[10]`. If you add `extern int values[];` on line 3, the
+On each line, the declared type and the resolved type are the same.
+Line 1 gives `int[]` and line 2 gives `int[10]`.
+If you add `extern int values[];` on line 3, the
 declared type is `int[]`. The compiler already knows the length, so the
-resolved type is `int[10]`. Both columns use canonical types. For example,
-`typedef int Count; Count values;` gives `int` in both columns.
+resolved type is `int[10]`.
+
+Both columns use the underlying type for an alias. For example, a file
+with only `typedef int Count; Count values;` gives `int` in both columns.
 
 The compiler can also supply a length at the end of a C source file.
 If the file contains only `int values[];`, the declared type is `int[]`
@@ -139,8 +221,9 @@ and the resolved type is `int[1]`.
 ## Find the function type at each declaration
 
 In C17, a declaration can leave the parameters unspecified. A later
-prototype can give their types. These three declarations refer to the
-same function.
+prototype can give their types. Add `--clang=-std=c17` to the
+`relic create-db` command for this example. In C23, `int f();` declares
+a function with no parameters and conflicts with line 2.
 
 ```c
 int f();
@@ -152,7 +235,7 @@ Join `func_decl_types` on the declaration ID to find the complete type
 that Clang resolved on each line. Use `func_prototypes` to see whether
 each declaration has a written prototype, an inherited prototype or none.
 
-```datalog
+```souffle
 #include "schema/cpp.dl"
 
 .decl result(line:number, signature:symbol, prototype:symbol)
@@ -193,10 +276,11 @@ int read_count(int *p) { return p[0]; }
 ```
 
 Start with the declaration ID in `func_decls`. Join the return type and
-the parameter list on that ID. Each parameter also has its own site ID.
-Use that ID to read the type before and after the conversion to a pointer.
+the parameter list on that ID. Each written parameter has a separate
+declaration ID, `site`. Use `site` to read the type before and after
+the conversion to a pointer.
 
-```datalog
+```souffle
 #include "schema/cpp.dl"
 
 .decl result(line:number, spelling:symbol, param:symbol, declared:symbol, received:symbol)
@@ -214,41 +298,69 @@ result(line, spelling, param, declared, received) :-
 | 3 | `Count` | `values` | `int[4]` | `int *` |
 | 4 | `int` | `p` | `int *` | `int *` |
 
-The first result points to `read_count` on line 3. Use `get_location`
+The row for `values` points to `read_count` on line 3. Use `get_location`
 from `lib/stdlib.dl` for the whole declaration, which starts on line 2.
 In `decl_names`, a name passed as a macro argument points to the argument.
 If the macro supplies the name, the range covers its invocation and
 `from_macro` is `1`.
 
 For a field or an enumerator, join `decl_names` with
-`member_decls(site, member)` on the site ID. Use `member` to find uses
+`member_decls(site, member)` on the declaration ID. Use `member` to find uses
 of the same field or enumerator. Use `compilation_nodes(unit, site)`
 to find the command that selected the name.
 
 ## Find the function that declares a local type
 
-A local record can contain another record. For example, the declaration
-of `Inner` below has no separate statement.
+A function can declare a structure inside another structure. In `f`,
+the declaration of `Inner` has no separate statement. Its field `n`
+uses the local type alias `Count`.
 
 ```c
 void f(void) {
-    struct Outer { struct Inner { int n; } item; };
+    typedef int Count;
+    struct Outer { struct Inner { Count n; } item; };
 }
 ```
 
-Join `tag_decls(site, _, "Inner", _)` with `type_decl_functions(site, f)`.
-The function ID identifies `f`. The immediate scope in `type_decl_scopes`
-is `"Record"`. Use `typedef_decls` in place of `tag_decls` for a local alias.
+For a structure, `tag_decls` gives the name directly. For a type alias,
+`typedef_decls` gives only the declaration ID and the alias ID. Join
+`typedefs` on the alias ID to find the name. For both kinds of type,
+join `type_decl_functions` on the declaration ID to find the function.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl type_name(d:Id, name:symbol)
+type_name(d, name) :- tag_decls(d, _, name, _).
+type_name(d, name) :- typedef_decls(d, a), typedefs(a, name, _, _).
+
+.decl result(name:symbol, scope:symbol, owner:symbol)
+.output result
+result(name, scope, owner) :-
+    type_name(d, name),
+    type_decl_scopes(d, scope),
+    type_decl_functions(d, fn),
+    functions(fn, owner, _, _).
+```
+
+All three declarations have `f` as their owner. The immediate scope
+of `Outer` and `Count` is `"Function"`. The scope of `Inner` is
+`"Record"` because `Outer` contains its declaration.
 
 ## Follow a predefined function name
 
-In `const char *run(void) { return __func__; }`, the compiler supplies
-an array that contains `"run"` and a terminating zero. The programmer
-did not declare a local variable. Use `predefined_names` to find the
-array. Each use in the same body has a separate expression ID and
-shares the array ID for that identifier.
+The compiler supplies the function name as an array of characters.
+In this example, the array contains `"run"` and a terminating zero.
 
-```datalog
+```c
+const char *run(void) { return __func__; }
+```
+
+The array has no written declaration in `var_decls`. Use `predefined_names`
+to find the array. Each use of `__func__` in the same body has a separate
+expression ID and shares the same array ID.
+
+```souffle
 #include "schema/cpp.dl"
 
 .decl result(identifier:symbol, value:symbol, elements:number)
@@ -306,12 +418,17 @@ field declared outside the project can have a name and a position in
 
 ## Find a call inside a macro argument
 
-Suppose a macro checks two calls on different lines.
+The argument of `CHECK` contains two calls on different lines.
+A query needs a separate location for each call to `check`.
 
 ```c
 #define CHECK(x) sink(x)
-CHECK(check(a) ||
-      check(b));
+int check(int);
+void sink(int);
+void run(int a, int b) {
+    CHECK(check(a) ||
+          check(b));
+}
 ```
 
 Use `get_location` to highlight each call to `check`. Use
@@ -335,15 +452,19 @@ result(call_id, name, file, line, col, outer_line, outer_col) :-
     get_expansion_location(call_id, file, outer_line, _, outer_col, _).
 ```
 
+The two calls to `check` start at column 11 on lines 5 and 6.
+Both have `outer_line = 5` and `outer_col = 5`. The call to `sink`
+starts at line 5, column 5 with both helpers.
+
 The schema relation `written_locations` supplies the range for
 `get_location`. The relation `locations` supplies the range for
 `get_expansion_location`. Both relations use a file ID and put each
 column immediately after the corresponding line.
 
-Use `macro_arg_locations` alone to select only expressions with a
-written argument range. Keep the expression ID when counting calls.
-If a macro uses its argument twice, both calls can point to the same
-source text.
+Join `macro_arg_locations` to `calls` on the expression ID to select
+only calls with a written argument range. Keep the expression ID when
+counting calls. If a macro uses its argument twice, both calls can
+point to the same source text.
 
 ## Find the macros that affect a C call
 
@@ -375,13 +496,14 @@ result(line, col, name, kind) :-
     macro_uses(use, name, _, "expansion").
 ```
 
-The query finds three calls on line 5.
+The query finds three calls on line 5. The column gives the start
+of each call. For example, column 22 points to `f` in `f(1 SEP 2)`.
 
-| Call | Macro | Kind | Meaning |
-| --- | --- | --- | --- |
-| `f(1 SEP 2)` | `SEP` | `Partial` | The expansion supplies the comma. Neither argument uses the comma. |
-| `f(1 EMPTY, 2)` | `EMPTY` | `Invocation` | The invocation lies inside the call. It supplies no parser token. |
-| `CALL` | `CALL` | `Full` | The expansion supplies the entire call. |
+| `line` | `col` | `name` | `kind` | Meaning |
+| --- | --- | --- | --- | --- |
+| 5 | 22 | `SEP` | `Partial` | The expansion supplies the comma. Neither argument uses the comma. |
+| 5 | 35 | `EMPTY` | `Invocation` | In `f(1 EMPTY, 2)` the macro supplies no token to the parser. |
+| 5 | 51 | `CALL` | `Full` | The expansion supplies the entire call. |
 
 Use `macro_generated_by` to find the macro that supplies the main
 token of an operation. For a call, the main token is the closing
@@ -400,7 +522,8 @@ In this example, `T` supplies the type and `from_macro` is `0`.
 The range in `locations` can include a declaration name or omit a type
 operand. Use `macro_dependencies` to find which macros supply the type.
 For example, this C23 declaration uses macros for the width of an
-integer and the name of an array.
+integer and the name of an array. Add `--clang=-std=c23` to the
+`relic create-db` command for this example.
 
 ```c
 #define WIDTH 17
@@ -464,9 +587,16 @@ join `offset_fields` on `site_id` to `macro_dependencies` on `node_id`.
 
 ## Return string literals
 
-A C string can contain tabs and newlines. Use Soufflé's JSON file output
-when a result includes the literal value. The default output uses a tab
-between fields and a newline between rows.
+A C string can contain tabs and newlines. For example, the first string
+below ends in a newline. The second ends in a backslash and the letter `n`.
+
+```c
+const char *line = "a\tb\n";
+const char *text = "a\tb\\n";
+```
+
+Use Soufflé's JSON file output to keep each literal in one cell.
+The default output uses a tab between fields and a newline between rows.
 
 ```souffle
 #include "schema/cpp.dl"
@@ -476,22 +606,22 @@ between fields and a newline between rows.
 result(id, value) :- exprs(id, "StringLiteral", _), const_values(id, value, _).
 ```
 
-The CLI and server read each JSON tuple as one row. With `--format json`,
-a newline is encoded as `\n` and a literal backslash followed by n as `\\n`.
+The CLI and server read each JSON tuple as one row. Add `--format json`
+to `relic query`. The two rows have the values `"a\tb\n"` and `"a\tb\\n"`.
+JSON represents a newline as `\n` and a backslash followed by `n` as `\\n`.
 The table view escapes control characters and backslashes to keep each
 result on one line. For your own queries, use JSON output for any symbol
 that may include a tab or newline. A plain `.output result` can silently
 split one value across several fields or rows.
 
-Schema 8 stores `const_values.facts` as a JSON array of rows. Each row
-contains an expression ID, a string and a function ID. The other inputs
-still use tab-separated fields. Rebuild older databases before running
-queries. A regular expression that uses a dot to match any character can
-stop at a newline. Use `contains()` for substring checks.
+Relic stores `const_values.facts` as a JSON array of rows. Each row
+contains an expression ID, a string and a function ID. The other fact
+files use tab-separated fields. A dot in a regular expression can
+stop at a newline. Use `contains` for substring checks.
 
-This column represents text. Invalid UTF-8 in a narrow string becomes the
-Unicode replacement character. Non-ASCII code units in wide strings appear
-as `?`. Use the source spelling when you need to inspect byte escapes.
+The `value` column represents text. Relic replaces invalid UTF-8 in a
+narrow string with the Unicode replacement character. Non-ASCII code
+units in wide strings appear as `?`. Read the source to check byte escapes.
 
 ## Find an enum constant
 
@@ -504,7 +634,7 @@ int val = V;
 int other = ALIAS;
 ```
 
-In schema 3, follow the initializer expression to the constant it names.
+Follow the initializer expression to the constant it names.
 Joining on the value alone would match both constants for each variable.
 
 ```souffle
@@ -526,7 +656,9 @@ the expression's children.
 
 ## Follow a nested initializer
 
-Which array element receives `3` in the [nested initializer fixture](../tests/cpp/extractor/nested_initializers/unit.c)?
+The [nested initializer example](../tests/cpp/extractor/nested_initializers/unit.c)
+mixes named fields and values without field names. Which elements of
+`items` receive a value for the field `b`?
 
 ```c
 struct Pair { int a, b; };
@@ -559,14 +691,16 @@ two values fill `items[3].a` and `items[3].b`. The final `6` goes into
 `outer.tail`.
 
 Relic gives each inner list an ID even when the source omits braces.
-The location of that list starts at its first entry. Use the leaf
-expression for the location and text of a specific value. For repeated
-designators, the facts retain each written value, including earlier
-ones that a later entry replaces.
+The location of that list starts at its first entry. Use `expr` from
+the last `field_inits` join for the location and text of the value.
+For repeated designators, the facts retain each written value,
+including earlier ones that a later entry replaces.
 
 ## Compare compilations
 
-Suppose a build compiles this file twice, with `-DFLAG=1` and `-DFLAG=0`.
+Suppose a build compiles the same file with `-DFLAG=1` and `-DFLAG=0`.
+To find out which command selects each declaration, save this source
+as `example.c` in a new directory.
 
 ```c
 #if FLAG
@@ -576,17 +710,36 @@ int second;
 #endif
 ```
 
-Since schema 2, each distinct combination of source path, working directory
-and ordered arguments gets a compilation ID. Identical commands count once.
-For a compilation database, `relic-db.json` lists each source path once.
-Rebuild older databases to get the new facts.
+Run the following commands in that directory. Python 3 writes both
+commands to `compile_commands.json`. Relic extracts both compilations
+into a single database.
+
+```sh
+python3 - > compile_commands.json <<'PY'
+import json
+from pathlib import Path
+
+print(json.dumps([
+    {"directory": str(Path.cwd()), "file": "example.c",
+     "arguments": ["clang", f"-DFLAG={flag}", "-c", "example.c"]}
+    for flag in (1, 0)
+]))
+PY
+relic create-db --compile-commands . --lang cpp --project-root . -o db
+```
+
+Each distinct combination of source path, working directory and ordered
+arguments gets a compilation ID. Identical commands count once.
+In this example, `relic-db.json` lists `example.c` once and
+`compilations` has two rows.
 
 Use `compilation_original_args` to see an argument such as `@flags.rsp`
 and `compilation_args` to find the flags it supplied. Join by compilation
 ID. Expanding one argument into several shifts the later indexes.
 A command that lists the same flags directly has its own ID.
 
-Use the same `unit` for the argument and the declaration site.
+Save this query as `example.dl`. Use the same compilation ID, `unit`,
+for the argument and the declaration.
 
 ```souffle
 #include "schema/cpp.dl"
@@ -603,7 +756,8 @@ result(flag, name) :-
     variables(var, name, "Global", _, _).
 ```
 
-The two rows are `-DFLAG=1  first` and `-DFLAG=0  second`. The final `1`
+Run `relic query example.dl --db db`. The two rows are
+`-DFLAG=1  first` and `-DFLAG=0  second`. The final `1`
 in `compilations` selects commands that Clang processed successfully.
 
 Function and variable IDs can refer to the same entity across files.
@@ -613,16 +767,42 @@ can belong to multiple compilations. Relic stores consecutive IDs together
 in `compilation_node_ranges` and expands them when a query uses
 `compilation_nodes`.
 
-The database stores arguments supplied by Clang tooling. Check them for
+Clang can remove a compiler wrapper before Relic records the arguments.
+If Relic cannot interpret the wrapper options, it omits the argument
+rows and marks the command as failed. Check recorded arguments for
 sensitive macro values and private paths before sharing a database.
 
 ### Precompiled headers
 
 Suppose a build precompiles `common.h` once and uses `common.pch` to
-compile `a.c` and `b.c`. To find the files that actually loaded the PCH,
-join its compilation ID to the main source file.
+compile `a.c` and `b.c`. Relic can identify the source files that
+loaded the precompiled header (PCH).
 
-```prolog
+Build `common.pch` with the same Clang build that Relic uses for
+extraction. With Docker, use `clang-22` inside the same Relic image.
+Clang can reject a PCH from the host even when the major version matches.
+Use the same language standard, target and macro definitions when you
+build and load the PCH. Keep `common.h`, its included headers and
+`common.pch` available at the paths the compiler used.
+
+From the project directory that contains `common.h`, run Clang in the
+image. Give Docker the same physical working directory as the launcher.
+For rootless Docker, use `--user 0:0`.
+
+```sh
+project=$(pwd -P)
+docker run --rm --platform linux/amd64 --network none \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -v "$project:$project" -w "$project" --entrypoint clang-22 \
+  "${RELIC_IMAGE:-ghcr.io/relicstack/relic:main}" -x c-header common.h -o common.pch
+```
+
+The command writes `common.pch` beside `common.h`. In
+`compile_commands.json`, use `-include-pch common.pch` for `a.c` and `b.c`.
+Join the compilation ID in `precompiled_headers` to `compilations`
+to find the main source file for each load.
+
+```souffle
 #include "schema/cpp.dl"
 
 .decl result(source:symbol, binary_path:symbol, header:symbol, succeeded:number)
@@ -634,15 +814,16 @@ result(source, binary_path, header, succeeded) :-
     files(main, source), files(artifact, binary_path), files(header_id, header).
 ```
 
-A missing PCH gives no load row. If Clang loads it and then encounters
-a syntax error in `b.c`, the row for `b.c` has `succeeded = 0`.
+If both files load `common.pch`, the query returns a row for each file.
+A missing or incompatible PCH gives no load row. Check `diagnostics`
+for the reason. If Clang loads the PCH and then finds a syntax error
+in `b.c`, the row for `b.c` has `succeeded = 0`.
 
 Use `"build"` to find recorded commands whose output exists and passes
-Clang's validation for that input. Relic reads the existing PCH. Keep
-the build artifacts available during extraction. Two compatible commands
-can name the same output, so a build row cannot prove which command
-created it. With `-save-temps`, the stored input can be a preprocessed
-file such as `common.i`.
+Clang's validation for that input. Relic reads the existing PCH.
+Two compatible commands can name the same output, so a build row
+cannot prove which command created it. With `-save-temps`, the stored
+input can be a preprocessed file such as `common.i`.
 
 ### Failed compilations
 
@@ -657,7 +838,7 @@ includes each message's position so you can sort the errors and notes
 in the order Clang reported them. A bad flag can have no source position,
 so the query uses the main file to identify the command.
 
-```prolog
+```souffle
 #include "schema/cpp.dl"
 
 .decl result(unit:Id, main:symbol, position:number, severity:symbol, message:symbol)
@@ -686,10 +867,14 @@ a warning on the next line can point to line 42 of `generated.c` in
 `diagnostics`. Join `line_directives` to `directives` on the command ID
 and index to see both the requested location and the original source.
 
-To inspect incomplete code, add `--allow-partial` when you create the database.
+To inspect incomplete code, add `--allow-partial` when you create the
+database. Run the command in the project directory that contains
+`compile_commands.json`.
+The source and build paths in that file must be available inside Docker.
 
 ```sh
-./target/release/relic create-db --compile-commands . --lang cpp --project-root . -o db --allow-partial
+relic create-db --compile-commands . \
+  --lang cpp --project-root . -o partial-db --allow-partial
 ```
 
 This keeps any facts Clang produced before the failure. The command still
@@ -705,7 +890,7 @@ and finishes the database in either mode.
 
 - **No rows.** Check the exact input name, then inspect `calls` and
   `functions` in the [Workbench](../tools/workbench/). Step through the
-  rule in Debug to see which condition first drops the row.
+  rule in **Debug** to find the first condition that excludes the row.
 - **Too few rows.** Soufflé returns distinct rows. Add a location or an
   ID to distinguish sites that currently have the same output.
 - **Extra rows.** Check that every table shares the intended ID with

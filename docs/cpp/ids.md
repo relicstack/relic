@@ -2,7 +2,8 @@
 
 An ID is a number that identifies one entity in a Relic database. Start
 with the entity you want to report. A function, one declaration of it and
-a call to it each have their own ID.
+a call to it each have their own ID. The following example uses the
+[development schema](../writing-a-query.md#use-the-development-schema).
 
 ```c
 int twice(int);
@@ -13,7 +14,7 @@ int run(void) { return twice(3); }
 | To find | Use | In this example |
 | --- | --- | --- |
 | The function | `functions(func_id, name, kind, is_variadic)` | One ID for `twice` |
-| Each declaration | `func_decls(decl_id, func_id, is_definition)` | Two sites with flags 0 and 1 |
+| Each declaration | `func_decls(decl_id, func_id, is_definition)` | The prototype has flag 0. The definition has flag 1. |
 | The function type | `func_decl_types(decl_id, type_id)` | Both declarations of `twice` share the type `int (int)` |
 | The parameter | `func_params(param_id, type_id, func_id, index)` | One parameter at index 0 |
 | Each use of `n` | `decl_refs_var(expr_id, var_id, func_id)` | Two expressions with the same variable ID |
@@ -25,8 +26,8 @@ Use `get_location(func_id, ...)` to find the definition. A prototype on
 its own has no definition span. Use `decl_id` for each declaration, or
 `call_id` for the place that calls the function.
 
-Try this in the [Workbench](../../tools/workbench/) with **stdlib** enabled.
-The result includes the prototype on line 1 and the definition on line 2.
+Paste the C example into **Source** in the [Workbench](../../tools/workbench/).
+Keep **stdlib** enabled. Run the following query to find both declarations.
 
 ```souffle
 .decl result(line:number, definition:number)
@@ -37,46 +38,62 @@ result(line, definition) :-
     get_location(site, _, line, _, _, _).
 ```
 
-For variables, `var_decls(decl_id, var_id, kind)` makes the same distinction
-between a declaration site and the variable. Join `func_params.param_id` to
-`variables.var_id` to look up a parameter's name. Two parameters named
-`n` in different functions have different IDs.
+The row `(1, 0)` identifies the prototype on line 1. The row `(2, 1)`
+identifies the definition on line 2. A join on `f` in `get_location`
+would give line 2 for both rows.
+
+For variables, `var_decls(decl_id, var_id, kind)` links each declaration
+to the variable. Join `func_params.param_id` to `variables.var_id` for
+the parameter name in a definition. Use
+`param_decls(site_id, decl_id, index, param_id, name)` to read the name
+in each declaration. The prototype of `twice` gives `""` and the
+definition gives `"n"`. Both rows have the same `param_id`.
+Two parameters named `n` in different functions have different IDs.
 
 ## Read the source span
 
-The [core schema](../../model/schema/core.dl) stores the start and end as
-pairs of coordinates. The helper resolves the file name and groups the
-two lines together. Take care when switching between them.
+In the [core schema](../../model/schema/core.dl), `locations` puts each
+column after its line number. The library helper `get_location` returns
+the file name and puts both line numbers before the columns.
 
 ```text
 locations(node, file_id, start_line, start_column, end_line, end_column)
 get_location(node, file_name, start_line, end_line, start_column, end_column)
 ```
 
-Lines and columns start at 1. Parameter and child indexes start at 0.
-An **ID** of 0 means the entity is absent, for example a call with no
-enclosing function. Check the [schema](../../model/schema/cpp.dl) for the
-meaning of each column.
+Lines and byte columns start at 1. Both ranges include the last byte.
+For a macro, `locations` covers the full invocation. The helper
+`get_location` uses `written_locations` and can identify an
+[expression inside a macro argument](../writing-a-query.md#find-a-call-inside-a-macro-argument).
+
+Parameter and child indexes start at 0. Some ID columns use 0 for a
+missing link. For example, `calls.caller_id` is 0 for a call outside
+a function. Check the [schema](../../model/schema/cpp.dl) for each column.
 
 ## Compare function types across builds
 
 A C header can declare several functions that return the same unnamed
-record. To identify the return type, Relic uses the record's source
-position and a function name. Relic compares the preprocessor conditions
-around each name with those around the record. This includes conditions
-around an `#include` directive. Relic prefers the name with the fewest
-extra conditions. If the counts match, Relic prefers the name that
-shares more conditions with the record.
+structure or union. Relic uses the source position of this record and
+one function name to identify the return type. Build options can omit
+some names, so Relic tries to select a name that stays in both builds.
 
-If several names qualify, Relic prefers a name written directly in the
-declaration. If all the names come from macros, Relic applies the same
-rule to the conditions around their definitions. It checks nested
-expansions from the inside out. A shorter expansion has no extra
-conditions at the remaining levels. Relic uses the first name in
-source order to break a tie.
+Relic applies these rules in order to select one name.
 
-For example, compile a file that includes this header with `-DNAME=first`
-and again without `NAME`.
+1. Compare the preprocessor conditions around each name with those
+   around the record. Include conditions around `#include` directives.
+   Prefer the name with the fewest extra conditions.
+2. If the counts match, prefer the name that shares more conditions
+   with the record.
+3. If several names qualify, prefer a name written directly in the
+   declaration. If all remaining names come from macros, apply steps
+   1 and 2 to their definitions. Check nested expansions from the
+   inside out. A shorter expansion has no extra conditions at the
+   remaining levels.
+4. If several names still qualify, use the first name in source order.
+
+For example, include this header once in a C file. In one compilation
+database, list two commands for the file. Use `-DNAME=first` for one
+command. Leave `NAME` undefined for the other command.
 
 ```c
 struct { int n; }
@@ -86,9 +103,9 @@ NAME(void),
 second(void);
 ```
 
-In the first build, `first` and `second` share a return type. Only
+With `-DNAME=first`, `first` and `second` share a return type. Only
 `second` has the same conditions as the record. Relic uses `second`
-in both builds, so `func_decl_types` gives one type ID for its signature.
+in both compilations, so `func_decl_types` gives one type ID for its signature.
 
 When no name stays present across builds, a shared record can have
 different IDs. This can also happen when a command-line macro supplies

@@ -1,8 +1,19 @@
 # Expression kinds
 
-For `p = next()`, the assignment is an expression with kind `Assign`.
-Its left child names `p`. The right child is a `CallExpr`. The surrounding
-block is a [statement](stmt-kinds.md).
+A query can use the expression kind to find the value that an assignment
+stores. For example, `update` assigns the result of a call to `p`.
+
+```c
+int next(void);
+void update(void) {
+    int p;
+    p = next();
+}
+```
+
+The assignment has kind `Assign`. Its left child names `p`. The right
+child is the call to `next`. The surrounding block is a
+[statement](stmt-kinds.md).
 
 Use `exprs(expr_id, kind, enc_func_id)` to select an expression by kind.
 These conditions find assignments and select the right side.
@@ -12,13 +23,20 @@ exprs(assignment, "Assign", fn),
 expr_child(assignment, rhs, 1, fn)
 ```
 
-If you only need the two operands, use `assigns(lhs, rhs, fn)`.
-For more detail, see the [schema](../../model/schema/cpp.dl).
+In `update`, `rhs` is the ID of `next()`. Join `exprs(rhs, "CallExpr", fn)`
+to select calls. If you only need the two operands of `=`, use
+`assigns(lhs, rhs, fn)`. For more detail, see the
+[development schema](../../model/schema/cpp.dl).
 
 Relic gives built-in operators specific names such as `Add` and `PointerAdd`.
-Most other expressions use Clang's class names. The tables cover common
-kinds and extensions. Run `cut -f2 exprs.facts | sort -u` inside a database
-to see the exact spellings in that build.
+Other expressions use Clang's class names. In the development schema,
+the control-flow graph uses Clang's class names even for operators.
+For example, `p = next()` has kind `BinaryOperator` in `cfg_nodes`.
+Join `cfg_nodes` to `exprs` by ID.
+
+The tables cover common kinds and extensions in Clang 22. Run
+`cut -f2 exprs.facts | sort -u` in the database directory to list
+the kinds in your build.
 
 ## Binary operators
 
@@ -83,7 +101,8 @@ Compound assignments such as `x += 2` also produce a
 | `Extension` | `__extension__ x` | GNU |
 | `Coawait` | `co_await x` | C++20 |
 
-`PostInc`/`PreInc`/`PostDec`/`PreDec` operands are also in `modifies`.
+For `i++` and `++i`, `modifies` records `i` as the target and `inc` as
+the kind. For `i--` and `--i`, the kind is `dec`.
 
 ## Node-class kinds: C and Clang/GNU extensions
 
@@ -101,17 +120,18 @@ Compound assignments such as `x += 2` also produce a
 | `ArraySubscriptExpr` | `arr[i]` |
 | `MatrixSubscriptExpr` | `m[i][j]` (Clang matrix extension) |
 | `CallExpr` | `f(x)` |
+| `BlockExpr` | `^int(int x) { return x + 1; }` (Clang block literal with `-fblocks`) |
 | `ParenExpr` | `(x)` |
 | `ParenListExpr` | `(a, b, c)` (unresolved parenthesized list) |
 | `ConditionalOperator` | `c ? a : b` |
 | `BinaryConditionalOperator` | `a ?: b` (GNU) |
 | `CStyleCastExpr` | `(int)x` |
-| `ImplicitCastExpr` | compiler-inserted conversion (lvalue->rvalue, array->pointer decay) |
+| `ImplicitCastExpr` | conversion that Clang adds to read a value or convert an array to a pointer |
 | `UnaryExprOrTypeTraitExpr` | `sizeof(int)`, `_Alignof(T)` |
 | `OffsetOfExpr` | `offsetof(struct S, m)` |
 | `InitListExpr` | `{ 1, 2, 3 }` |
-| `DesignatedInitExpr` | `{ .x = 1 }` |
-| `ImplicitValueInitExpr` | implicit zero-init of an unmentioned field |
+| `DesignatedInitExpr` | `.x = 1` in `{ .x = 1 }` |
+| `ImplicitValueInitExpr` | zero value that Clang supplies for an omitted field |
 | `CompoundLiteralExpr` | `(struct S){ 1, 2 }` |
 | `VAArgExpr` | `va_arg(ap, int)` |
 | `StmtExpr` | `({ int t = a; t; })` (GNU statement expression) |
@@ -131,14 +151,17 @@ Compound assignments such as `x += 2` also produce a
 
 ## Node-class kinds: C++
 
-Appear when analyzing C++. Types marked *(dependent)* occur inside uninstantiated
-templates. Clang adds the wrappers marked *(internal)*.
+In C++, an expression marked *(dependent)* depends on a template
+argument. Clang supplies the nodes marked *(internal)*.
 
 | kind | example / meaning |
 |---|---|
 | `CXXBoolLiteralExpr` | `true`, `false` |
 | `CXXNullPtrLiteralExpr` | `nullptr` |
 | `CXXThisExpr` | `this` |
+| `CXXMemberCallExpr` | `obj.run()` for a nonstatic member function |
+| `CXXOperatorCallExpr` | `a + b` for an overloaded `operator+` |
+| `CXXConstructExpr` | a constructor call in `Widget w(1);` |
 | `CXXThrowExpr` | `throw e` |
 | `CXXNewExpr` | `new T` |
 | `CXXDeleteExpr` | `delete p` |
@@ -152,9 +175,9 @@ templates. Clang adds the wrappers marked *(internal)*.
 | `CXXTypeidExpr` | `typeid(x)` |
 | `CXXUuidofExpr` | `__uuidof(x)` (MS) |
 | `CXXNoexceptExpr` | `noexcept(expr)` |
-| `CXXScalarValueInitExpr` | `T()` value-init of a scalar |
+| `CXXScalarValueInitExpr` | `T()` initializes a scalar to zero |
 | `CXXStdInitializerListExpr` | a `std::initializer_list` built from `{ ... }` |
-| `CXXParenListInitExpr` | `T(a, b)` parenthesized aggregate init (C++20) |
+| `CXXParenListInitExpr` | `T(a, b)` initializes an aggregate with parentheses (C++20) |
 | `CXXPseudoDestructorExpr` | `p->~T()` |
 | `LambdaExpr` | `[](int x){ return x; }` |
 | `CXXFoldExpr` | `(args + ...)` fold expression |
@@ -171,14 +194,14 @@ templates. Clang adds the wrappers marked *(internal)*.
 | `MSPropertySubscriptExpr` | MS property subscript |
 | `CXXBindTemporaryExpr` | *(internal)* a temporary that needs a destructor call |
 | `MaterializeTemporaryExpr` | *(internal)* binds a temporary to a reference |
-| `ExprWithCleanups` | *(internal)* marks temporaries to destroy at end of full-expr |
+| `ExprWithCleanups` | *(internal)* marks temporaries to destroy at the end of the full expression |
 | `CXXDefaultArgExpr` | *(internal)* a defaulted call argument |
 | `CXXDefaultInitExpr` | *(internal)* a defaulted member initializer |
 | `CXXInheritedCtorInitExpr` | *(internal)* inherited-constructor initialization |
 | `ArrayInitLoopExpr` | *(internal)* implicit element-wise array copy |
 | `ArrayInitIndexExpr` | *(internal)* the index within an `ArrayInitLoopExpr` |
-| `DesignatedInitUpdateExpr` | *(internal)* designated-init update of an aggregate |
-| `NoInitExpr` | *(internal)* no-init placeholder in an init update |
+| `DesignatedInitUpdateExpr` | *(internal)* updates selected parts of an aggregate initializer |
+| `NoInitExpr` | *(internal)* marks a part of an initializer that an update leaves unchanged |
 | `FunctionParmPackExpr` | a use of a function parameter pack |
 | `SubstNonTypeTemplateParmExpr` | a substituted non-type template parameter |
 | `SubstNonTypeTemplateParmPackExpr` | a substituted non-type parameter pack |
@@ -190,11 +213,10 @@ templates. Clang adds the wrappers marked *(internal)*.
 | `DependentCoawaitExpr` | *(dependent)* `co_await e` |
 | `CXXRewrittenBinaryOperator` | a comparison rewritten via `<=>` |
 | `RecoveryExpr` | placeholder for an ill-formed expression (error recovery) |
-| `TypoExpr` | *(internal)* placeholder during typo correction |
 
 ## Node-class kinds: other front ends
 
-These kinds can occur when Clang processes other languages.
+These kinds depend on the input language or enabled extensions.
 
 - **Objective-C** `ObjCArrayLiteral`, `ObjCAvailabilityCheckExpr`,
   `ObjCBoolLiteralExpr`, `ObjCBoxedExpr`, `ObjCBridgedCastExpr`,
@@ -202,5 +224,5 @@ These kinds can occur when Clang processes other languages.
   `ObjCIsaExpr`, `ObjCIvarRefExpr`, `ObjCMessageExpr`, `ObjCPropertyRefExpr`,
   `ObjCProtocolExpr`, `ObjCSelectorExpr`, `ObjCStringLiteral`,
   `ObjCSubscriptRefExpr`.
-- **OpenMP** `OMPArraySectionExpr`, `OMPArrayShapingExpr`, `OMPIteratorExpr`.
+- **OpenMP** `ArraySectionExpr`, `OMPArrayShapingExpr`, `OMPIteratorExpr`.
 - **SYCL** `SYCLUniqueStableNameExpr`.
