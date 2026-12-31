@@ -1,4 +1,4 @@
-# Explore the TPM 2.0 Source-code
+# Explore the TPM 2.0 source code
 
 Microsoft's [TPM 2.0 reference implementation](https://github.com/microsoft/ms-tpm-20-ref/tree/ee21db0a941decd3cac67925ea3310873af60ab3)
 builds a simulator, a platform library and the TPM library. This example
@@ -7,16 +7,21 @@ part of the project.
 
 ## Run the example
 
-From the engine checkout, build the Relic image once.
+This example uses a [local image](build.md#build-the-docker-image)
+and a separate script that builds the TPM project. Run the following
+commands in the engine checkout after `make docker`. The script creates
+the database in `out/tpm-db`. Git ignores the `out/` directory.
 
 ```sh
-make docker
-export TPM_DB="$(mktemp -d)/db"
+mkdir -p out
+export RELIC_IMAGE=relic:latest
+export TPM_DB="$(pwd -P)/out/tpm-db"
 ./scripts/relic-project-onboarding/tpm.sh
 ```
 
 If you omit `TPM_DB`, the script creates a fresh directory under
-`tests/oracle/` and prints its path. To use a checkout you already have,
+`tests/oracle/` and prints its path. Set `TPM_DB` to that path before
+you reuse the database. To use a checkout you already have,
 run `TPM_SRC=/path/to/ms-tpm-20-ref ./scripts/relic-project-onboarding/tpm.sh`.
 Use a fresh `TPM_DB` or unset it before a second run.
 
@@ -58,9 +63,11 @@ include declarations, so the count can exceed the number of definitions.
 
 ## Reuse the database
 
-List the functions called by `TPM_Manufacture` without rebuilding the project.
+From the same directory and shell, list the functions called by
+`TPM_Manufacture`. The launcher uses `RELIC_IMAGE` to run the engine
+that created the database.
 
 ```sh
-docker run --rm --user "$(id -u):$(id -g)" -v "$TPM_DB:/db:ro" relic:latest \
-  query queries/queries/get_callees.dl --db /db --input target_name=TPM_Manufacture
+./scripts/relic query queries/queries/get_callees.dl \
+  --db "$TPM_DB" --input target_name=TPM_Manufacture
 ```

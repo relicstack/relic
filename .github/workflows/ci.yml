@@ -9,10 +9,11 @@ on:
   push:
     branches: [main]
 
-# A newer push to the same branch/PR cancels the older, still-running job.
+# A new PR revision replaces the previous test run. Keep push runs separate
+# so a rerun of an older commit cannot cancel the current `main` build.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -23,6 +24,9 @@ jobs:
     # the runner, bump the llvm.org repo codename below to match.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    outputs:
+      image-artifact: ${{ steps.bundle.outputs.name }}
+      image-id: ${{ steps.bundle.outputs.id }}
     defaults:
       run:
         shell: bash
@@ -136,17 +140,11 @@ jobs:
       - name: C++ format check
         run: clang-format-22 --dry-run --Werror languages/cpp/extractors/clang/src/*.cpp languages/cpp/extractors/clang/src/*.h
 
-      - name: Build extractor + CLI
-        run: make build
-
       - name: Clippy
         run: cargo clippy --all-targets --locked
 
-      - name: Unit tests
-        run: cargo test --all --locked
-
-      - name: End-to-end query tests
-        run: RELIC_SKIP_BUILD=1 ./scripts/test.sh
+      - name: Build and test the native engine
+        run: make test-native
 
       - name: Verify the query revision
         run: |
@@ -176,7 +174,10 @@ jobs:
           if [[ "$EXPORT_CACHE" == true ]]; then
             flags+=(--cache-to "type=local,dest=$cache-new,mode=max")
           fi
-          docker buildx build --load "${flags[@]}" --tag relic:checkout .
+          docker buildx build --load "${flags[@]}" --tag relic:checkout \
+            --label org.opencontainers.image.source=https://github.com/relicstack/relic \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label io.relicstack.queries.revision="$(git rev-parse HEAD:queries)" .
           if [[ "$EXPORT_CACHE" == true ]]; then
             if [[ -d "$cache" ]]; then mv "$cache" "$cache-old"; fi
             mv "$cache-new" "$cache"
@@ -186,12 +187,26 @@ jobs:
         run: |
           git archive --format=tar HEAD | docker buildx build --load --tag relic:archive -
           for image in relic:checkout relic:archive; do
-            docker run --rm --network none --cap-drop ALL --user 65534:65534 \
-              --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1g \
-              --security-opt no-new-privileges --pids-limit 512 --memory 4g \
-              --env RELIC_SKIP_BUILD=1 \
-              --entrypoint /relic/scripts/test.sh "$image"
+            make test-image IMAGE="$image"
           done
+
+      - name: Save the tested image
+        id: bundle
+        if: github.event_name == 'push' && github.repository == 'relicstack/relic' && github.ref == 'refs/heads/main'
+        run: |
+          docker save relic:checkout | gzip -1 > "$RUNNER_TEMP/relic-image.tar.gz"
+          echo "name=relic-image-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "id=$(docker image inspect --format '{{.Id}}' relic:checkout)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the tested image for publication
+        if: github.event_name == 'push' && github.repository == 'relicstack/relic' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.bundle.outputs.name }}
+          path: ${{ runner.temp }}/relic-image.tar.gz
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Save APT downloads
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.packages.outputs.cache-hit != 'true'
@@ -224,3 +239,48 @@ jobs:
         with:
           path: ${{ runner.temp }}/relic-layers
           key: ${{ steps.layers.outputs.cache-primary-key }}
+
+  publish-main:
+    needs: build-and-test
+    if: github.event_name == 'push' && github.repository == 'relicstack/relic' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: publish-relic-main
+      # Keep the current `main` job in the queue if an older build finishes
+      # later. Each job checks the branch again before it pushes the image.
+      queue: max
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download the tested image from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-and-test.outputs.image-artifact }}
+          path: ${{ runner.temp }}/image
+
+      - name: Check the image ID and engine revision
+        env:
+          EXPECTED_ID: ${{ needs.build-and-test.outputs.image-id }}
+        run: |
+          docker load --input "$RUNNER_TEMP/image/relic-image.tar.gz"
+          test "$(docker image inspect --format '{{.Id}}' relic:checkout)" = "$EXPECTED_ID"
+          revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' relic:checkout)
+          test "$revision" = "$GITHUB_SHA"
+
+      - name: Publish the current main image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # A rerun of an older commit must not replace the current `main` image.
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "The main branch has moved. Skip publication."
+            exit 0
+          fi
+          image=ghcr.io/relicstack/relic:main
+          docker tag relic:checkout "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          docker push "$image"

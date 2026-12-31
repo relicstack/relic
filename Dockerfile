@@ -69,7 +69,12 @@ RUN if [ ! -d queries ] || [ -z "$(ls -A queries)" ]; then \
         && rm -rf queries/.git; \
     fi && test -n "$(find queries/queries -maxdepth 1 -type f -name '*.dl' -print -quit)"
 
-# Point relic at the system souffle instead of the repo's local wrapper.
-RUN sed -i 's|^souffle = .*|souffle = "souffle"|' relic.toml
+# Use the system `souffle` and let the launcher run from any project directory.
+# A single path component such as `queries` points into the working directory.
+RUN grep -Fxq 'include_dirs = ["queries"]' relic.toml \
+    && sed -i -e 's|^souffle = .*|souffle = "souffle"|' \
+              -e 's|^include_dirs = .*|include_dirs = ["/relic/queries"]|' relic.toml \
+    && grep -Fxq 'include_dirs = ["/relic/queries"]' relic.toml \
+    && grep -Fxq 'souffle = "souffle"' relic.toml
 
 ENTRYPOINT ["relic"]

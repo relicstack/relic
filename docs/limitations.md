@@ -1,12 +1,16 @@
-# Relic 0.1 limitations
+# Relic limitations
 
-- **Platform.** The supported target is C on Linux with Clang 22 and Soufflé.
+- **Platform.** The native tools target Linux with Clang 22 and Soufflé.
+  The published Docker image requires a `linux/amd64` container. Other
+  hosts need a compatible Docker environment and may need emulation.
+  On systems with SELinux, the host policy must allow Docker to read
+  the project directory and write the database.
 - **C++.** Support for classes, templates and virtual dispatch is incomplete.
 - **Build coverage.** Build tracing misses files that were already up to date.
   Queries that join only on shared function or variable IDs can combine
   results from [different compilations](writing-a-query.md#compare-compilations).
-- **Preprocessing.** Relic omits `#error`, `#warning` and `#line`. Macro
-  expansions can share locations or lose their original spelling.
+- **Preprocessing.** Macro expansions can share locations or lose
+  their original spelling.
 - **Memory.** Large projects can require substantial memory during extraction
   and query evaluation.
 - **Taint tracking.** Taint can persist after reassignment or spread between

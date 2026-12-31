@@ -5,7 +5,7 @@
 # Relic
 
 > [!WARNING]
-> **Relic 0.1 is an early preview for C on Linux.** The CLI, fact schema
+> **Relic is an early preview for C.** The CLI, fact schema
 > and query results can change. See the [known limitations](docs/limitations.md).
 
 Relic is an open-source code analysis engine. It uses your project's
@@ -13,51 +13,57 @@ build settings to analyze source code. It stores facts about functions,
 calls and types in a database. You can run
 [Soufflé](https://souffle-lang.github.io/) Datalog queries against the database.
 
-CodeQL inspired Relic. Our long-term goal is to match its analysis coverage
-and eventually surpass it. Relic is not a toy, see [the TPM example](docs/example.md) or try the [Relic Playground](https://relicstack.github.io/relic-playground/) to edit, run and debug queries on sample codes.
+CodeQL inspired Relic. Our long-term goal is to surpass its analysis
+coverage. See the [TPM example](docs/example.md) or try the
+[Relic Playground](https://relicstack.github.io/relic-playground/)
+to edit, run and debug queries on sample code.
 
 ## Quickstart with Docker
 
-Clone Relic with its [query library](https://github.com/relicstack/relic-queries).
-The `queries/` submodule pins the revision tested with the engine.
+Use Bash, curl and a local Docker installation that can run
+`linux/amd64` containers. The native tools run on Linux.
+
+### Install the launcher
+
+Download the [`relic` script](scripts/relic) and the published
+image from `main`. The image includes the engine, schema and query library.
+For a release, use the instructions at the matching Git tag.
 
 ```sh
-git clone --recurse-submodules https://github.com/relicstack/relic.git
-cd relic
+mkdir -p "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/relicstack/relic/main/scripts/relic \
+  -o "$HOME/.local/bin/relic"
+chmod +x "$HOME/.local/bin/relic"
+export PATH="$HOME/.local/bin:$PATH"
+docker pull --platform linux/amd64 ghcr.io/relicstack/relic:main
 ```
 
-In an existing checkout, run `git submodule update --init --recursive`
-after pulling changes. Docker can also fetch the same query commit
-when the submodule is absent.
+### Find calls to a function
+
+To find calls to `emit`, run these commands in the directory that contains
+[`example.c`](https://raw.githubusercontent.com/relicstack/relic-queries/main/tests/cpp/get_callers/example.c).
+For your own code, replace `example.c` with your file name and `emit` with
+the function name. The Docker image includes `get_callers.dl`.
 
 ```sh
-make docker
-image=relic:latest
+relic create-db example.c --lang cpp --project-root . -o example-db
+relic query /relic/queries/queries/get_callers.dl --db example-db --input target_name=emit
 ```
 
-The example below builds a database from [callgraph.c](tests/cpp/callgraph.c)
-and lists the functions called by `mid`.
-
-```sh
-db=$(mktemp -d)
-docker run --rm --user "$(id -u):$(id -g)" \
-  -v "$PWD/tests/cpp:/src:ro" -v "$db:/db" "$image" \
-  create-db /src/callgraph.c -o /db --lang cpp --project-root /src
-
-docker run --rm --user "$(id -u):$(id -g)" -v "$db:/db:ro" "$image" \
-  query queries/queries/get_callees.dl --db /db --input target_name=mid
-```
-
-In [callgraph.c](tests/cpp/callgraph.c#L10), `mid` stores `leaf` in a
-function pointer and calls `fp(x)`. The query identifies the target and
-the location of the indirect call.
+In the example, `send_pair` calls `emit` twice on line 3. On line 10,
+`publish` calls `emit` through the function pointer `callback`. Look for
+these three rows in any order. The `file` column shows the full path to
+`example.c`.
 
 ```text
-callee  file              beg_line  end_line  beg_col
-leaf    /src/callgraph.c  12        12        5
+caller     file           beg_line  end_line  beg_col
+send_pair  .../example.c  3         3         5
+send_pair  .../example.c  3         3         14
+publish    .../example.c  10        10        5
 ```
 
-Add `--format json` to the query command for machine-readable results.
+Reuse `example-db` for [your own query](docs/writing-a-query.md).
+Add `--format json` to a query command for machine-readable results.
 
 ## Explore and contribute
 
@@ -67,5 +73,6 @@ Add `--format json` to the query command for machine-readable results.
   and [expressions](docs/cpp/expr-kinds.md) when reading the database.
 - Open the [Workbench](tools/workbench/) to inspect syntax trees, browse facts,
   and step through a rule.
+- [Build and test Relic](docs/build.md) with Docker or on Linux.
 - See the [contribution guide](CONTRIBUTING.md) and
   [security reporting instructions](SECURITY.md).
