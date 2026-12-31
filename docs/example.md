@@ -7,39 +7,29 @@ part of the project.
 
 ## Run the example
 
-This example uses a [local image](build.md#build-the-docker-image)
-and a separate script that builds the TPM project. Run the following
-commands in the engine checkout after `make docker`. The script creates
-the database in `out/tpm-db`. Git ignores the `out/` directory.
+Follow the [Docker quickstart](../README.md#install-the-launcher) to pull
+the image and save `relic`. Save [`tpm.sh`](https://raw.githubusercontent.com/relicstack/relic/main/scripts/relic-project-onboarding/tpm.sh)
+in the same directory. Run the script there.
 
 ```sh
-mkdir -p out
-export RELIC_IMAGE=relic:latest
-export TPM_DB="$(pwd -P)/out/tpm-db"
-./scripts/relic-project-onboarding/tpm.sh
+RELIC_IMAGE=ghcr.io/relicstack/relic:main TPM_DB=tpm-db bash tpm.sh
 ```
 
-If you omit `TPM_DB`, the script creates a fresh directory under
-`tests/oracle/` and prints its path. Set `TPM_DB` to that path before
-you reuse the database. To use a checkout you already have,
-run `TPM_SRC=/path/to/ms-tpm-20-ref ./scripts/relic-project-onboarding/tpm.sh`.
-Use a fresh `TPM_DB` or unset it before a second run.
+## How the example works
 
-The [script](../scripts/relic-project-onboarding/tpm.sh) pins the upstream
-revision. It installs the build tools in a Docker layer, then runs the
-following steps.
+The [script](../scripts/relic-project-onboarding/tpm.sh) downloads a
+specific revision of the TPM project. It builds the code without running
+the simulator.
 
-1. Copy the full project checkout into `/tmp/tpm-work` inside the container.
-   A local checkout stays mounted read-only.
-2. Start the build in `TPMCmd`, the directory that contains the build
-   scripts for the simulator, platform library and TPM library. Bear records
-   the compiler commands in `compile_commands.json`.
-3. Use the project root and those commands to extract the C files compiled
-   by this build. Write the database to the host.
-4. Run `find_function` and `get_callers`. The script fails if it cannot find
-   the definition or a call from the simulator entry point.
-
-The example builds the code without running it.
+1. The script copies the full project to `/tmp/tpm-work` inside the container.
+2. The build starts in `TPMCmd`, which contains the build scripts for the
+   simulator, platform library and TPM library. Bear records the compiler
+   commands in `compile_commands.json`.
+3. Relic uses those commands to extract facts from the C files in the
+   build. It saves the database in `tpm-db` on your computer.
+4. The script runs `find_function` and `get_callers`. It reports an error
+   if it cannot find the definition of `TPM_Manufacture` or a call from
+   the simulator's `main` function.
 
 ## Check the result
 
@@ -57,17 +47,17 @@ main calls TPM_Manufacture at /tmp/tpm-work/TPMCmd/Simulator/src/TPMCmds.c:255
 
 Compare [the three calls](https://github.com/microsoft/ms-tpm-20-ref/blob/ee21db0a941decd3cac67925ea3310873af60ab3/TPMCmd/Simulator/src/TPMCmds.c#L240-L255)
 with [the definition](https://github.com/microsoft/ms-tpm-20-ref/blob/ee21db0a941decd3cac67925ea3310873af60ab3/TPMCmd/tpm/src/support/Manufacture.c#L24).
-Each call site gets its own row even though they share a caller and a target.
+The three rows refer to three calls in the same function. The line
+numbers distinguish the calls even though the caller and target are
+the same.
 The paths refer to the temporary copy inside Docker. Function records
 include declarations, so the count can exceed the number of definitions.
 
 ## Reuse the database
 
-From the same directory and shell, list the functions called by
-`TPM_Manufacture`. The launcher uses `RELIC_IMAGE` to run the engine
-that created the database.
+Save [`get_callees.dl`](https://raw.githubusercontent.com/relicstack/relic-queries/main/queries/get_callees.dl)
+beside `relic`. Run the query to list the functions that `TPM_Manufacture` calls.
 
 ```sh
-./scripts/relic query queries/queries/get_callees.dl \
-  --db "$TPM_DB" --input target_name=TPM_Manufacture
+./relic query get_callees.dl --db tpm-db --input target_name=TPM_Manufacture
 ```

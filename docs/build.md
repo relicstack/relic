@@ -102,3 +102,58 @@ cargo fmt --all -- --check
 clang-format-22 --dry-run --Werror languages/cpp/extractors/clang/src/*.cpp languages/cpp/extractors/clang/src/*.h
 cargo clippy --all-targets --locked
 ```
+
+## Run the launcher from a project
+
+The launcher shares the current directory with Docker. Keep your source,
+database and queries there. To use the launcher from any project, put
+`scripts/relic` in a directory on your `PATH` and run `relic` instead of
+`./relic`.
+
+The launcher uses only installed images. Set `RELIC_IMAGE` to select
+another image. To update the default image, repeat the pull command
+in the [quickstart](../README.md#install-the-launcher).
+
+## Use a local query library
+
+For the [allocator example](writing-a-query.md#choose-the-allocator-list),
+put a copy of the [query repository](https://github.com/relicstack/relic-queries)
+in `relic-queries/` beside `alloc-db`. Copy the helpers and data before
+adding `my_malloc` so the original files stay unchanged.
+
+```sh
+mkdir alloc-demo &&
+  cp -R relic-queries/lib relic-queries/data alloc-demo/ &&
+  printf '%s\n' my_malloc >> alloc-demo/data/cpp/alloc_func.facts
+./relic --query-library alloc-demo query get_alloc_sites.dl --db alloc-db
+```
+
+The query now finds all four allocators. An explicit `--input` for
+`alloc_func` takes precedence over the list in the database. If neither
+supplies a list, Relic uses `data/cpp/alloc_func.facts` from the selected
+library.
+
+## Build a precompiled header
+
+Build `common.pch` with the same Clang build that Relic uses for
+extraction. With Docker, use `clang-22` inside the same Relic image.
+Clang can reject a PCH from the host even when the major version matches.
+Use the same language standard, target and macro definitions when you
+build and load the PCH. Keep `common.h`, its included headers and
+`common.pch` available at the paths the compiler used.
+
+From the project directory that contains `common.h`, run Clang in the
+image. Give Docker the same physical working directory as the launcher.
+For rootless Docker, use `--user 0:0`.
+
+```sh
+project=$(pwd -P)
+docker run --rm --pull=never --platform linux/amd64 --network none \
+  --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+  -v "$project:$project" -w "$project" --entrypoint clang-22 \
+  "${RELIC_IMAGE:-ghcr.io/relicstack/relic:main}" -x c-header common.h -o common.pch
+```
+
+The command writes `common.pch` beside `common.h`. Use the
+[precompiled header query](writing-a-query.md#precompiled-headers)
+to find the files that loaded it.

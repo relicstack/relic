@@ -17,21 +17,76 @@ export PATH="$tmp/bin:$PATH"
 # Check the Docker arguments and path guards without contacting the registry
 # or sharing the home directory. The remaining checks use the Docker daemon.
 (
-    unset RELIC_IMAGE DOCKER_DEFAULT_PLATFORM
+    unset RELIC_IMAGE DOCKER_DEFAULT_PLATFORM STUB_FAILURE STUB_MISSING
     mkdir "$tmp/stub"
     cat > "$tmp/stub/docker" <<'STUB'
 #!/usr/bin/env bash
+if [[ $1 == "${STUB_FAILURE:-}" ]]; then
+    echo "docker $1 failed" >&2
+    exit 42
+fi
 if [[ $1 == info ]]; then
     echo '[]'
     exit
 fi
-printf '%s\n' "$DOCKER_DEFAULT_PLATFORM" "$@"
+if [[ $1 == image && $# == 4 && $2 == inspect && $3 == -- ]]; then
+    if [[ $4 == "${STUB_MISSING:-}" ]]; then
+        echo 'Image unavailable' >&2
+        exit 1
+    fi
+    echo '[]'
+    exit
+fi
+echo "$1" >> "$HOME/actions"
+[[ $1 == run ]] || exit 2
+printf '%s\n' "${DOCKER_DEFAULT_PLATFORM:-}" "$@"
 STUB
     chmod +x "$tmp/stub/docker"
     export PATH="$tmp/stub:$PATH" HOME="$tmp"
     cd "$HOME"
+    # A missing image must stop the launcher before it can run or pull anything.
+    check_missing() {
+        local image=${RELIC_IMAGE:-ghcr.io/relicstack/relic:main}
+        : > "$HOME/actions"
+        if STUB_MISSING="$image" relic "$@" > args 2> error; then
+            echo "Expected a failure for the missing image $image." >&2
+            exit 1
+        fi
+        test ! -s "$HOME/actions"
+        test ! -s args
+        grep -Fxq 'Image unavailable' error
+        grep -Fq -- "$image" error
+        grep -Fq RELIC_IMAGE error
+    }
+    check_missing --help
+    grep -Fq 'docker pull --platform linux/amd64 ghcr.io/relicstack/relic:main' error
+    RELIC_IMAGE=ghcr.io/relicstack/relic:0.1.0 check_missing --version
+    grep -Fq 'docker pull --platform linux/amd64 ghcr.io/relicstack/relic:0.1.0' error
+    printf -v digest 'ghcr.io/relicstack/relic@sha256:%064d' 1
+    RELIC_IMAGE="$digest" check_missing --help
+    grep -Fq "docker pull --platform linux/amd64 $digest" error
+    RELIC_IMAGE=relic:latest check_missing --help
+    grep -Fq 'make docker' error
+    (
+        cd "$tmp/stub"
+        RELIC_IMAGE=example.org/team/relic:dev check_missing query example.dl --db db
+        grep -Fq 'build it locally' error
+        RELIC_IMAGE=relic:latest relic query example.dl --db db > args
+        grep -Fxq -- --pull=never args
+        grep -Fxq 'relic:latest' args
+    )
+
+    # Preserve the exit status and message for errors outside the image check.
+    for operation in info run; do
+        status=0
+        STUB_FAILURE=$operation relic --version > args 2> error || status=$?
+        test "$status" = 42
+        test "$(cat error)" = "docker $operation failed"
+    done
+
     check_unmounted() {
         relic "$@" > args
+        grep -Fxq -- --pull=never args
         grep -Fxq 'linux/amd64' args
         grep -Fxq 'ghcr.io/relicstack/relic:main' args
         for arg in "$@"; do grep -Fxq -- "$arg" args; done
