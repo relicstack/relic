@@ -21,7 +21,7 @@ target_include_directories(relic-cpp-extractor SYSTEM PRIVATE
 target_compile_options(relic-cpp-extractor PRIVATE -fno-rtti)
 target_link_libraries(relic-cpp-extractor PRIVATE clang-cpp LLVM)
 
-# Run these commands in `languages/cpp/extractor` to check for memory errors.
+# Run these commands in `languages/cpp/extractors/clang` to check for memory errors.
 # Replace `<file>` with the source path and `<flags>` with the compiler options.
 #   `cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DRELIC_ASAN=ON`
 #   `cmake --build build-asan -j`

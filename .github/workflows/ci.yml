@@ -87,7 +87,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: objects-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-llvm22-${{ hashFiles('languages/cpp/extractor/CMakeLists.txt', 'languages/cpp/extractor/src/**') }}
+          key: objects-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-llvm22-${{ hashFiles('languages/cpp/extractors/clang/CMakeLists.txt', 'languages/cpp/extractors/clang/src/**') }}
           restore-keys: objects-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-llvm22-
 
       - name: Install base toolchain
@@ -134,7 +134,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: C++ format check
-        run: clang-format-22 --dry-run --Werror languages/cpp/extractor/src/*.cpp languages/cpp/extractor/src/*.h
+        run: clang-format-22 --dry-run --Werror languages/cpp/extractors/clang/src/*.cpp languages/cpp/extractors/clang/src/*.h
 
       - name: Build extractor + CLI
         run: make build
@@ -159,7 +159,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/relic-layers
-          key: layers-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('Dockerfile', '.dockerignore', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/**/*.rs', 'languages/cpp/extractor/CMakeLists.txt', 'languages/cpp/extractor/src/**') }}
+          key: layers-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-${{ hashFiles('Dockerfile', '.dockerignore', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/**/*.rs', 'languages/cpp/extractors/clang/CMakeLists.txt', 'languages/cpp/extractors/clang/src/**') }}
           restore-keys: layers-v1-${{ runner.arch }}-${{ steps.epoch.outputs.week }}-
 
       - name: Build with cached Docker layers

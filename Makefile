@@ -1,6 +1,6 @@
 # relic build.
 
-EXTRACTOR_DIR := languages/cpp/extractor
+EXTRACTOR_DIR := languages/cpp/extractors/clang
 BUILD         := $(EXTRACTOR_DIR)/build
 
 CLANG_FORMAT := clang-format-22

@@ -16,12 +16,19 @@ posting. For a vulnerability in Relic, use [private reporting](SECURITY.md).
 
 ## Run the engine tests locally
 
+If you built the extractor before the move, run `make build` in the engine
+directory. Let CMake create a new build directory. The old cache contains
+absolute paths. If a custom `relic.toml` uses the old path, point
+`languages.cpp.extractor` to `languages/cpp/extractors/clang/build/relic-cpp-extractor`
+under the engine directory. Use an absolute path or a path relative to
+`relic.toml`.
+
 To reproduce a problem, run these checks from the engine directory with
 the query library checked out under `queries/`.
 
 ```sh
 cargo fmt --all -- --check
-clang-format-22 --dry-run --Werror languages/cpp/extractor/src/*.cpp languages/cpp/extractor/src/*.h
+clang-format-22 --dry-run --Werror languages/cpp/extractors/clang/src/*.cpp languages/cpp/extractors/clang/src/*.h
 cargo clippy --all-targets
 cargo test --all
 ./scripts/test.sh

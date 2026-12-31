@@ -14,6 +14,11 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/cpp"
+# When `RELIC_CONFIG` selects another build, set `RELIC_TEST_EXTRACTOR` to
+# the same executable for direct tests. Relative paths start at `ROOT`.
+EXTRACTOR = ROOT / os.environ.get(
+    "RELIC_TEST_EXTRACTOR", "languages/cpp/extractors/clang/build/relic-cpp-extractor"
+)
 
 
 def read_facts(path):
@@ -7879,7 +7884,6 @@ int x __attribute__((section("a  b")));
         db.write_text(json.dumps([original]))
         sub = self.root / "sub"
         sub.mkdir()
-        extractor = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
         searches = ([], ["-p", sub], ["-p", db], ["--p=" + str(self.root)])
         for index, options in enumerate(searches):
             with self.subTest(options=options):
@@ -7887,7 +7891,7 @@ int x __attribute__((section("a  b")));
                 work = sub / str(index)
                 work.mkdir()
                 self.db = work / "facts"
-                subprocess.run([extractor, *options, self.source, "--project-root", self.root],
+                subprocess.run([EXTRACTOR, *options, self.source, "--project-root", self.root],
                                cwd=work, timeout=30, check=True, capture_output=True)
                 self.assertEqual([arg for _, _, arg in self.rows("compilation_original_args")],
                                  original["arguments"])
@@ -8407,12 +8411,11 @@ int choose(const int x, int *p) {
                                if chosen == "1"])
 
     def test_extractor_build(self):
-        binary = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
-        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        digest = hashlib.sha256(EXTRACTOR.read_bytes()).hexdigest()
         self.load_fixture("failed_command")
         self.extract(self.command())
         (name, actual, frontend), = self.rows("extractor_builds")
-        self.assertEqual((name, actual), (binary.name, digest))
+        self.assertEqual((name, actual), ("relic-cpp-extractor", digest))
         self.assertIn("clang version", frontend.lower())
         self.assertFalse(self.rows("variables"))
 
@@ -8425,10 +8428,9 @@ int choose(const int x, int *p) {
 
     def test_relative_project_root(self):
         self.source.write_text("int flag;\n")
-        extractor = ROOT / "languages/cpp/extractor/build/relic-cpp-extractor"
         self.db = self.root / "facts"
         for options in (["--project-root", "./"], ["--project-root", "."], ["--project-root", "sub/.."], []):
-            subprocess.run([extractor, self.source, *options, "--"], cwd=self.root,
+            subprocess.run([EXTRACTOR, self.source, *options, "--"], cwd=self.root,
                            timeout=30, check=True, capture_output=True)
             roots = self.rows("project_roots")
             self.assertEqual([dict(self.rows("folders"))[d] for d, in roots],
