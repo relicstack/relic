@@ -3,6 +3,7 @@
 
 # C++ extractor build trees (build/, build-asan/, build-dbg/, ...)
 languages/cpp/extractor/build*/
+languages/cpp/extractors/*/build*/
 
 # Generated Souffle facts and query outputs
 **/facts/

@@ -9,9 +9,9 @@
 !relic.toml
 !crates/*/Cargo.toml
 !crates/*/src/**/*.rs
-!languages/cpp/extractor/CMakeLists.txt
-!languages/cpp/extractor/src/*.cpp
-!languages/cpp/extractor/src/*.h
+!languages/cpp/extractors/clang/CMakeLists.txt
+!languages/cpp/extractors/clang/src/*.cpp
+!languages/cpp/extractors/clang/src/*.h
 !model/schema/*.dl
 !scripts/souffle.sh
 !scripts/test.sh

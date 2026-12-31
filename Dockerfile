@@ -37,10 +37,10 @@ WORKDIR /relic
 
 # Build each language independently. Query and fixture edits reuse both.
 FROM toolchain AS extractor
-COPY languages/cpp/extractor/ languages/cpp/extractor/
-RUN cmake -S languages/cpp/extractor -B languages/cpp/extractor/build \
+COPY languages/cpp/extractors/clang/ languages/cpp/extractors/clang/
+RUN cmake -S languages/cpp/extractors/clang -B languages/cpp/extractors/clang/build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-    && cmake --build languages/cpp/extractor/build -j"$(nproc)"
+    && cmake --build languages/cpp/extractors/clang/build -j"$(nproc)"
 
 FROM toolchain AS cli
 COPY Cargo.toml Cargo.lock ./
@@ -54,7 +54,7 @@ RUN for crate in /root/.cargo/registry/src/*/*; do \
     done
 
 FROM toolchain
-COPY --from=extractor /relic/languages/cpp/extractor/build/relic-cpp-extractor languages/cpp/extractor/build/
+COPY --from=extractor /relic/languages/cpp/extractors/clang/build/relic-cpp-extractor languages/cpp/extractors/clang/build/
 COPY --from=cli /relic/target/release/relic target/release/
 COPY --from=cli /usr/share/doc/relic/ /usr/share/doc/relic/
 COPY . .

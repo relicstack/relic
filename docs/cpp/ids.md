@@ -121,7 +121,7 @@ itself can have two type IDs.
 
 ## How the extractor assigns IDs
 
-[FactWriter](../../languages/cpp/extractor/src/fact_writer.h) allocates IDs
+[FactWriter](../../languages/cpp/extractors/clang/src/fact_writer.h) allocates IDs
 from a single counter that starts at 1.
 
 - `label(key)` reuses the number for a key it has seen. Clang's Unified
@@ -129,7 +129,7 @@ from a single counter that starts at 1.
   The extractor prefixes keys to keep namespaces separate, including `usr:`
   for declarations, `type:` for types, `file:` for files and `folder:` for
   directories.
-- [FactVisitor](../../languages/cpp/extractor/src/fact_visitor.h) matches
+- [FactVisitor](../../languages/cpp/extractors/clang/src/fact_visitor.h) matches
   parameters by function ID and position. The prototype `int twice(int);`
   and the definition `int twice(int n) { ... }` share a parameter ID even
   when they occur in separate files. Use `param_decls` for each written name.

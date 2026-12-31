@@ -23,4 +23,4 @@ include_dirs = ["queries"]
 # Languages, selected explicitly via `create-db --lang <name>`.
 # Add a block here to register a new language frontend.
 [languages.cpp]
-extractor = "languages/cpp/extractor/build/relic-cpp-extractor"
+extractor = "languages/cpp/extractors/clang/build/relic-cpp-extractor"

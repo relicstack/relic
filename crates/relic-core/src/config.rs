@@ -50,7 +50,9 @@ impl Config {
         languages.insert(
             "cpp".to_string(),
             Language {
-                extractor: PathBuf::from("languages/cpp/extractor/build/relic-cpp-extractor"),
+                extractor: PathBuf::from(
+                    "languages/cpp/extractors/clang/build/relic-cpp-extractor",
+                ),
             },
         );
         Config {
@@ -182,7 +184,12 @@ mod tests {
         std::fs::write(&cfg_path, "souffle = \"souffle\"\n").unwrap();
 
         let cfg = Config::from_file(&cfg_path).unwrap();
-        assert!(cfg.languages.contains_key("cpp"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let shipped = Config::from_file(&root.join("relic.toml")).unwrap();
+        assert_eq!(
+            root.join(&cfg.languages["cpp"].extractor),
+            shipped.languages["cpp"].extractor
+        );
         assert_eq!(cfg.data_dir, None);
     }
 }
