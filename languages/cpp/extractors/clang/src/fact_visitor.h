@@ -7,6 +7,7 @@
 #include "pp_tracer.h"
 #include "util.h"
 
+#include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclLookups.h"
 #include "clang/AST/DynamicRecursiveASTVisitor.h"
@@ -20,6 +21,9 @@
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Index/USRGeneration.h"
 #include "clang/Lex/Lexer.h"
+#include "clang/Parse/Parser.h"
+#include "clang/Sema/ExternalSemaSource.h"
+#include "clang/Sema/Lookup.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/FoldingSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -30,6 +34,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -68,6 +74,179 @@ public:
 
     std::vector<const NamedDecl *> symbols;
 
+    // A block can declare a new alias with the same name and type
+    // as a file-scope alias. A parameter or a local variable can hide
+    // the alias too. Keep the end of each scope so a later lookup
+    // cannot select the local name after the end of the block.
+    struct LocalName {
+      NamedDecl *decl;
+      SourceLocation end;
+    };
+    // The parser for a recovered type has a separate identifier
+    // table. Match Clang's decoded names across both tables.
+    llvm::DenseMap<StringRef, llvm::SmallVector<LocalName, 2>> local_names;
+
+    // Clang can list the enum in `struct R { void (*f)(enum { N } e); };`
+    // on a local record. The parameter list of `f` ends before the
+    // enclosing block. A function definition, in turn, gives its own
+    // parameters scope through the body. Prefer the more specific
+    // scope for each enumerator, regardless of the order of visits.
+    enum class Scope { Block, Prototype, Definition };
+    struct Enumerator {
+      size_t position;
+      Scope scope;
+    };
+    llvm::DenseMap<const EnumConstantDecl *, Enumerator> enumerators;
+
+    // Keep an outer name for a type that Clang can omit after an
+    // attribute. For example, with `typedef int N; void f(char N) { ... }`,
+    // the bound `sizeof(N)` in the body uses the parameter.
+    void index_local(NamedDecl *decl, SourceLocation end, Scope scope = Scope::Block) {
+      if (!decl || !decl->getIdentifier() || decl->getLocation().isInvalid() || end.isInvalid() ||
+          decl->isInvalidDecl())
+        return;
+      auto &names = local_names[decl->getName()];
+      if (auto *constant = dyn_cast<EnumConstantDecl>(decl)) {
+        auto [it, fresh] = enumerators.try_emplace(constant, Enumerator{names.size(), scope});
+        if (!fresh) {
+          auto &entry = it->second;
+          if (scope > entry.scope) {
+            entry.scope = scope;
+            names[entry.position].end = end;
+          }
+          return;
+        }
+      }
+      names.push_back({decl, end});
+    }
+
+    // Find enumerators that a callback parameter introduces through
+    // a record. In `void (*cb)(struct S { enum { N = 2 } e; } s, int a[N]);`,
+    // the bound uses the enumerator in the field type. Clang also
+    // lists the enum in `struct R { void (*f)(enum { N = 3 } e); };`
+    // on the record. That name belongs only to the parameter list of
+    // `f`. Follow each field type and stop at nested parameters and
+    // blocks. Take only standalone tags from the record's list
+    // of declarations. The field types supply the embedded tags.
+    struct ParameterTags : DynamicRecursiveASTVisitor {
+      DeclarationIndex &index;
+      SourceLocation end;
+      Scope scope;
+      llvm::SmallPtrSet<const TagDecl *, 4> seen;
+      ParameterTags(DeclarationIndex &index, SourceLocation end, Scope scope) : index(index), end(end), scope(scope) {}
+
+      // Visit a shared definition once per parameter. In
+      // `struct Outer { struct { int n; } a, b; };`, Clang marks
+      // both field types as owners of the same inner record.
+      bool visit_tag(TagDecl *tag) { return !seen.insert(tag).second || DynamicRecursiveASTVisitor::TraverseDecl(tag); }
+
+      bool TraverseDecl(Decl *decl) override {
+        if (isa_and_nonnull<ParmVarDecl, BlockDecl>(decl))
+          return true;
+        if (auto *tag = dyn_cast_or_null<TagDecl>(decl))
+          return !standalone_tag(tag) || visit_tag(tag);
+        return DynamicRecursiveASTVisitor::TraverseDecl(decl);
+      }
+
+      bool TraverseCompoundStmt(CompoundStmt *) override { return true; }
+
+      bool VisitTypeLoc(TypeLoc loc) override {
+        // A reference such as `struct S *next;` inside `struct S`
+        // must not start another visit to the same definition.
+        if (auto tag = loc.getAs<TagTypeLoc>(); tag && tag.getTypePtr()->isTagOwned())
+          return visit_tag(tag.getDecl());
+        return true;
+      }
+
+      bool VisitEnumConstantDecl(EnumConstantDecl *decl) override {
+        index.index_local(decl, end, scope);
+        return true;
+      }
+    };
+
+    // An enum in a parameter declaration introduces names in the
+    // same scope as the parameter. With `typedef int N;`, the body
+    // of `void f(enum { N = 2 } e) { int a[N]; }` uses the enumerator.
+    // A callback type has no `FunctionDecl`. Find the enum definition
+    // in the parameter type so later parameters can use its names.
+    // Visit operands too. A bound such as `sizeof(enum { N = 2 })`
+    // also introduces `N` in the parameter list. The same applies
+    // to the attribute on `int x __attribute__((aligned(sizeof(enum { N = 2 }))))`.
+    void index_parameter(ParmVarDecl *param, SourceLocation end, Scope scope = Scope::Prototype) {
+      if (!param)
+        return;
+      index_local(param, end);
+      ParameterTags tags(*this, end, scope);
+      if (auto *info = declaration_type(param))
+        tags.TraverseTypeLoc(info->getTypeLoc());
+      for (auto *attr : param->attrs())
+        if (!attr->isImplicit() && !attr->isInherited())
+          tags.TraverseAttr(attr);
+    }
+
+    // An earlier prototype parameter can occur in an array bound.
+    // End its scope at the closing parenthesis. The definition
+    // supplies a separate end position for use in a function body.
+    void index_parameters(FunctionTypeLoc fn) {
+      for (auto *param : fn.getParams())
+        index_parameter(param, fn.getRParenLoc());
+    }
+
+    // Include enums declared inside a parameter type. With `typedef int N;`,
+    // the bound in `void f(struct S { enum { N = 2 } e; } s) { int a[N]; }`
+    // uses the enumerator. Clang lists the enum on the function, even
+    // when the parameter type points only to the record. An enum in
+    // the body has its own block scope. Index that enum with its block.
+    void index_function_parameters(FunctionDecl *fn) {
+      auto *body = fn->doesThisDeclarationHaveABody() ? fn->getBody() : nullptr;
+      auto end = fn->getEndLoc();
+      if (body) {
+        for (auto *param : fn->parameters())
+          index_local(param, end);
+      } else if (auto *info = fn->getTypeSourceInfo()) {
+        if (auto type = info->getTypeLoc().getAsAdjusted<FunctionTypeLoc>())
+          end = type.getRParenLoc();
+      }
+      for (auto *decl : fn->decls())
+        if (auto *tag = dyn_cast<EnumDecl>(decl);
+            tag && tag->getLocation().isValid() &&
+            (!body || sm.isBeforeInTranslationUnit(tag->getLocation(), body->getBeginLoc())))
+          for (auto *constant : tag->enumerators())
+            index_local(constant, end, body ? Scope::Definition : Scope::Prototype);
+    }
+
+    // An attribute can remove `typeof` from the declaration. Clang
+    // retains the original type in the AST context. An expression
+    // operand also retains its parentheses. Match them before looking
+    // for an alias because a parameter can hide an alias of the same name.
+    llvm::DenseMap<SourceLocation, const TypeOfExprType *> typeof_expressions;
+    llvm::DenseSet<std::pair<QualType, unsigned>> typeof_types;
+
+    // Index the possible operands once. Check the original type
+    // before `typeof_unqual` removes any qualifiers. Two operators
+    // can have the same result and different operand types.
+    void index_typeof(ASTContext &ctx) {
+      if (!tracer.has_typeof_sources())
+        return;
+      for (auto *type : ctx.getTypes()) {
+        if (auto *expr = dyn_cast<TypeOfExprType>(type))
+          typeof_expressions[expr->getUnderlyingExpr()->getBeginLoc()] = expr;
+        if (auto *operand = dyn_cast<TypeOfType>(type))
+          typeof_types.insert({operand->getUnmodifiedType().getCanonicalType(), unsigned(operand->getKind())});
+      }
+    }
+
+    // Check both parentheses to distinguish nested expressions.
+    const TypeOfExprType *typeof_expression(SourceLocation keyword) const {
+      auto *source = tracer.typeof_source(keyword);
+      if (!source)
+        return nullptr;
+      auto *type = typeof_expressions.lookup(source->parens.getBegin());
+      if (type && type->getKind() == source->kind && type->getUnderlyingExpr()->getSourceRange() == source->parens)
+        return type;
+      return nullptr;
+    }
+
     // Determine which function has an attribute when several functions
     // share a declaration. Clang can store `noreturn` only in the function
     // type. To find the written attribute, compare the token positions.
@@ -90,6 +269,16 @@ public:
     llvm::DenseMap<SourceLocation, SourceRange> declarators;
     llvm::DenseMap<const Decl *, SourceRange> earlier_declarators;
 
+    // In `typeof(sizeof(int)) a = N, b;`, Clang gives both declarations
+    // the same expression. Save the declarations as a group so a later
+    // command can reuse the expression and the type inside it together.
+    struct SharedType {
+      llvm::SmallVector<const Decl *, 2> declarations;
+      std::string key;
+    };
+    llvm::DenseMap<const void *, const Decl *> first_type_owner;
+    llvm::DenseMap<SourceLocation, SharedType> shared_types;
+
     // Use the type written on a variable, function or typedef to
     // locate its declarator and the components of its type.
     static const TypeSourceInfo *declaration_type(const Decl *decl) {
@@ -109,10 +298,13 @@ public:
     // the parameter list. With `#define ABI __attribute__((ms_abi))`
     // and `#define T int`, the declaration `void (*p)(T) ABI, (*q)(void);`
     // can end at `(*p)` for `p`. Follow the function parentheses
-    // so that `T` and `ABI` apply to `p` alone.
+    // so that `T` and `ABI` apply to `p` alone. After `typedef void Task(int);`,
+    // the type in `Task (*jobs[2]) NR, *plain[2];` can end at `Task`.
+    // Follow array brackets and grouping parentheses so that only
+    // `jobs` and its type depend on `NR`.
     SourceLocation declarator_end(const Decl *decl, SourceLocation end) const {
       // An attributed type can end inside the first list. Follow
-      // consecutive lists from the name or the closing parenthesis
+      // consecutive lists from the name or a closing delimiter
       // before comparing their end with the range from Clang.
       auto extend = [&](SourceLocation token) {
         if (token.isValid()) {
@@ -127,9 +319,14 @@ public:
           extend(tracer.declarator_name(decl->getBeginLoc(), name).getEnd());
       }
       if (auto *info = declaration_type(decl))
-        for (auto part = info->getTypeLoc(); part; part = part.getNextTypeLoc())
+        for (auto part = info->getTypeLoc(); part; part = part.getNextTypeLoc()) {
           if (auto function = part.getAs<FunctionTypeLoc>())
             extend(function.getRParenLoc());
+          else if (auto array = part.getAs<ArrayTypeLoc>())
+            extend(array.getRBracketLoc());
+          else if (auto group = part.getAs<ParenTypeLoc>())
+            extend(group.getRParenLoc());
+        }
       return tracer.declarator_end(end);
     }
 
@@ -229,6 +426,19 @@ public:
         index_external_cpp(decl);
         return true;
       }
+      if (!decl->getLangOpts().CPlusPlus) {
+        if (block_end.isValid() && isa<TypedefNameDecl>(decl))
+          index_local(cast<NamedDecl>(decl), block_end);
+        if (tracer.has_typeof_sources()) {
+          if (block_end.isValid() && isa<VarDecl, FunctionDecl, EnumConstantDecl>(decl) && !isa<ParmVarDecl>(decl))
+            index_local(cast<NamedDecl>(decl), block_end);
+          if (auto *fn = dyn_cast<FunctionDecl>(decl))
+            index_function_parameters(fn);
+          if (auto *literal = dyn_cast<BlockDecl>(decl))
+            for (auto *param : literal->parameters())
+              index_parameter(param, literal->getEndLoc(), Scope::Definition);
+        }
+      }
       if (auto *tag = dyn_cast<TagDecl>(decl)) {
         // A tag can occur without a declarator. Keep its entry so
         // repeated definitions can still get separate type IDs.
@@ -313,6 +523,7 @@ public:
     bool TraverseCompoundStmt(CompoundStmt *stmt) override {
       if (external)
         return true;
+      llvm::SaveAndRestore end(block_end, stmt->getRBracLoc());
       auto previous = block;
       block = stmt->getLBracLoc();
       bool ok = DynamicRecursiveASTVisitor::TraverseCompoundStmt(stmt);
@@ -320,7 +531,73 @@ public:
       return ok;
     }
 
+    // A name in a `for` initializer can hide an alias only through
+    // the end of the loop, even when the body has no braces.
+    bool TraverseForStmt(ForStmt *stmt) override {
+      llvm::SaveAndRestore end(block_end, stmt->getEndLoc());
+      return DynamicRecursiveASTVisitor::TraverseForStmt(stmt);
+    }
+
+    // Group declarations only when Clang shares the same expression.
+    // In `int a[sizeof(int)], b;`, the bound belongs to `a` alone.
+    // A function or record already keeps its children together.
+    void index_type_expression(const void *expr) {
+      if (!expr || external || !declarator || declarator->getLangOpts().CPlusPlus ||
+          !declarator->getDeclContext()->isTranslationUnit())
+        return;
+      auto [first, fresh] = first_type_owner.try_emplace(expr, declarator);
+      if (fresh || first->second == declarator)
+        return;
+      auto &group = shared_types[declarator->getBeginLoc()].declarations;
+      if (group.empty())
+        group.push_back(first->second);
+      if (group.back() != declarator)
+        group.push_back(declarator);
+    }
+
+    // Find a type operand even when two declarations have different
+    // outer expressions. In `_Alignas(sizeof(int)) char a, b;`, Clang
+    // puts the same `sizeof` inside two constant expressions.
+    bool VisitExpr(Expr *expr) override {
+      if (!external && declarator && block.isInvalid())
+        written_types(expr, [&](const TypeSourceInfo *info) {
+          if (info)
+            index_type_expression(expr);
+        });
+      return true;
+    }
+
+    // Register the original expression for reuse even when an attribute
+    // removes the outer `typeof`. After `int p;`, only the inner
+    // operator in `typeof(typeof(p))` has an expression operand.
+    void index_typeof_expression(SourceLocation keyword) {
+      if (auto *type = typeof_expression(keyword))
+        index_type_expression(type->getUnderlyingExpr());
+      else if (auto *source = tracer.typeof_source(keyword)) {
+        // After `typedef void Task(int);` and `#define NR __attribute__((noreturn))`,
+        // both declarations in `typeof(Task *[2]) a NR, b NR;` share
+        // one bound. Use the common token list until Clang restores
+        // the expression for that bound.
+        for (auto &token : tracer.typeof_operand(*source))
+          if (token.isOneOf(tok::kw_typeof, tok::kw_typeof_unqual)) {
+            if (auto *type = typeof_expression(token.getLocation()))
+              index_type_expression(type->getUnderlyingExpr());
+          } else if (token.is(tok::l_square))
+            index_type_expression(source);
+      }
+    }
+
     bool VisitTypeLoc(TypeLoc loc) override {
+      if (auto fn = loc.getAs<FunctionTypeLoc>(); fn && tracer.has_typeof_sources())
+        index_parameters(fn);
+      if (auto vector = loc.getAs<VectorTypeLoc>(); vector && declarator && !declarator->getLangOpts().CPlusPlus)
+        return TraverseTypeLoc(vector.getElementLoc());
+      if (auto type = loc.getAs<TypeOfExprTypeLoc>())
+        index_type_expression(type.getUnderlyingExpr());
+      else if (tracer.has_typeof_sources() && loc.getAs<FunctionTypeLoc>() && loc.getBeginLoc() == loc.getEndLoc())
+        index_typeof_expression(loc.getBeginLoc());
+      if (auto array = loc.getAs<ArrayTypeLoc>())
+        index_type_expression(array.getSizeExpr());
       // Check expressions inside the type too. For example, the array bound
       // in `typedef int A[sizeof(struct T { int n; })];` defines `struct T`.
       // The recursive visit reaches `T` while the owner is still the alias.
@@ -455,7 +732,7 @@ public:
     }
 
     bool external = false;
-    SourceLocation block;
+    SourceLocation block, block_end;
     const NamedDecl *declarator = nullptr;
     const char *owner = nullptr;
     const FunctionDecl *parameter_function = nullptr;
@@ -463,6 +740,7 @@ public:
 
   void extract(TranslationUnitDecl *unit) {
     tracer.index_argument_invocations([&](SourceRange range) { return argument_spelling(range); });
+    decl_index.index_typeof(ctx);
     decl_index.TraverseDecl(unit);
     if (!ctx.getLangOpts().CPlusPlus)
       find_repeated_tags();
@@ -489,6 +767,18 @@ public:
     if (!ctx.getLangOpts().CPlusPlus)
       emit_implicit_functions(unit);
     TraverseDecl(unit);
+    type_parser.reset();
+  }
+
+  // Find an implicit field with a written type in C. For example, with
+  // `-fms-extensions`, `typedef struct { int n; } Inner; struct Outer { Inner; };`
+  // declares an unnamed field of type `Inner`. The usual traversal skips
+  // the field. Visit its type in both the main visit and the reuse check.
+  // An anonymous record definition already has its own declaration.
+  static bool written_implicit_field(const Decl *decl) {
+    auto *field = dyn_cast_or_null<FieldDecl>(decl);
+    return field && field->isImplicit() && !field->getLangOpts().CPlusPlus && !field->isAnonymousStructOrUnion() &&
+           field->getLocation().isValid() && field->getTypeSourceInfo() && !field->isInvalidDecl();
   }
 
   bool TraverseDecl(Decl *d) {
@@ -502,7 +792,7 @@ public:
     // A command can compile a file directly or include the file with other
     // options. Reuse an earlier declaration only if the declaration and
     // the names and types it uses still resolve to the same entities.
-    std::string key = enc_func() ? "" : decl_key(d);
+    std::string key = enc_func() ? "" : declaration_key(d);
     if (!key.empty() && writer.reuse_decl(key))
       return true;
     size_t start = writer.node_count();
@@ -542,8 +832,19 @@ public:
     // type `long` belongs to the function pointer type. Retain the link
     // from `sizeof` to `long` when visiting the parameter.
     auto previous_operand = type_operand;
-    if (!isa<ParmVarDecl>(d))
+    llvm::SaveAndRestore path(type_path);
+    if (isa<ParmVarDecl>(d)) {
+      // In `int f(x,y) long y; int x; { return x; }`, Clang assigns
+      // scope indices in declaration order. The list `f(x,y)` puts
+      // `x` first. Use that list and reserve `0` for the return type.
+      auto params = type_path.params;
+      auto found = std::find(params.begin(), params.end(), d);
+      if (found != params.end())
+        type_path.position = 1 + (found - params.begin());
+    } else {
       type_operand = {};
+      type_path = {};
+    }
     // A variable initializer can declare another variable. For example,
     // in `auto x = ({ auto y = 1; y; });` inside a GNU C++ function, the
     // second `auto` belongs to `y`. Save the link for `x` before visiting `y`.
@@ -552,7 +853,7 @@ public:
     inferred_variable = {};
     auto previous_owner = type_owner;
     type_owner = d;
-    bool r = RecursiveASTVisitor::TraverseDecl(d);
+    bool r = written_implicit_field(d) ? TraverseFieldDecl(cast<FieldDecl>(d)) : RecursiveASTVisitor::TraverseDecl(d);
     type_owner = previous_owner;
     inferred_variable = previous_auto;
     current_block = previous_block;
@@ -610,6 +911,9 @@ public:
     // available. Restore the previous context after the visit.
     auto previous_operand = type_operand;
     type_operand = {dyn_cast_or_null<Expr>(s)};
+    // In `int a[sizeof(long)];`, the expression owns `long`. Only
+    // the element type `int` is a child of the array type.
+    llvm::SaveAndRestore path(type_path, TypePath{});
     bool r = RecursiveASTVisitor::TraverseStmt(s);
     type_operand = previous_operand;
 
@@ -981,6 +1285,7 @@ public:
       if (!param->isImplicit()) {
         uint32_t site = node_id(param);
         writer.row(Rel::param_decls, site, node_id(fd), pos, param_id, param->getNameAsString());
+        remember_decl_type(param, param->getTypeSourceInfo());
         emit_location(site, param);
         emit_declaration_macros(site, param);
         emit_decl_name(site, param);
@@ -1031,6 +1336,7 @@ public:
     // Use `func_id` to find all declarations of the same function.
     uint32_t decl_id = node_id(fd);
     writer.row(Rel::func_decls, decl_id, func_id, fd->isThisDeclarationADefinition() ? 1 : 0);
+    remember_decl_type(fd, fd->getTypeSourceInfo());
     // In C17, `int f(); int f(int n);` gives one function two types.
     // Use the type that Clang resolved at each declaration.
     if (auto signature = emit_type(fd->getType()))
@@ -1101,6 +1407,7 @@ public:
     uint32_t decl_id = node_id(vrd);
     emit_dimensions(decl_id, vrd->getTypeSourceInfo());
     writer.row(Rel::var_decls, decl_id, id, var_def_kind(vrd));
+    remember_decl_type(vrd, vrd->getTypeSourceInfo());
     // Keep both types on the declaration. For example, in
     // `extern int a[]; int a[] = {1, 2};`, both declarations specify
     // `int[]`. The initializer gives only the second declaration the
@@ -1293,6 +1600,8 @@ public:
       return;
     auto site = node_id(decl);
     writer.row(Rel::tag_decls, site, type, decl->getNameAsString(), decl->isThisDeclarationADefinition());
+    if (auto *enumeration = dyn_cast<EnumDecl>(decl))
+      remember_decl_type(decl, enumeration->getIntegerTypeSourceInfo());
     // Both `struct A { int n; };` and `struct B { int n; } b;` can have
     // file scope. Only the first declaration stands alone. Keep the
     // form separate from the scope so a query can find either property.
@@ -1539,48 +1848,321 @@ public:
     auto loc = info->getTypeLoc();
     if (auto alias = loc.getAsAdjusted<TypedefTypeLoc>())
       return alias.getTypePtr()->getDecl();
+    return attributed_function_alias(loc.getAsAdjusted<FunctionTypeLoc>());
+  }
 
-    // An attribute can hide a function `typedef` in the AST. For example,
-    // after `typedef void Task(void);`, Clang can replace `Task` in
-    // `Task stop __attribute__((noreturn));` with a function type at the
-    // same position. Accept only a file-scope name with a matching
-    // signature. A lookup outside a block cannot tell whether a local
-    // declaration hides another name.
-    auto signature = loc.getAsAdjusted<FunctionTypeLoc>();
-    if (ctx.getLangOpts().CPlusPlus || !fd->getLexicalDeclContext()->isTranslationUnit() || !signature ||
-        signature.getBeginLoc().isInvalid() || signature.getBeginLoc() != signature.getEndLoc())
-      return nullptr;
+  // Find the name visible at a token that Clang replaced with a
+  // function type. In `typedef void Task(void); void f(void) { typedef void Task(void); Task g; }`,
+  // the name in `Task g;` belongs to the later declaration. Of the
+  // blocks that contain the token, select the last declaration before
+  // the token. Check file scope only if no local declaration applies.
+  NamedDecl *visible_name(SourceLocation loc) {
     auto &sm = ctx.getSourceManager();
-    Token token;
-    if (Lexer::getRawToken(sm.getSpellingLoc(signature.getBeginLoc()), token, sm, ctx.getLangOpts()) ||
-        !token.is(tok::raw_identifier))
+    auto *name = tracer.identifier(loc);
+    if (!name)
       return nullptr;
+    // A name enters scope after its declarator. After `typedef void Work(int);`,
+    // a block can declare `typedef void Work(Work *arg);`. The type of
+    // `arg` still uses the outer `Work`.
+    auto visible = [&](const NamedDecl *decl) {
+      auto end = decl->getLocation();
+      if (decl->isInvalidDecl())
+        return false;
+      // Clang supplies some aliases before the first source token.
+      // An implicit alias such as `__builtin_va_list` has no location.
+      if (end.isInvalid())
+        return decl->isImplicit() && isa<TypedefNameDecl>(decl);
+      // An enumerator enters scope after its initializer. With
+      // `typedef int N;`, the inner declaration
+      // `enum { N = sizeof(N) };` still uses the alias in `sizeof`.
+      if (isa<EnumConstantDecl>(decl))
+        return decl->getEndLoc().isValid() && sm.isBeforeInTranslationUnit(decl->getEndLoc(), loc);
+      // The name is visible in the initializer and in a function
+      // body. Exclude both when finding the end of the declarator.
+      if (auto *info = DeclarationIndex::declaration_type(decl)) {
+        auto last = info->getTypeLoc().getEndLoc();
+        if (last.isValid() && sm.isBeforeInTranslationUnit(end, last))
+          end = last;
+      }
+      // A calling convention such as `ms_abi` can end Clang's range
+      // before the parameter list. Include its closing parenthesis.
+      end = decl_index.declarator_end(decl, end);
+      return end.isValid() && sm.isBeforeInTranslationUnit(end, loc);
+    };
+    if (auto found = decl_index.local_names.find(name->getName()); found != decl_index.local_names.end()) {
+      NamedDecl *selected = nullptr;
+      for (auto [decl, end] : found->second)
+        if (sm.isBeforeInTranslationUnit(loc, end) && visible(decl) &&
+            (!selected || sm.isBeforeInTranslationUnit(selected->getLocation(), decl->getLocation())))
+          selected = decl;
+      if (selected)
+        return selected;
+    }
+    for (auto *decl : ctx.getTranslationUnitDecl()->lookup(name)) {
+      if (!isa<TypedefNameDecl, VarDecl, FunctionDecl, EnumConstantDecl>(decl))
+        continue;
+      // A lookup can return a later declaration of the same `typedef`.
+      while (decl && !visible(decl))
+        decl = dyn_cast_or_null<NamedDecl>(decl->getPreviousDecl());
+      if (decl)
+        return decl;
+    }
+    return nullptr;
+  }
+
+  // Match a function signature at the correct pointer depth. With
+  // `typedef void Task(void); typedef Task *Callback;`, the source
+  // can say `Task *p` or `Callback p`. Match the pointer only for
+  // `Callback`. The inner function type matches `Task`.
+  bool same_function_type(QualType actual, QualType declared) const {
+    while (!actual->isFunctionType() && !declared.isNull()) {
+      if (auto *array = ctx.getAsArrayType(actual)) {
+        auto *other = ctx.getAsArrayType(declared);
+        if (!other)
+          break;
+        actual = array->getElementType();
+        declared = other->getElementType();
+      } else if (actual->isPointerType() || actual->isBlockPointerType()) {
+        if (declared->isPointerType() != actual->isPointerType())
+          break;
+        actual = actual->getPointeeType();
+        declared = declared->getPointeeType();
+      } else {
+        break;
+      }
+    }
     // A function can inherit a prototype from an earlier declaration.
     // Compare return and parameter types and the variadic flag to find
     // the alias. Ignore calling attributes added to the function.
-    const auto *fn = signature.getTypePtr();
-    auto *name = &ctx.Idents.get(token.getRawIdentifier());
-    for (auto *decl : ctx.getTranslationUnitDecl()->lookup(name)) {
-      auto *alias = dyn_cast<TypedefNameDecl>(decl);
-      // Select the `typedef` that the compiler could see at the function name.
-      // A lookup can return a later declaration of the same `typedef`.
-      while (alias && !sm.isBeforeInTranslationUnit(alias->getLocation(), fd->getLocation()))
-        alias = alias->getPreviousDecl();
-      if (!alias)
-        continue;
-      auto *base = alias->getUnderlyingType()->getAs<FunctionType>();
-      if (!base || !ctx.hasSameType(base->getReturnType(), fn->getReturnType()))
-        continue;
-      auto *a = dyn_cast<FunctionProtoType>(base);
-      auto *b = dyn_cast<FunctionProtoType>(fn);
-      if (!a || !b)
-        return a == b ? alias : nullptr;
-      if (a->isVariadic() == b->isVariadic() && a->getNumParams() == b->getNumParams() &&
-          std::equal(a->param_type_begin(), a->param_type_end(), b->param_type_begin(),
-                     [&](QualType x, QualType y) { return ctx.hasSameType(x, y); }))
-        return alias;
+    auto *fn = actual->getAs<FunctionType>();
+    auto *base = declared.isNull() ? nullptr : declared->getAs<FunctionType>();
+    // A return type can contain a variable array bound too. Clang
+    // creates a new array type each time it reads the bound.
+    if (!base || !fn || !ctx.typesAreCompatible(base->getReturnType(), fn->getReturnType()))
+      return false;
+    auto *a = dyn_cast<FunctionProtoType>(base);
+    auto *b = dyn_cast<FunctionProtoType>(fn);
+    if (!a || !b)
+      return a == b;
+    return a->isVariadic() == b->isVariadic() && a->getNumParams() == b->getNumParams() &&
+           std::equal(a->param_type_begin(), a->param_type_end(), b->param_type_begin(),
+                      [&](QualType x, QualType y) { return ctx.typesAreCompatible(x, y); });
+  }
+
+  // Identify a C type that Clang put at one token after applying
+  // a function attribute. A pointer and its target can share that token.
+  bool replaced_function_type(TypeLoc loc) const {
+    return loc && !ctx.getLangOpts().CPlusPlus &&
+           (loc.getAs<FunctionTypeLoc>() || loc.getAs<PointerTypeLoc>() || loc.getAs<ArrayTypeLoc>() ||
+            loc.getAs<BlockPointerTypeLoc>()) &&
+           loc.getBeginLoc().isValid() && loc.getBeginLoc() == loc.getEndLoc();
+  }
+
+  // Recover the function alias that an attribute hides in the AST.
+  // For example, after `typedef void Task(void);`, Clang can replace
+  // `Task` in `Task stop __attribute__((noreturn));` with a function
+  // type at the same position. Accept only the name in scope at that
+  // token and check that its signature matches.
+  const TypedefNameDecl *attributed_function_alias(TypeLoc loc) {
+    if (!replaced_function_type(loc))
+      return nullptr;
+    auto *alias = dyn_cast_or_null<TypedefNameDecl>(visible_name(loc.getBeginLoc()));
+    return alias && same_function_type(loc.getType(), alias->getUnderlyingType()) ? alias : nullptr;
+  }
+
+  // Ask Clang to read the type name when an attribute removed its
+  // source information. For example, after `typedef int Count;`, the
+  // parameter of `typeof(void (*)(Count))` needs its own declaration
+  // and position. Clang allocates both in the original AST context.
+  // Keep the separate parser for the duration of this visit only.
+  struct TypeNameParser {
+    // Let Clang resolve parameter names before looking up an outer
+    // declaration. With `typedef int N;`, the first `N` in
+    // `void (*)(N N, int a[sizeof(N)])` is the only use of the alias.
+    // The second declares a parameter that the third names.
+    struct OuterScope : ExternalSemaSource {
+      FactVisitor &visitor;
+      explicit OuterScope(FactVisitor &visitor) : visitor(visitor) {}
+
+      bool LookupUnqualified(LookupResult &result, Scope *) override {
+        if (result.getLookupKind() != Sema::LookupOrdinaryName || result.getNameLoc().isInvalid())
+          return false;
+        auto *decl = visitor.visible_name(result.getNameLoc());
+        if (!decl || decl->getName() != result.getLookupName().getAsString())
+          return false;
+        result.addDecl(decl);
+        return true;
+      }
+    };
+
+    DiagnosticOptions options;
+    llvm::IntrusiveRefCntPtr<DiagnosticsEngine> diagnostics = llvm::makeIntrusiveRefCnt<DiagnosticsEngine>(
+        llvm::makeIntrusiveRefCnt<DiagnosticIDs>(), options, new IgnoringDiagConsumer());
+    std::unique_ptr<Preprocessor> pp;
+    ASTConsumer consumer;
+    Sema sema;
+    Parser parser;
+    bool started = false;
+
+    explicit TypeNameParser(FactVisitor &visitor)
+        : pp(visitor.tracer.type_preprocessor(*diagnostics)), sema(*pp, visitor.ctx, consumer),
+          parser(*pp, sema, false) {
+      sema.addExternalSource(llvm::makeIntrusiveRefCnt<OuterScope>(visitor));
     }
-    return nullptr;
+
+    // Supply the complete operand as one input. Disable macro expansion
+    // because the original compiler already expanded every token.
+    TypeSourceInfo *parse(ArrayRef<Token> tokens, SourceLocation end) {
+      auto input = std::make_unique<Token[]>(tokens.size() + 1);
+      std::copy(tokens.begin(), tokens.end(), input.get());
+      auto &stop = input[tokens.size()];
+      stop.startToken();
+      stop.setKind(tok::eof);
+      stop.setLocation(end);
+      pp->EnterTokenStream(std::move(input), tokens.size() + 1, true, false);
+      if (started)
+        parser.ConsumeToken();
+      else {
+        parser.Initialize();
+        started = true;
+      }
+      auto parsed = parser.ParseTypeName();
+      if (!parsed.isUsable() || diagnostics->hasErrorOccurred() || !parser.getCurToken().is(tok::eof))
+        return nullptr;
+      pp->RemoveTopOfLexerStack();
+      TypeSourceInfo *info = nullptr;
+      Sema::GetTypeFromParser(parsed.get(), &info);
+      return info;
+    }
+  };
+
+  // Keep the prototypes that Clang restored. A second attribute
+  // can remove a nested type again. Its array bound can refer to
+  // a parameter of the first prototype.
+  struct OperandTypes : DynamicRecursiveASTVisitor {
+    llvm::SmallVector<FunctionTypeLoc, 2> prototypes;
+    bool variable = false;
+
+    bool VisitTypeLoc(TypeLoc loc) override {
+      if (auto function = loc.getAs<FunctionTypeLoc>())
+        prototypes.push_back(function);
+      return true;
+    }
+
+    bool VisitType(Type *type) override {
+      variable |= type->isVariablyModifiedType();
+      return true;
+    }
+  };
+
+  // Retrieve the original `typeof` from the AST context. With
+  // `typedef void Task(int);`, the operand in `typeof(Task)` can
+  // also be an expression if a parameter is named `Task`. Prefer
+  // the expression with the exact source range in that case.
+  TypeSourceInfo *original_typeof(SourceLocation keyword) {
+    auto *source = tracer.typeof_source(keyword);
+    if (!source)
+      return nullptr;
+    if (auto *expr = decl_index.typeof_expression(keyword)) {
+      auto *info = ctx.getTrivialTypeSourceInfo(QualType(expr, 0), keyword);
+      info->getTypeLoc().castAs<TypeOfExprTypeLoc>().setParensRange(source->parens);
+      return info;
+    }
+    // A type name can contain a declaration. Do not introduce a
+    // second tag or definition into the translation unit.
+    // Keep nested operators in the original token stream. For example,
+    // with `typedef int N;`, the bound in
+    // `typeof(void (*)(int N, typeof(int[sizeof(N)]) *p))`
+    // uses the parameter. Reading the inner operand separately could
+    // select the alias and give exactly the same array length.
+    llvm::SmallVector<Token, 8> tokens(tracer.typeof_operand(*source));
+    for (auto &token : tokens)
+      if (token.isOneOf(tok::kw_struct, tok::kw_union, tok::kw_enum, tok::l_brace))
+        return nullptr;
+    if (!type_parser)
+      type_parser = std::make_unique<TypeNameParser>(*this);
+    for (auto &token : tokens) {
+      if (token.is(tok::identifier)) {
+        // A parameter name must outlive a parser that reports an
+        // error on a later operand. Keep its identifier separate
+        // from name lookup in the original compilation.
+        if (!parameter_names)
+          parameter_names = std::make_unique<IdentifierTable>();
+        token.setIdentifierInfo(&parameter_names->get(token.getIdentifierInfo()->getName()));
+      }
+    }
+    auto *operand = type_parser->parse(tokens, source->parens.getEnd());
+    if (!operand) {
+      type_parser.reset();
+      return nullptr;
+    }
+    // Match the operand before any qualifier conversion. For example,
+    // after `typedef void Task(int);`, `typeof(Task *) p` and
+    // `typeof(Task) *q` both declare pointers. Only the first operand
+    // contains the star.
+    auto canonical = operand->getType().getCanonicalType();
+    auto kind = unsigned(source->kind);
+    OperandTypes parts;
+    parts.TraverseTypeLoc(operand->getTypeLoc());
+    // In `typeof(void (*)(int n, int (*p)[n]))`, Clang creates a
+    // separate array type for each visit to the bound `n`. Only
+    // for a variable bound, check C compatibility with the original
+    // operands. Check the declaration's signature before using the type.
+    if (!decl_index.typeof_types.contains({canonical, kind})) {
+      // A function can have a fixed type even if a parameter
+      // points to an array of variable length. Check the parameter
+      // types even if Clang omitted their source locations.
+      if (!parts.variable)
+        parts.TraverseType(canonical);
+      if (!parts.variable || !llvm::any_of(decl_index.typeof_types, [&](auto original) {
+            return original.second == kind && ctx.typesAreCompatible(canonical, original.first);
+          }))
+        return nullptr;
+    }
+    for (auto fn : parts.prototypes)
+      decl_index.index_parameters(fn);
+    auto type = ctx.getTypeOfType(operand->getType(), source->kind);
+    auto *info = ctx.getTrivialTypeSourceInfo(type, keyword);
+    auto loc = info->getTypeLoc().castAs<TypeOfTypeLoc>();
+    loc.setParensRange(source->parens);
+    loc.setUnmodifiedTInfo(operand);
+    return info;
+  }
+
+  // Select the written child of an attributed type for both the
+  // main visit and the reuse check. With `typedef void Task(int);`,
+  // `typeof(Task) stop __attribute__((noreturn));` uses `Task`. Clang
+  // can put the return type `void` at the keyword. If the operand
+  // cannot be identified, stop before that unwritten return type.
+  std::optional<TypeLoc> attributed_child(TypeLoc loc) {
+    if (!replaced_function_type(loc))
+      return std::nullopt;
+    auto keyword = loc.getBeginLoc();
+    if (tracer.typeof_source(keyword)) {
+      auto [entry, fresh] = restored_typeofs.try_emplace(keyword, nullptr);
+      if (fresh)
+        entry->second = original_typeof(keyword);
+      if (auto *info = entry->second; info && same_function_type(loc.getType(), info->getType()))
+        return info->getTypeLoc();
+      if (loc.getAs<FunctionTypeLoc>())
+        return TypeLoc();
+    } else if (auto *alias = attributed_function_alias(loc)) {
+      return ctx.getTrivialTypeSourceInfo(ctx.getTypeDeclType(alias), keyword)->getTypeLoc();
+    }
+    return std::nullopt;
+  }
+
+  // Restore the element's own source positions when Clang puts
+  // every part of a vector element at the `typeof` keyword. With
+  // `typedef float Real; typedef typeof(Real) V __attribute__((vector_size(16)));`,
+  // the use of `Real` starts inside the parentheses.
+  TypeLoc vector_element(VectorTypeLoc vector) {
+    auto element = vector.getElementLoc();
+    if (auto type = element.getAs<TypeOfTypeLoc>(); type && type.getBeginLoc() == type.getEndLoc())
+      if (auto *info = original_typeof(type.getTypeofLoc());
+          info && ctx.hasSameType(info->getType(), element.getType()))
+        return info->getTypeLoc();
+    return element;
   }
 
   // Find the first alias in the declared return type. The declaration
@@ -1649,7 +2231,7 @@ public:
   // Stop at `Count` to keep the name in the source. The name `Other`
   // belongs to the parameter. The name `Base` belongs to the definition
   // of `Count`.
-  static const TypedefNameDecl *written_alias(TypeLoc loc) {
+  const TypedefNameDecl *written_alias(TypeLoc loc) {
     for (; loc; loc = next_decl_type(loc))
       if (auto alias = loc.getAs<TypedefTypeLoc>())
         return alias.getTypePtr()->getDecl();
@@ -1745,10 +2327,59 @@ public:
       emit_dimensions(site, decl->getTypeSourceInfo());
       emit_type_site(site, decl, type_scope(decl));
       writer.row(Rel::typedef_decls, site, emit_alias(decl));
+      remember_decl_type(decl, decl->getTypeSourceInfo());
       emit_location(site, decl);
       emit_declaration_macros(site, decl);
     }
     return true;
+  }
+
+  // Save the written type when the declaration gets an ID. For example,
+  // in `int f(int (*cb)(long));`, `cb` has a row in `param_decls`.
+  // The parameter of type `long` has no such row. Keep its type with
+  // `cb` so a query can find every part of the callback type.
+  void remember_decl_type(const Decl *decl, const TypeSourceInfo *info) {
+    if (!ctx.getLangOpts().CPlusPlus && info && (!decl->isImplicit() || written_implicit_field(decl)))
+      declaration_types[decl] = info->getTypeLoc().getUnqualifiedLoc();
+  }
+
+  // Give the resolved type and its written parts the same argument
+  // position. In `type_tag_for_datatype(k, int *)`, the identifier
+  // `k` comes first. The pointer and `int` belong to argument `1`.
+  std::pair<TypeSourceInfo *, unsigned> attribute_type(const Attr *attr) const {
+    if (auto *alignment = dyn_cast<AlignedAttr>(attr); alignment && !alignment->isAlignmentExpr())
+      return {alignment->getAlignmentType(), 0};
+    if (!ctx.getLangOpts().CPlusPlus) {
+      if (auto *tag = dyn_cast<TypeTagForDatatypeAttr>(attr))
+        return {tag->getMatchingCTypeLoc(), 1};
+      if (auto *preferred = dyn_cast<PreferredTypeAttr>(attr))
+        return {preferred->getTypeLoc(), 0};
+    }
+    return {};
+  }
+
+  // Keep the type in an attribute separate from the declared type.
+  // In `_Alignas(double) int x;`, only `int` gives the type of `x`.
+  bool TraverseAttr(Attr *attr) {
+    llvm::SaveAndRestore path(type_path, TypePath{});
+    llvm::SaveAndRestore operand(type_operand, TypeOperand{});
+    if (!ctx.getLangOpts().CPlusPlus) {
+      auto [type, position] = attribute_type(attr);
+      // In `_Alignas(int) extern int x; extern int x;`, Clang copies
+      // the alignment to the second declaration. Skip an inherited
+      // copy when `emit_attributes` skips it. This keeps the alignment
+      // when the first declaration is outside the project.
+      auto found = node_ids.find(attr);
+      if ((type || isa<AlignedAttr>(attr)) && attr->isInherited() && found == node_ids.end())
+        return true;
+      // Use the same attribute ID as `attribute_arg_types`. Two
+      // alignment attributes on one variable can name different aliases.
+      if (type && found != node_ids.end()) {
+        type_path.attribute = found->second;
+        type_path.argument = position;
+      }
+    }
+    return RecursiveASTVisitor::TraverseAttr(attr);
   }
 
   // Link each written type to the expression that uses the type.
@@ -1759,6 +2390,7 @@ public:
   // which cast uses `Count`.
   bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) {
     llvm::SaveAndRestore chain(written_root, type_chain_root(written_root, loc));
+    llvm::SaveAndRestore path(type_path);
     auto previous = type_operand;
     if (type_operand.expr && !type_operand.root && loc) {
       unsigned position = 0;
@@ -1773,7 +2405,16 @@ public:
         ++position;
       });
     }
-    bool ok = RecursiveASTVisitor::TraverseTypeLoc(loc, traverse_qualifier);
+    bool ok;
+    if (auto child = attributed_child(loc)) {
+      // Clang can put the return type at the alias token. In
+      // `typedef int T; typedef T Fn(void); Fn f __attribute__((noreturn));`,
+      // the declaration of `f` spells `Fn` but never spells `T`. Keep
+      // the attributed type and visit the alias as its only child.
+      ok = VisitTypeLoc(loc) && (!*child || TraverseTypeLoc(*child));
+    } else {
+      ok = RecursiveASTVisitor::TraverseTypeLoc(loc, traverse_qualifier);
+    }
     type_operand = previous;
     return ok;
   }
@@ -1808,6 +2449,34 @@ public:
       if (range.getEnd().isInvalid() || sm.isBeforeInTranslationUnit(range.getEnd(), token))
         range.setEnd(token);
     };
+    // With `typedef void Task(int);`, Clang can put the pointer
+    // in `typeof(Task) *p __attribute__((noreturn));` at the keyword.
+    // The individual components retain their token positions. In
+    // `int **const p;`, each pointer has its own star. In `Task *(p);`,
+    // the pointer and the parentheses both include the star.
+    // In `Task *const (p);`, Clang puts the qualifier between
+    // the `ParenTypeLoc` and the pointer. Skip the qualifier to
+    // find the pointer that supplies the star.
+    // Use only the components of this declarator so a preceding
+    // declarator cannot supply the star.
+    TypeLoc component = loc.getUnqualifiedLoc();
+    while (auto paren = component.getAs<ParenTypeLoc>())
+      component = paren.getInnerLoc().getUnqualifiedLoc();
+    if (replaced_function_type(component)) {
+      if (auto *source = tracer.typeof_source(range.getBegin()))
+        include(source->parens.getEnd());
+      // Include every dimension. In `Task *jobs[2][4];`, the outer
+      // array ends at the second closing bracket. The pointer to
+      // `Task` ends at the star and has no array bound.
+      for (auto part = component; part; part = part.getNextTypeLoc()) {
+        if (auto pointer = part.getAs<PointerTypeLoc>())
+          include(pointer.getStarLoc());
+        else if (auto block = part.getAs<BlockPointerTypeLoc>())
+          include(block.getCaretLoc());
+        else if (auto array = part.getAs<ArrayTypeLoc>())
+          include(array.getRBracketLoc());
+      }
+    }
     for (auto t = loc; t; t = t.getNextTypeLoc())
       if (auto atomic = t.getAs<AtomicTypeLoc>()) {
         include(atomic.getKWLoc());
@@ -1817,6 +2486,35 @@ public:
         include(value.getEnd());
       }
     return range;
+  }
+
+  // Identify a C type occurrence by its immediate owner and position.
+  // Clang can reuse the address of a temporary `TypeLoc`, so `node_id`
+  // cannot identify the occurrence. In `typeof(sizeof(int)) f(void), g(void);`,
+  // the two declarations share one `sizeof`. Visit the operand with both
+  // functions so `type_uses` gives both owners for the same use of `int`.
+  // Two casts in one macro have separate IDs even if their ranges match.
+  uint32_t type_use_id(bool declaration_root) {
+    if (ctx.getLangOpts().CPlusPlus)
+      return writer.fresh_id();
+    uint32_t owner = type_path.parent;
+    unsigned position = type_path.position;
+    if (declaration_root) {
+      owner = type_path.declaration;
+      position = 0;
+    } else if (!owner && type_operand.root) {
+      owner = node_id(type_operand.expr);
+      position = type_operand.position;
+    } else if (!owner && type_path.attribute) {
+      owner = type_path.attribute;
+      position = type_path.argument;
+    }
+    if (!owner)
+      return writer.fresh_id();
+    auto &id = type_use_ids[{owner, position}];
+    if (!id)
+      id = writer.fresh_id();
+    return id;
   }
 
   // Record each occurrence of a type in the source. Two declarations
@@ -1830,15 +2528,32 @@ public:
     if (!tid || tl.getBeginLoc().isInvalid())
       return true;
 
-    // Assign a new ID to each occurrence. Clang can reuse the address
-    // of a temporary `TypeLoc`, so `node_id` cannot identify the occurrence.
-    uint32_t mention_id = writer.fresh_id();
+    bool root = declaration_types.lookup(type_owner) == tl;
+    if (root)
+      type_path.declaration = node_id(type_owner);
+    uint32_t mention_id = type_use_id(root);
     auto range = type_range(tl);
     tracer.emit_location(mention_id, range);
     type_macro_dependencies(tl, range, type_owner, written_root, [&](uint32_t use, const char *kind) {
       writer.row(Rel::macro_dependencies, mention_id, use, kind);
     });
     writer.row(Rel::type_uses, mention_id, tid, enc_func());
+    if (!ctx.getLangOpts().CPlusPlus) {
+      // In `int f(long n);`, the function type has two children,
+      // `int` and `long`. The latter starts the declared type of `n`.
+      // For a callback without parameter declarations in `param_decls`,
+      // keep the same declaration ID through the entire parameter list.
+      if (type_path.declaration)
+        writer.row(Rel::decl_type_uses, type_path.declaration, mention_id, root);
+      if (type_path.attribute)
+        writer.row(Rel::attribute_type_uses, type_path.attribute, type_path.argument, mention_id, !type_path.parent);
+      if (type_path.parent)
+        writer.row(Rel::type_use_child, type_path.parent, mention_id, type_path.position);
+      type_path.parent = mention_id;
+      type_path.position = 0;
+      if (auto function = tl.getAs<FunctionTypeLoc>())
+        type_path.params = function.getParams();
+    }
     if (tl == inferred_variable.placeholder)
       writer.row(Rel::var_decl_autos, inferred_variable.declaration, mention_id);
     if (type_operand.root)
@@ -1855,6 +2570,12 @@ public:
 
     if (auto type = tl.getAs<TypedefTypeLoc>())
       writer.row(Rel::typedef_uses, mention_id, emit_alias(type.getTypePtr()->getDecl()));
+
+    // Clang visits the resolved vector element without its location.
+    // In `typedef float Real; typedef Real V __attribute__((vector_size(16)));`,
+    // visit the written element too so `Real` has its own type and position.
+    if (auto vector = tl.getAs<VectorTypeLoc>(); vector && !ctx.getLangOpts().CPlusPlus)
+      return TraverseTypeLoc(vector_element(vector));
 
     // Keep the operand of `typeof` at each use. For example, after
     // `int x, y;`, `typeof(x)` and `typeof(y)` both give `int`. The operand
@@ -2673,6 +3394,7 @@ public:
     auto *block = expr->getBlockDecl();
     uint32_t id = node_id(block);
     writer.row(Rel::block_literals, node_id(expr), id, enc_func());
+    remember_decl_type(block, block->getSignatureAsWritten());
     writer.row(Rel::functions, id, "", "Block", block->isVariadic() ? 1 : 0);
     writer.row(Rel::func_ret, id, emit_type(expr->getFunctionType()->getReturnType()));
     emit_location(id, expr);
@@ -2786,6 +3508,18 @@ public:
     emit_expr_text(expr_id, dre);
     writer.row(Rel::decl_refs_var, expr_id, var_id, enclosing_func);
 
+    // A callback has no function declaration to supply parameter
+    // names. In `void (*cb)(int n, int a[n]);`, only `n` has a
+    // reference. Give that reference a target in `variables` and
+    // keep the type of each parameter on the declaration of `cb`.
+    if (callback_parameter(vrd)) {
+      auto tid = emit_type(vrd->getType());
+      emit_written_type(var_id, vrd->getType());
+      writer.row(Rel::variables, var_id, vrd->getNameAsString(), var_kind(vrd), tid, enclosing_func);
+      emit_location(var_id, vrd);
+      return true;
+    }
+
     // Keep the variable name and type even if the only declaration is in
     // a header outside the project. A query needs the same information
     // about a variable reference as about a direct call target.
@@ -2842,13 +3576,21 @@ public:
   // Both commands declare the same field. Give each declaration a
   // separate ID so a query can select the correct column for `x`.
   void emit_member_name(uint32_t member, const NamedDecl *decl) {
-    if (!decl->getIdentifier() || decl->isImplicit() || decl->getLocation().isInvalid())
+    auto *field = dyn_cast<FieldDecl>(decl);
+    // In `struct S { unsigned : 0; };`, the bit-field has a written
+    // type but no name. Give the type a declaration ID in C.
+    if (!written_implicit_field(decl) &&
+        (decl->isImplicit() || decl->getLocation().isInvalid() ||
+         (!decl->getIdentifier() && (!field || !field->isBitField() || ctx.getLangOpts().CPlusPlus))))
       return;
     auto site = node_id(decl);
     writer.row(Rel::member_decls, site, member);
+    if (field)
+      remember_decl_type(field, field->getTypeSourceInfo());
     emit_location(site, decl);
     emit_declaration_macros(site, decl);
-    emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
+    if (decl->getIdentifier())
+      emit_name_location(site, decl->getLocation(), Rel::decl_names, decl->getNameAsString());
   }
 
   // Find the name in the source, including names passed to a macro.
@@ -3480,6 +4222,11 @@ private:
     for (TypeLoc loc = info->getTypeLoc(); loc; loc = next_decl_type(loc)) {
       if (loc.getAs<FunctionTypeLoc>())
         break;
+      // The attribute can repeat a resolved pointer or array at
+      // the keyword. Count only the dimensions inside the written
+      // operand. An array alias supplies no written bound here.
+      if (auto child = attributed_child(loc); child && *child)
+        continue;
       if (loc.getAs<PointerTypeLoc>())
         ++pointers;
       if (auto array = loc.getAs<ArrayTypeLoc>()) {
@@ -3505,7 +4252,9 @@ private:
   // Check the type inside `typeof` separately. For example, in
   // `typeof(int (*)[n])`, `getNextTypeLoc()` stops at `typeof`. Use the inner
   // `TypeSourceInfo` to find `n`.
-  static TypeLoc next_decl_type(TypeLoc loc) {
+  TypeLoc next_decl_type(TypeLoc loc) {
+    if (auto child = attributed_child(loc))
+      return *child;
     if (auto type = loc.getAs<TypeOfTypeLoc>())
       if (auto *info = type.getUnmodifiedTInfo())
         return info->getTypeLoc();
@@ -3710,6 +4459,22 @@ private:
     return nullptr;
   }
 
+  // Identify a C parameter that belongs only to a function type.
+  // In `void f(int n, void (*cb)(int n, int a[n]));`, the inner
+  // `n` has no position in the parameter list of `f`. Check the
+  // declaration itself because both names have parameter index zero.
+  static bool callback_parameter(const VarDecl *decl) {
+    auto *param = dyn_cast<ParmVarDecl>(decl);
+    if (!param || param->getLangOpts().CPlusPlus)
+      return false;
+    auto *context = param->getDeclContext();
+    if (auto *fn = dyn_cast_or_null<FunctionDecl>(context))
+      return !llvm::is_contained(fn->parameters(), param);
+    if (auto *block = dyn_cast_or_null<BlockDecl>(context))
+      return !llvm::is_contained(block->parameters(), param);
+    return true;
+  }
+
   // Decide whether `VisitVarDecl` must skip a parameter. A function
   // definition or block literal introduces variables for its body. A prototype
   // can use different names. A function pointer declaration such as
@@ -3719,6 +4484,8 @@ private:
     const auto *p = dyn_cast<ParmVarDecl>(vrd);
     if (!p)
       return false; // Keep an ordinary variable.
+    if (callback_parameter(p))
+      return true;
     if (auto *block = dyn_cast_or_null<BlockDecl>(p->getDeclContext())) {
       // In `^int(int (*cb)(int n)) { return cb(1); }` only `cb` is a
       // parameter of the block. The name `n` belongs to the prototype.
@@ -3781,6 +4548,21 @@ private:
     // Position `0` links `x` and `y` even if an earlier declaration omitted the
     // name or had no parameter list.
     if (const auto *param = dyn_cast<ParmVarDecl>(d)) {
+      // Clang can give two parameters the same USR when two
+      // callbacks use the same name. A retained expression and
+      // a recovered one can also refer to two AST nodes for the
+      // same parameter. Use its exact name token. Two uses of
+      // one macro argument have different token locations even
+      // when both expand at the same line and column.
+      if (callback_parameter(param)) {
+        auto name = param->getLocation();
+        if (name.isInvalid())
+          return node_id(param);
+        auto &id = callback_parameter_ids[name];
+        if (!id)
+          id = writer.fresh_id();
+        return id;
+      }
       // A block literal has one parameter list. Give the variable its own
       // ID so `var_decls` can link the declaration ID to the variable ID.
       if (isa_and_nonnull<BlockDecl>(param->getDeclContext()))
@@ -4435,6 +5217,10 @@ private:
       writer.row(Rel::attribute_arg_constants, id, 0, "String", flatten_ws(section->getName()));
     } else if (auto *alias = dyn_cast<AliasAttr>(a)) {
       writer.row(Rel::attribute_arg_constants, id, 0, "String", flatten_ws(alias->getAliasee()));
+    } else if (auto [type, position] = attribute_type(a); type) {
+      type_operands(id, type->getTypeLoc());
+      if (auto tid = emit_type(type->getType()))
+        writer.row(Rel::attribute_arg_types, id, position, tid);
     } else if (auto *alignment = dyn_cast<AlignedAttr>(a)) {
       // Distinguish a type from an expression in an alignment attribute.
       // `_Alignas(double)` names a type. For `aligned(sizeof(double))`,
@@ -4445,10 +5231,6 @@ private:
           expression_owner(id, expr, "Alignment");
           writer.row(Rel::attribute_arg_exprs, id, 0, node_id(expr));
         }
-      } else if (auto *type = alignment->getAlignmentType()) {
-        type_operands(id, type->getTypeLoc());
-        if (auto tid = emit_type(type->getType()))
-          writer.row(Rel::attribute_arg_types, id, 0, tid);
       }
     }
   }
@@ -4682,6 +5464,8 @@ private:
     // Use the same chain as the main visit to identify their owners.
     bool TraverseTypeLoc(TypeLoc loc, bool traverse_qualifier = true) override {
       llvm::SaveAndRestore chain(written_root, type_chain_root(written_root, loc));
+      if (auto child = visitor.attributed_child(loc))
+        return VisitTypeLoc(loc) && (!*child || TraverseTypeLoc(*child));
       return ConstDynamicRecursiveASTVisitor::TraverseTypeLoc(loc, traverse_qualifier);
     }
 
@@ -4691,7 +5475,8 @@ private:
     bool TraverseDecl(const Decl *decl) override {
       auto previous = type_owner;
       type_owner = decl;
-      bool ok = ConstDynamicRecursiveASTVisitor::TraverseDecl(decl);
+      bool ok = written_implicit_field(decl) ? TraverseFieldDecl(cast<FieldDecl>(decl))
+                                             : ConstDynamicRecursiveASTVisitor::TraverseDecl(decl);
       type_owner = previous;
       return ok;
     }
@@ -4848,9 +5633,11 @@ private:
 
     bool VisitDeclRefExpr(const DeclRefExpr *ref) override {
       auto *decl = ref->getDecl();
-      // Block parameter IDs are local to the current tree. Use the
-      // parameter position in the source to compare repeated builds.
-      if (isa<ParmVarDecl>(decl) && isa<BlockDecl>(decl->getDeclContext()))
+      // Block and callback parameter IDs are local to the current
+      // tree. Use the parameter position in the source to compare
+      // repeated builds.
+      if (auto *param = dyn_cast<ParmVarDecl>(decl);
+          param && (callback_parameter(param) || isa<BlockDecl>(param->getDeclContext())))
         add_span(decl->getSourceRange());
       else
         sites.AddInteger(visitor.usr_id(decl));
@@ -4945,8 +5732,18 @@ private:
       return true;
     }
 
+    // Include the written destination type in the reuse key too.
+    // Two aliases for one vector type can have different declarations.
+    bool VisitConvertVectorExpr(const ConvertVectorExpr *expr) override {
+      auto *info = expr->getTypeSourceInfo();
+      return !info || TraverseTypeLoc(info->getTypeLoc());
+    }
+
     bool VisitTypeLoc(TypeLoc loc) override {
       if (!loc.isNull()) {
+        // A C++ visit to a shared header cannot supply the links
+        // from the written types to their C declarations.
+        sites.AddBoolean(visitor.ctx.getLangOpts().CPlusPlus);
         // Two branches of `#if` can each supply `int` in `extern int x;`.
         // The variable keeps its ID. Its type mention must point to the
         // line that the current command selected.
@@ -4966,6 +5763,9 @@ private:
         }
         if (auto alias = loc.getAs<TypedefTypeLoc>())
           sites.AddInteger(visitor.alias_id(alias.getTypePtr()->getDecl()));
+        if (auto vector = loc.getAs<VectorTypeLoc>(); vector && !visitor.ctx.getLangOpts().CPlusPlus)
+          if (!TraverseTypeLoc(visitor.vector_element(vector)))
+            return false;
         // Keep the operator name for `typeof` and `typeof_unqual`. A macro can
         // select either operator at the same position. If `x` has no qualifiers,
         // both `typeof(x)` and `typeof_unqual(x)` give the same type.
@@ -4979,6 +5779,32 @@ private:
       return true;
     }
   };
+
+  // Keep the IDs of a shared type expression in every compilation.
+  // In `typeof(sizeof(int)) a = N, b;`, the visit to `a` allocates
+  // the IDs for `sizeof` and `int`. If `N` changes, reusing only `b`
+  // would point to the old expression. Reuse the group when all its
+  // declarations match. Keep other declarations independent.
+  std::string declaration_key(const Decl *decl) {
+    auto key = decl_key(decl);
+    auto it = decl_index.shared_types.find(decl->getBeginLoc());
+    if (key.empty() || it == decl_index.shared_types.end())
+      return key;
+    auto &group = it->second;
+    if (group.key.empty()) {
+      llvm::FoldingSetNodeID members;
+      for (auto *member : group.declarations) {
+        // A missing source position prevents reuse. No member can
+        // reuse the shared expression if another must visit it again.
+        auto member_key = decl_key(member);
+        if (member_key.empty())
+          return "";
+        members.AddString(member_key);
+      }
+      group.key = ":shared:" + std::to_string(members.ComputeHash());
+    }
+    return key + group.key;
+  }
 
   // Decide when a later compilation can reuse facts for a declaration.
   // Return an empty key if the visitor must read the declaration again.
@@ -5047,6 +5873,11 @@ private:
     }
 
     Dependencies deps(*this, hash);
+    // With `#define TWICE(x) extern int x; extern int x;`, both
+    // declarations in `TWICE(n)` have the same name and type. Keep
+    // each name's position in the expansion to retain both type uses.
+    if (d->getLocation().isMacroID() && !ctx.getLangOpts().CPlusPlus)
+      deps.sites.AddString(macro_position(d->getLocation()));
     deps.TraverseDecl(d);
 
     // Include the USR for a named declaration. Use the kind and position
@@ -5084,6 +5915,20 @@ private:
   DeclarationIndex decl_index{ctx.getSourceManager(), tracer};
   const Decl *type_owner = nullptr;
   TypeLoc written_root;
+  llvm::DenseMap<const Decl *, TypeLoc> declaration_types;
+  std::unique_ptr<IdentifierTable> parameter_names;
+  std::unique_ptr<TypeNameParser> type_parser;
+  llvm::DenseMap<SourceLocation, TypeSourceInfo *> restored_typeofs;
+  llvm::DenseMap<SourceLocation, uint32_t> callback_parameter_ids;
+  llvm::DenseMap<std::pair<uint32_t, unsigned>, uint32_t> type_use_ids;
+  struct TypePath {
+    uint32_t declaration = 0;
+    uint32_t attribute = 0;
+    unsigned argument = 0;
+    uint32_t parent = 0;
+    unsigned position = 0;
+    llvm::ArrayRef<ParmVarDecl *> params;
+  } type_path;
   llvm::DenseSet<const TagDecl *> repeated_tags;
   const FunctionDecl *current_function = nullptr;
   const LambdaExpr *pending_lambda = nullptr;

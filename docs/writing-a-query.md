@@ -196,6 +196,91 @@ The compiler can also supply a length at the end of a C source file.
 If the file contains only `int values[];`, the declared type is `int[]`
 and the resolved type is `int[1]`.
 
+## Find the alias in each C declaration
+
+A macro can declare two variables with different names for the same
+type. In this example, both variables have type `int`. Both declarations
+have the same location at `DECLARE()`.
+
+```c
+typedef int Count;
+typedef int Size;
+#define DECLARE() Count x; Size y;
+DECLARE()
+```
+
+Join the declaration ID in `var_decls` to `decl_type_uses`. The use ID
+identifies one occurrence of the type. Follow `typedef_uses` from that
+occurrence to the alias name.
+
+```souffle
+#include "schema/cpp.dl"
+
+.decl result(variable:symbol, alias:symbol)
+.output result
+result(variable, alias) :-
+    var_decls(d, v, _), variables(v, variable, _, _, _),
+    decl_type_uses(d, u, 1), typedef_uses(u, a), typedefs(a, alias, _, _).
+```
+
+The two results are `("x", "Count")` and `("y", "Size")`. The final
+argument `1` in `decl_type_uses` selects the whole written type.
+If the macro declares `Count *x;`, the pointer is the whole type.
+Use `decl_type_uses(d, u, 0)` to find the alias inside the pointer.
+Parentheses can also have a separate use. In `Count (x);`, the
+parentheses form the outer type. The use of `Count` has `is_root = 0`.
+Use `type_use_child` to follow one part at a time. For a function
+type, position `0` gives the return type and position `1` gives the
+first parameter type.
+
+A callback can use one parameter in the type of another. In
+`void (*cb)(int n, int a[n]);`, join `decl_refs_var` to `variables`
+on `var_id` to find the parameter `n` in the bound. Only `n` has a
+reference. Neither parameter has a separate row in `var_decls` or
+`param_decls`. Follow `type_use_child` from the function type of
+`cb` to find both parameter types.
+
+An attribute can change a function type. Clang can then omit the
+written operand of `__typeof__` from the declaration. For example,
+these declarations use the same function pointer type.
+
+```c
+typedef int Count;
+#define NR __attribute__((noreturn))
+__typeof__(void (*)(Count)) handler NR;
+__typeof__(handler) other;
+```
+
+In `handler`, the operand is a type. Relic asks Clang to read the
+expanded tokens again. Clang resolves parameter names before looking
+up names in the enclosing scope. In `void (*)(Count Count)`, only
+the first `Count` uses the alias. In `other`, the operand is an
+expression. Relic can identify the original expression by the positions
+of both parentheses. The use of `handler` adds no use of `Count`.
+
+Clang retains the type of a type operand without its source position.
+Relic checks that the same operator has that type somewhere in the
+translation unit, before `typeof_unqual` removes qualifiers. Relic
+compares canonical types, which ignore aliases. For variable array
+bounds, Clang can create separate types for the same source. Relic
+then checks C type compatibility. For an attributed function, Relic
+also checks the pointer and array layers, return type, parameter types
+and variadic flag against the declaration. These checks cannot identify
+a particular spelling. The expanded tokens supply the spelling.
+
+The separate parser skips type operands that contain `struct`, `union`,
+`enum` or an opening brace. The parser can also fail to resolve a name.
+For example, after `struct Limits { int count; } limits;`, an array
+bound can use `sizeof(limits.count)`. If the parser cannot resolve
+`count`, the declaration can still have rows in `decl_type_uses`
+without a row in `typeof_types`. The same limit applies when the
+type checks fail.
+
+An expression can use another alias. For example, in `Count a[sizeof(Size)];`,
+`Count` belongs to the array declaration. Use `expr_type_uses` to find
+`Size` in `sizeof`. For `_Alignas(Size) Count a;`, use `attribute_type_uses`
+to find `Size` in the alignment specifier.
+
 ## Find the function type at each declaration
 
 In C17, a declaration can leave the parameters unspecified. A later

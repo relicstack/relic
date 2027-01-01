@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-The development engine uses schema 30. After a schema change, rebuild
+The development engine uses schema 31. After a schema change, rebuild
 the database with `relic create-db`. Use the same engine for extraction
 and queries.
 
@@ -11,6 +11,10 @@ and queries.
   and policy data.
 - [`make test`](docs/build.md#run-the-tests) builds and tests the native
   engine and the Docker image. It also checks the launcher.
+- Schema 31 links a [C declaration](docs/writing-a-query.md#find-the-alias-in-each-c-declaration)
+  to its written type in `decl_type_uses`. Use `type_use_child` to follow
+  nested types and callback parameters. Use `expr_type_uses` for a cast
+  or a type operand and `attribute_type_uses` for an attribute argument.
 - Schema 30 records [macro dependencies in C](docs/writing-a-query.md#find-the-macros-that-affect-a-c-call).
   Use `macro_dependencies` to distinguish full and partial expansions
   from invocations with no parser token. Use `field_macro_tokens` for
