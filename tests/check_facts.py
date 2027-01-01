@@ -52,7 +52,7 @@ class FactTests(unittest.TestCase):
             }
 
     def test_schema(self):
-        self.assertEqual(self.metadata["schema_version"], 30)
+        self.assertEqual(self.metadata["schema_version"], 31)
         schema = "\n".join(
             (ROOT / "model/schema" / name).read_text() for name in ("core.dl", "cpp.dl")
         )
@@ -1133,6 +1133,65 @@ void (*other)(int m, int (*a)[m]) = f;
         self.assertEqual(pointers[0], pointers[1])
         self.assertEqual(len({t for t, _, _ in self.rows("func_param_types")}), 1)
         self.assertEqual(len({t for _, n, _, t, _ in self.rows("variables") if n == "a"}), 1)
+
+    def test_callback_parameter_references(self):
+        self.source.write_text("""\
+typedef int Length;
+#define PAIR(N) void (*one)(Length N, int a[N][N]); void (*two)(Length N, int b[N]);
+PAIR(n)
+void prototype(Length n, int a[n]);
+void run(Length n) { void (*local)(Length n, int a[n]); }
+typedef void Action(Length n, int a[n]);
+void (*unused)(Length n);
+""")
+        self.extract()
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        types = dict(self.rows("types"))
+        functions = {name: f for f, name, *_ in self.rows("functions")}
+        ordinary = {v: (f, i) for v, _, f, i in self.rows("func_params")}
+        variables = {v: (name, kind, types[t], f) for v, name, kind, t, f in self.rows("variables")}
+        callbacks = {v for v, (_, kind, _, _) in variables.items() if kind == "Parameter" and v not in ordinary}
+        # Both references in `one` use the same parameter. The second
+        # callback has a different parameter at the same macro location.
+        refs = self.rows("decl_refs_var")
+        self.assertEqual(len(callbacks), 4)
+        self.assertCountEqual([sum(target == v for _, target, _ in refs) for v in callbacks], [2, 1, 1, 1])
+        self.assertCountEqual([(lines[e], lines[v], f) for e, v, f in refs if v in callbacks],
+                              [(3, 3, "0")] * 3 + [(5, 5, functions["run"]), (6, 6, "0")])
+        written = dict(self.rows("written_type"))
+        for e, v, f in refs:
+            if v in callbacks:
+                self.assertEqual(variables[v], ("n", "Parameter", "int", f))
+                self.assertEqual(written[v], "Length")
+        # The prototype keeps its parameter declaration. Only a
+        # definition supplies the ordinary variable for a function body.
+        self.assertEqual([(lines[e], ordinary[v]) for e, v, _ in refs if v not in callbacks],
+                         [(4, (functions["prototype"], "0"))])
+        self.assertCountEqual([ordinary[v] for v in variables if v in ordinary], [(functions["run"], "0")])
+        self.assertTrue(callbacks.isdisjoint(v for _, v, _ in self.rows("var_decls")))
+
+    def test_callback_parameter_reference_reuse(self):
+        (self.root / "shared.h").write_text("""\
+typedef WIDTH Length;
+__typeof__(void (*)(Length n, int (*p)[n])) handler __attribute__((noreturn));
+""")
+        self.source.write_text('#include "shared.h"\n')
+        commands = [self.command("-DWIDTH=int"), self.command("-DWIDTH=short"),
+                    self.command("-DWIDTH=int", "-DOTHER")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            members = set(self.membership())
+            types = dict(self.rows("types"))
+            params = {v: types[t] for v, _, k, t, _ in self.rows("variables") if k == "Parameter"}
+            refs = self.rows("decl_refs_var")
+            # Equivalent commands share the declaration and its bound.
+            # A different width changes the type of the referenced `n`.
+            self.assertCountEqual(params.values(), ["int", "short"])
+            self.assertCountEqual([v for _, v, _ in refs], params.keys())
+            for unit, _, flag in self.rows("compilation_args"):
+                if flag.startswith("-DWIDTH="):
+                    self.assertEqual([params[v] for e, v, _ in refs if (unit, e) in members and (unit, v) in members],
+                                     [flag.split("=")[1]])
 
     def test_function_type_identity(self):
         self.load_fixture("function_type_identity")
@@ -2602,6 +2661,1229 @@ int read(struct Pair *p) { return p->SIDE; }
             self.assertEqual(name, selected[units[e]])
             self.assertEqual(name, refs[e])
             self.assertEqual((line, col, last, end, origin), ("2", "38", "2", "41", "1"))
+
+    def type_use_aliases(self):
+        names = {a: name for a, name, *_ in self.rows("typedefs")}
+        return {u: names[a] for u, a in self.rows("typedef_uses")}
+
+    def test_type_use_declaration_identity(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef int Size;
+#define DECLARE() Count x; Size y;
+#define REPEAT(n) extern Count n; extern Size n; extern Count n;
+DECLARE()
+REPEAT(same)
+extern Count n; Size n;
+const Count plain, *ptr;
+typedef Size *Address;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        parts = self.rows("decl_type_uses")
+        owners = {d for d, *_ in self.rows("var_decls")} | {d for d, _ in self.rows("typedef_decls")}
+        self.assertCountEqual([d for d, _, root in parts if root == "1"], owners)
+        self.assertCountEqual([(names[d], uses[u], root) for d, u, root in parts if u in uses], [
+            ("x", "Count", "1"), ("y", "Size", "1"), ("same", "Count", "1"), ("same", "Size", "1"),
+            ("same", "Count", "1"), ("n", "Count", "1"), ("n", "Size", "1"), ("plain", "Count", "1"),
+            ("ptr", "Count", "0"), ("Address", "Size", "0")])
+        # In `extern Count n; Size n;`, use the declaration kind to
+        # check which of the two declarations supplies each spelling.
+        n = {d: kind for d, _, kind in self.rows("var_decls") if names[d] == "n"}
+        self.assertCountEqual([(n[d], uses[u]) for d, u, _ in parts if d in n],
+                              [("declaration", "Count"), ("tentative", "Size")])
+        # All three declarations in `REPEAT(same)` have the same location,
+        # variable and resolved type. Each still needs its own use ID.
+        same = {d: var for d, var, _ in self.rows("var_decls") if names[d] == "same"}
+        self.assertEqual(len(set(same.values())), 1)
+        self.assertEqual(len({u for d, u, _ in parts if d in same}), 3)
+        locations = {u: span for u, *span in self.rows("locations")}
+        x, = [u for d, u, _ in parts if names[d] == "x"]
+        y, = [u for d, u, _ in parts if names[d] == "y"]
+        self.assertEqual(locations[x], locations[y])
+
+    def test_type_use_declaration_boundaries(self):
+        self.source.write_text("""\
+typedef int Count, Size, Index;
+#define DECLARE() _Alignas(Size) _Alignas(Index) Count x = (Index)0; Size a[sizeof(Count)];
+DECLARE()
+struct S { Count : 2; Size width : 3; } item;
+enum E : Index { A };
+int n = sizeof(struct Inner { Size field; });
+typeof((Index)0) inferred;
+typeof(Size *) derived;
+_Atomic(Count) atom;
+_Alignas(Size *) char aligned;
+""")
+        self.extract(self.command("-std=c23"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        fields = {f: name for f, name, *_ in self.rows("fields")}
+        unnamed, = [d for d, f in self.rows("member_decls") if fields.get(f) == ""]
+        self.assertNotIn(unnamed, names)
+        names[unnamed] = "unnamed"
+        uses = self.type_use_aliases()
+        parts = self.rows("decl_type_uses")
+        self.assertCountEqual([(names[d], uses[u], root) for d, u, root in parts if u in uses], [
+            ("x", "Count", "1"), ("a", "Size", "0"), ("unnamed", "Count", "1"),
+            ("width", "Size", "1"), ("E", "Index", "1"), ("field", "Size", "1"),
+            ("derived", "Size", "0"), ("atom", "Count", "0")])
+        operands = self.rows("expr_type_uses")
+        self.assertCountEqual([(uses[u], root) for _, _, u, root in operands if u in uses],
+                              [("Index", "1"), ("Count", "1"), ("Index", "1")])
+        alignments = self.rows("attribute_type_uses")
+        self.assertCountEqual([(uses[u], root) for _, _, u, root in alignments if u in uses],
+                              [("Size", "1"), ("Index", "1"), ("Size", "0")])
+        self.assertCountEqual([(a, i) for a, i, _, root in alignments if root == "1"],
+                              [(a, i) for a, i, _ in self.rows("attribute_arg_types")])
+        # A field declared in `sizeof` has its own type. Every type
+        # belongs to exactly one declaration, expression or attribute.
+        all_uses = [u for _, u, _ in parts] + [u for _, _, u, _ in operands + alignments]
+        self.assertCountEqual(all_uses, [u for u, *_ in self.rows("type_uses")])
+        children = {c for _, c, _ in self.rows("type_use_child")}
+        self.assertEqual(children, {u for _, u, root in parts if root == "0"} |
+                         {u for _, _, u, root in operands + alignments if root == "0"})
+
+    def test_type_use_alignment_owners_in_one_macro(self):
+        self.source.write_text("""\
+typedef int T, U;
+#define D() _Alignas(T) char x; _Alignas(U) char y;
+D()
+""")
+        self.extract()
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        owners = {a: names[v] for a, v, *_ in self.rows("attributes")}
+        uses = self.type_use_aliases()
+        aligned = self.rows("attribute_type_uses")
+        self.assertCountEqual([(owners[a], i, uses[u], root) for a, i, u, root in aligned],
+                              [("x", "0", "T", "1"), ("y", "0", "U", "1")])
+        locations = {u: tuple(span) for u, *span in self.rows("locations")}
+        self.assertEqual(len({locations[u] for u in uses}), 1)
+
+    def test_type_use_attribute_arguments(self):
+        self.source.write_text("""\
+typedef int Count, Size;
+#define TAG(k, T) __attribute__((type_tag_for_datatype(k, T)))
+#define D() static const int a TAG(k, Count) = 1; static const int b TAG(k, Size) = 2;
+D()
+int callback TAG(k, Size (*)(Count, Size));
+struct Bits { unsigned int size:8 __attribute__((preferred_type(Count))); };
+int builtin TAG(k, int);
+""")
+        self.extract()
+        names = {v: name for v, name, *_ in self.rows("variables") + self.rows("fields")}
+        owners = {a: (names[v], attr) for a, v, attr, _ in self.rows("attributes")}
+        types = {u: t for u, t, _ in self.rows("type_uses")}
+        uses = self.type_use_aliases()
+        written = self.rows("attribute_type_uses")
+        self.assertCountEqual([(a, i, types[u]) for a, i, u, root in written if root == "1"],
+                              [tuple(row) for row in self.rows("attribute_arg_types")])
+        self.assertCountEqual([u for _, _, u, _ in written if u in uses], uses.keys())
+        children = {c: pos for _, c, pos in self.rows("type_use_child")}
+        tag = "type_tag_for_datatype"
+        self.assertCountEqual([(*owners[a], i, uses[u], root, children.get(u))
+                               for a, i, u, root in written if u in uses], [
+            ("a", tag, "1", "Count", "1", None), ("b", tag, "1", "Size", "1", None),
+            ("callback", tag, "1", "Size", "0", "0"), ("callback", tag, "1", "Count", "0", "1"),
+            ("callback", tag, "1", "Size", "0", "2"), ("size", "preferred_type", "0", "Count", "1", None)])
+        self.assertFalse(any(u in uses for _, u, _ in self.rows("decl_type_uses")))
+
+    def test_type_use_inferred_block_return(self):
+        self.source.write_text("""\
+typedef int A, B;
+int (^b)(A) = ^(B p) { return p; };
+""")
+        self.extract(self.command("-fblocks"))
+        # The block has no written return type. The declaration of
+        # `p` still names `B`. Only the type of the variable `b` uses `A`.
+        (_, block, _), = self.rows("block_literals")
+        (param, _, fn, index), = self.rows("func_params")
+        self.assertEqual((fn, index), (block, "0"))
+        owners = {d: v for d, v, _ in self.rows("var_decls")}
+        uses = self.type_use_aliases()
+        written = self.rows("decl_type_uses")
+        self.assertNotIn(block, {d for d, _, _ in written})
+        self.assertCountEqual([(owners[d] == param, uses[u], root) for d, u, root in written if u in uses],
+                              [(True, "B", "1"), (False, "A", "0")])
+
+    def test_type_use_zero_width_field(self):
+        self.source.write_text("""\
+typedef unsigned Width, Count;
+struct S { Width :0; Count n:1; };
+""")
+        self.extract()
+        bits = {f: width for f, _, width in self.rows("bit_fields")}
+        fields = dict(self.rows("member_decls"))
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(bits[fields[d]], uses[u], root) for d, u, root in self.rows("decl_type_uses")
+                               if u in uses], [("0", "Width", "1"), ("1", "Count", "1")])
+
+    def test_type_use_unselected_generic_association(self):
+        self.source.write_text("""\
+typedef int A, B;
+int x = _Generic(0, A: 1, default: _Generic(0, A *: (B)1, default: sizeof(B *)));
+""")
+        self.extract()
+        # The first association supplies the value of `x`. The inner
+        # selection, cast and `sizeof` still own their written types.
+        exprs = {e: kind for e, kind, _ in self.rows("exprs")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(exprs[e], uses[u], root) for e, _, u, root in self.rows("expr_type_uses")
+                               if u in uses], [
+            ("GenericSelectionExpr", "A", "1"), ("GenericSelectionExpr", "A", "0"),
+            ("CStyleCastExpr", "B", "1"), ("UnaryExprOrTypeTraitExpr", "B", "0")])
+
+    def test_type_use_attributed_function_aliases(self):
+        self.source.write_text("""\
+typedef int Count;
+typedef void First(int), Second(int);
+#define NR __attribute__((noreturn))
+#define D() First x NR; Second y NR;
+D()
+First z;
+typedef Count Get(Count);
+Get (wrapped) NR;
+Get *ptr NR;
+typedef Get *Callback;
+struct Box { Callback field NR; };
+void ordinary(int) NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        actual = {u: t for u, t, _ in self.rows("type_uses")}
+        aliases = {a: (name, t) for a, name, t, _ in self.rows("typedefs")}
+        used = dict(self.rows("typedef_uses"))
+        parts = self.rows("decl_type_uses")
+        selected = {"x", "y", "z", "wrapped", "ptr", "field", "ordinary"}
+        written = [(d, u, root) for d, u, root in parts if names.get(d) in selected and u in used]
+        # A use of `Get` does not repeat either use of `Count` in
+        # the alias declaration. The token for `Callback` names the
+        # entire pointer. The token for `Get` in `Get *ptr NR;` does not.
+        self.assertCountEqual([(names[d], aliases[used[u]][0], root) for d, u, root in written], [
+            ("x", "First", "0"), ("y", "Second", "0"), ("z", "First", "1"),
+            ("wrapped", "Get", "0"), ("ptr", "Get", "0"), ("field", "Callback", "0")])
+        functions = dict(self.rows("func_decl_typedefs"))
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        expected = {"x": (5, 1, 5, 3), "y": (5, 1, 5, 3), "z": (6, 1, 6, 5),
+                    "wrapped": (8, 1, 8, 3), "ptr": (9, 1, 9, 3), "field": (11, 14, 11, 21)}
+        for d, u, _ in written:
+            self.assertEqual(actual[u], aliases[used[u]][1])
+            self.assertEqual(ranges[u], expected[names[d]])
+            if names[d] in ("x", "y", "z", "wrapped"):
+                self.assertEqual(used[u], functions[d])
+        self.assertEqual([ranges[u] for d, u, root in parts if names.get(d) == "ptr" and root == "1"],
+                         [(9, 1, 9, 5)])
+
+    def test_type_use_attributed_local_aliases(self):
+        self.source.write_text("""\
+typedef void Work(int);
+#define NR __attribute__((noreturn))
+void run(void) {
+    typedef void Local(int);
+    Local inside NR;
+    Work other NR;
+    Local *p NR = 0;
+    {
+        typedef void Work(int);
+        Work nearer NR;
+        { typedef void Work(int); Work inner NR; }
+        Work again NR;
+    }
+    Work outer NR;
+}
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        declared = {a: lines[d] for d, a in self.rows("typedef_decls")}
+        used = dict(self.rows("typedef_uses"))
+        # The three declarations of `Work` have identical types.
+        # The innermost open block selects the alias at each token.
+        expected = [("inside", 4), ("other", 1), ("nearer", 9), ("inner", 11), ("again", 9), ("outer", 1)]
+        self.assertCountEqual([(names[d], declared[a]) for d, a in self.rows("func_decl_typedefs")], expected)
+        self.assertCountEqual([(names[d], declared[used[u]]) for d, u, _ in self.rows("decl_type_uses")
+                               if u in used], expected + [("p", 4)])
+
+    def test_type_use_attributed_alias_scope(self):
+        self.source.write_text("""\
+typedef void Work(int);
+#define NR __attribute__((noreturn))
+void f(void) {
+    typedef void Work(Work *arg NR);
+    Work inner NR;
+}
+Work outer NR;
+typedef void Before(int *);
+typedef void Before(int a[sizeof(Before * NR)]);
+Before latest NR;
+struct Work { Work *member NR; };
+void g(void) {
+    typedef void Work(Work *arg NR) __attribute__((ms_abi));
+    Work local NR;
+}
+""")
+        self.extract(self.command("--target=x86_64-linux-gnu"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        declared = {a: lines[d] for d, a in self.rows("typedef_decls")}
+        used = dict(self.rows("typedef_uses"))
+        # The parameter of each local `Work` still uses the outer alias,
+        # even when a calling convention follows the parameter list.
+        # The tag `struct Work` cannot hide the alias in the field type.
+        self.assertCountEqual([(names[d], declared[used[u]]) for d, u, _ in self.rows("decl_type_uses")
+                               if u in used], [("Work", 1), ("inner", 4), ("outer", 1),
+                                              ("latest", 9), ("member", 1), ("Work", 1), ("local", 13)])
+        # The two declarations of `Before` give the same function type.
+        # Only the first declaration is in scope in the array bound.
+        self.assertEqual([declared[used[u]] for _, _, u, _ in self.rows("expr_type_uses") if u in used], [8])
+        self.assertCountEqual([(names[d], declared[a]) for d, a in self.rows("func_decl_typedefs")],
+                              [("inner", 4), ("outer", 1), ("latest", 9), ("local", 13)])
+
+    def test_type_use_attributed_alias_spelling(self):
+        self.source.write_text(r"""typedef void Task(int);
+#define NR __attribute__((noreturn))
+Tas\
+k stop NR;
+Task plain NR;
+typedef void Tâsk(int);
+T\u00E2sk escaped NR;
+Tâsk direct NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        aliases = {a: name for a, name, *_ in self.rows("typedefs")}
+        uses = self.type_use_aliases()
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        # The spelling selects the alias. Keep the original token range
+        # even when Clang joins two lines or decodes a character escape.
+        expected = [("stop", "Task", (3, 1, 4, 1)), ("plain", "Task", (5, 1, 5, 4)),
+                    ("escaped", "Tâsk", (7, 1, 7, 9)), ("direct", "Tâsk", (8, 1, 8, 5))]
+        self.assertCountEqual([(names[d], uses[u], ranges[u]) for d, u, _ in self.rows("decl_type_uses")
+                               if u in uses], expected)
+        self.assertCountEqual([(names[d], aliases[a]) for d, a in self.rows("func_decl_typedefs")],
+                              [(name, alias) for name, alias, _ in expected])
+
+    def test_type_use_attributed_typeof(self):
+        self.source.write_text("""\
+typedef void Task(int), Other(int);
+#define NR __attribute__((noreturn))
+__typeof__(Task) stop NR;
+__typeof__(Task *) p NR;
+__typeof__(Task) *q NR;
+__typeof__(Task) control;
+__typeof__(__typeof__(Other) *) nested NR;
+typeof_unqual(Task *const) unqualified NR;
+#define DECLARE(A, B) __typeof__(A) first NR; __typeof__(B) second NR;
+DECLARE(Other, Task)
+""")
+        self.extract(self.command("-std=gnu23"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        written = {u: names[d] for d, u, _ in self.rows("decl_type_uses")}
+        # Clang can replace the type at the operator with a function
+        # type and its return type. None of these declarations repeats
+        # the `void` in the alias definitions.
+        types = dict(self.rows("types"))
+        self.assertCountEqual([written[u] for u, t, _ in self.rows("type_uses") if types[t] == "void"],
+                              ["Task", "Other"])
+        self.assertCountEqual([(written[u], alias) for u, alias in uses.items()], [
+            ("stop", "Task"), ("p", "Task"), ("q", "Task"), ("control", "Task"),
+            ("nested", "Other"), ("unqualified", "Task"), ("first", "Other"), ("second", "Task")])
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        self.assertEqual({written[u]: ranges[u] for u in uses if written[u] in ("stop", "p", "q", "control")},
+                         {"stop": (3, 12, 3, 15), "p": (4, 12, 4, 15),
+                          "q": (5, 12, 5, 15), "control": (6, 12, 6, 15)})
+        # In `p`, the operand includes the pointer. In `q`, the
+        # pointer is outside the operator. Both use the same alias.
+        self.assertCountEqual([ranges[u] for _, u, root in self.rows("decl_type_uses")
+                               if root == "1" and written[u] in ("p", "q")], [(4, 1, 4, 18), (5, 1, 5, 18)])
+        operands = self.rows("typeof_types")
+        pointers = {t for t, k, _ in self.rows("derived_types") if k == "Pointer"}
+        self.assertCountEqual([(written[u], t in pointers, flag) for u, t, flag in operands], [
+            ("stop", False, "0"), ("p", True, "0"), ("q", False, "0"), ("control", False, "0"),
+            ("nested", True, "0"), ("nested", False, "0"), ("unqualified", True, "1"),
+            ("first", False, "0"), ("second", False, "0")])
+
+    def test_type_use_attributed_typeof_declarators(self):
+        self.source.write_text("""\
+typedef int Count, Size;
+typedef void Task(int);
+typedef void (*Callback)(int);
+#define NR __attribute__((noreturn))
+__typeof__(void (*)(Count)) handler NR;
+__typeof__(Task (*)) wrapped NR;
+__typeof__(Count (Size)) fn NR;
+__typeof__(Task *[2]) tasks NR;
+__typeof__(Callback[2]) callbacks NR;
+__typeof__(Count (*)(Size)) plain;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        positions = {c: int(i) for _, c, i in self.rows("type_use_child")}
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        # Function results use position zero. The first parameter uses
+        # position one, including a parameter in a function pointer.
+        self.assertCountEqual([(names[d], uses[u], positions[u], ranges[u])
+                               for d, u, _ in self.rows("decl_type_uses") if u in uses], [
+            ("handler", "Count", 1, (5, 21, 5, 25)), ("wrapped", "Task", 0, (6, 12, 6, 15)),
+            ("fn", "Count", 0, (7, 12, 7, 16)), ("fn", "Size", 1, (7, 19, 7, 22)),
+            ("tasks", "Task", 0, (8, 12, 8, 15)), ("callbacks", "Callback", 0, (9, 12, 9, 19)),
+            ("plain", "Count", 0, (10, 12, 10, 16)), ("plain", "Size", 1, (10, 22, 10, 25))])
+        # The two written bounds give one dimension each. A pointer
+        # belongs to the element of `tasks`, outside the array bound.
+        self.assertCountEqual([(names[d], i, p, k) for d, i, p, _, k in self.rows("array_dimensions")],
+                              [("tasks", "0", "0", "constant"), ("callbacks", "0", "0", "constant")])
+
+    def test_type_use_attributed_typeof_parameter_scope(self):
+        self.source.write_text("""\
+typedef int Unit, M;
+#define NR __attribute__((noreturn))
+void run(char M) {
+    __typeof__(void (*)(Unit a[sizeof(M)])) hidden NR;
+    __typeof__(void (*)(Unit a[sizeof(M)])) plain;
+}
+__typeof__(void (*)(Unit Unit)) named NR;
+__typeof__(void (*)(Unit Unit)) ordinary;
+__typeof__(void (*)(M M, Unit a[sizeof(M)])) inner NR;
+__typeof__(void (*)(Unit a[sizeof(M)])) visible NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        locations = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        # A parameter name can repeat the name of its type. Only the
+        # first token names the type in both `Unit Unit` and `M M`.
+        self.assertCountEqual([(names[d], uses[u], locations[u]) for d, u, _ in self.rows("decl_type_uses")
+                               if u in uses], [
+            ("hidden", "Unit", (4, 25)), ("plain", "Unit", (5, 25)),
+            ("named", "Unit", (7, 21)), ("ordinary", "Unit", (8, 21)),
+            ("inner", "M", (9, 21)), ("inner", "Unit", (9, 26)), ("visible", "Unit", (10, 21))])
+        # The parameter of `run` and the callback parameter each hide
+        # the alias. Only the bound in `visible` contains a type use.
+        self.assertEqual([(uses[u], locations[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                         [("M", (10, 35))])
+        param, = [v for v, *_ in self.rows("func_params")]
+        self.assertCountEqual([locations[e][0] for e, v, _ in self.rows("decl_refs_var") if v == param], [4, 5])
+        self.assertFalse(self.rows("diagnostics"))
+
+    def test_type_use_attributed_typeof_variable_bound(self):
+        self.source.write_text("""\
+typedef int Count, Element;
+#define NR __attribute__((noreturn))
+__typeof__(void (*)(Count n, Element (*p)[n])) sized NR;
+__typeof__(void (*)(Count n, Element (*p)[n])) plain;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        locations = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        # Both declarations use the first parameter for the bound.
+        # The attributed declaration must keep both written aliases.
+        self.assertCountEqual([(names[d], uses[u], locations[u]) for d, u, _ in self.rows("decl_type_uses")
+                               if u in uses], [
+            ("sized", "Count", (3, 21)), ("sized", "Element", (3, 30)),
+            ("plain", "Count", (4, 21)), ("plain", "Element", (4, 30))])
+        self.assertFalse(self.rows("diagnostics"))
+
+    def test_type_use_attributed_typeof_nested_bounds(self):
+        self.source.write_text("""\
+typedef int Index, Cell, Hidden;
+#define NR __attribute__((noreturn))
+#define PARAM(N) __typeof__(Cell[N]) *p
+__typeof__(void (*)(Index n, PARAM(n))) nested NR;
+__typeof__(void (*)(Index n, PARAM(n))) plain;
+__typeof__(void (*)(int Hidden, __typeof__(Cell[sizeof(Hidden)]) *p)) shadow NR;
+__typeof__(void (*)(int Hidden, __typeof__(Cell[sizeof(Hidden)]) *p)) control;
+__typeof__(void (*)(Index n, __typeof__(n) value)) expression NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        # Clang must see each parameter before reading the inner
+        # operand. In particular, both readings of `sizeof(Hidden)`
+        # give the same size. Only the parameter is in scope.
+        self.assertCountEqual([(names[d], uses[u]) for d, u, _ in self.rows("decl_type_uses") if u in uses], [
+            ("nested", "Index"), ("nested", "Cell"), ("plain", "Index"), ("plain", "Cell"),
+            ("shadow", "Cell"), ("control", "Cell"), ("expression", "Index")])
+        self.assertNotIn("Hidden", uses.values())
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        params = {v: name for v, name, k, *_ in self.rows("variables") if k == "Parameter"}
+        refs = self.rows("decl_refs_var")
+        self.assertEqual(len(params), 5)
+        self.assertCountEqual([(lines[e], lines[v], params[v]) for e, v, _ in refs],
+                              [(4, 4, "n"), (5, 5, "n"), (6, 6, "Hidden"), (7, 7, "Hidden"), (8, 8, "n")])
+        self.assertFalse(self.rows("diagnostics"))
+
+    def test_type_use_attributed_typeof_returns_and_builtins(self):
+        self.source.write_text("""\
+typedef int Index, Cell;
+#define NR __attribute__((noreturn))
+__typeof__(void (*(*)(Cell))(Index n, Cell (*p)[n])) make NR;
+__typeof__(void (*(*)(Cell))(Index n, Cell (*p)[n])) plain;
+void f(int bound) {
+    __typeof__(Cell (*(*)(Index))[bound]) row NR;
+    __typeof__(Cell (*(*)(Index))[bound]) control;
+}
+__typeof__(void (*)(__builtin_va_list, Index)) print NR;
+__typeof__(void (*)(__builtin_va_list, Index)) raw;
+""")
+        self.extract(self.command("--target=x86_64-linux-gnu"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        columns = {n: int(col) for n, _, _, col, *_ in self.rows("locations")}
+        # The return type can contain a variable array directly or
+        # inside a returned callback. The compiler also supplies a
+        # declaration for `__builtin_va_list` without a source position.
+        expected = {
+            "make": [("Cell", 23), ("Index", 30), ("Cell", 39)],
+            "row": [("Cell", 16), ("Index", 27)],
+            "print": [("__builtin_va_list", 21), ("Index", 40)],
+        }
+        for name, control in [("make", "plain"), ("row", "control"), ("print", "raw")]:
+            for owner in (name, control):
+                self.assertCountEqual([(uses[u], columns[u]) for d, u, _ in self.rows("decl_type_uses")
+                                       if u in uses and names[d] == owner], expected[name], owner)
+        self.assertFalse(self.rows("diagnostics"))
+
+    def test_type_use_attributed_typeof_nested_attributes(self):
+        self.source.write_text("""\
+typedef int Width, Cell;
+#define NR __attribute__((noreturn))
+#define INNER(B) __typeof__(void (*)(Cell (*p)[B])) cb NR
+__typeof__(void (*)(char Width, INNER(sizeof(Width)))) shadow NR;
+__typeof__(void (*)(char Width, INNER(sizeof(Width)))) plain;
+__typeof__(void (*)(int length, INNER(length))) sized NR;
+__typeof__(void (*)(int length, INNER(length))) control;
+__typeof__(void (*)(INNER(sizeof(Width)))) visible NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        # The attribute on `cb` can remove the inner prototype even
+        # after Clang restores the outer one. A second lookup must
+        # find the parameters of that outer prototype.
+        self.assertCountEqual([(names[d], uses[u]) for d, u, _ in self.rows("decl_type_uses") if u in uses],
+                              [(name, "Cell") for name in ("shadow", "plain", "sized", "control", "visible")])
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        params = {v: name for v, name, k, *_ in self.rows("variables") if k == "Parameter"}
+        self.assertCountEqual([(lines[e], lines[v], params[v]) for e, v, _ in self.rows("decl_refs_var")],
+                              [(4, 4, "Width"), (5, 5, "Width"), (6, 6, "length"), (7, 7, "length")])
+        self.assertEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                         [("Width", 8)])
+
+    def test_type_use_attributed_typeof_enumerator_scope(self):
+        self.source.write_text("""\
+typedef int Size;
+#define NR __attribute__((noreturn))
+void run(void) {
+    enum {
+        Size = sizeof(__typeof__(void (int a[sizeof(Size)])) *NR),
+        Next = sizeof(__typeof__(void (int a[sizeof(Size)])) *NR)
+    };
+}
+""")
+        self.extract()
+        # The first bound still uses the outer alias. The next
+        # enumerator can use the value of the completed `Size`.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                         [("Size", 5)])
+        self.assertEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")], [(6, 5)])
+
+    def test_type_use_attributed_typeof_parameter_enum(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+void run(enum { Width = 3 } e) {
+    __typeof__(void (*)(int a[sizeof(Width)])) hidden NR;
+    __typeof__(void (*)(int a[sizeof(Width)])) plain;
+}
+void prototype(enum { Width = 4 } e);
+__typeof__(void (*)(int a[sizeof(Width)])) visible NR;
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # The enumerator in the definition hides the alias throughout
+        # the body of `run`. The one in the prototype goes out of scope
+        # at the closing parenthesis. The bound on `visible` uses the alias.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                         [("Width", 8)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(4, 3), (5, 3)])
+
+    def test_type_use_attributed_typeof_record_parameter_enum(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+void run(struct Outer { union { enum { Width = 3 } e; } f; } s) {
+    __typeof__(void (*)(int a[sizeof(Width)])) hidden NR;
+    __typeof__(void (*)(int a[sizeof(Width)])) plain;
+}
+void prototype(struct Arg { enum { Width = 4 } e; } p,
+               __typeof__(void (*)(int a[sizeof(Width)])) cb NR);
+void control(struct Call { void (*cb)(enum { Width = 5 } e); } s) {
+    __typeof__(void (*)(int a[sizeof(Width)])) visible NR;
+    __typeof__(void (*)(int a[sizeof(Width)])) plain;
+}
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # A record does not end the scope of the enumerator. The
+        # bounds in `run` and the later parameter of `prototype` use
+        # that value. The callback in `struct Call` has its own parameter
+        # list. Its enumerator cannot hide the alias in `control`.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                              [("Width", 10), ("Width", 11)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(4, 3), (5, 3), (8, 7)])
+
+    def test_type_use_attributed_typeof_callback_parameter_enum(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+void (*cb)(struct Outer { union { enum { Width = 3 } e; } f, g; } s,
+           __typeof__(void (*)(int a[sizeof(Width)])) inner NR,
+           __typeof__(void (*)(int a[sizeof(Width)])) plain);
+__typeof__(void (*)(int a[sizeof(Width)])) outside NR;
+void (*control)(struct Arg { void (*f)(enum { Width = 4 } e); } s,
+                __typeof__(void (*)(int a[sizeof(Width)])) visible NR,
+                __typeof__(void (*)(int a[sizeof(Width)])) plain);
+void run(void) {
+    void (*local)(struct Item { struct Item *next; enum { Width = 5 } *p; } s,
+                  __typeof__(void (*)(int a[sizeof(Width)])) inner NR);
+    __typeof__(void (*)(int a[sizeof(Width)])) after NR;
+}
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # The records in `cb` and `local` introduce enumerators for
+        # later parameters. The fields `f` and `g` share one union.
+        # The alias becomes visible again after each callback's
+        # parameter list. In `control`, the parameter list of the
+        # field `f` ends before the two bounds.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                              [("Width", 6), ("Width", 8), ("Width", 9), ("Width", 13)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(4, 3), (5, 3), (12, 11)])
+
+    def test_type_use_attributed_typeof_callback_parameter_operands(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+#define PARAM __typeof__(void (*)(int a[sizeof(Width)]))
+void (*record)(__typeof__(struct S { enum { Width = 2 } e; }) s, PARAM inner NR, PARAM plain);
+void (*bound)(int x[sizeof(enum { Width = 3 })], PARAM inner NR, PARAM plain);
+void (*member)(struct Arg { union { enum { Width = 4 } e; }; } s, PARAM inner NR, PARAM plain);
+PARAM outside NR;
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # A type operand, an array bound and an anonymous member
+        # can each introduce the enumerator. Both expansions of
+        # `PARAM` in each callback refer to its own `Width`. Only
+        # the expansion after all three callbacks uses the alias.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                         [("Width", 7)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(4, 4), (4, 4), (5, 5), (5, 5), (6, 6), (6, 6)])
+
+    def test_type_use_attributed_typeof_local_callback_enum_scope(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+#define PARAM __typeof__(void (*)(int a[sizeof(Width)]))
+void run(void) {
+    struct Member { void (*f)(enum { Width = 3 } e,
+                              PARAM inside NR, PARAM plain); } member;
+    PARAM after NR;
+    PARAM after_plain;
+    struct Local { enum { Width = 4 } e; } local;
+    PARAM hidden NR;
+    PARAM hidden_plain;
+}
+PARAM outside NR;
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # Both enums occur in a local record. Only the first belongs
+        # to a callback. Its enumerator goes out of scope before
+        # `after`. The second hides the alias until the end of `run`.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                              [("Width", 7), ("Width", 8), ("Width", 13)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(6, 5), (6, 5), (10, 9), (11, 9)])
+
+    def test_type_use_attributed_typeof_parameter_attribute_scope(self):
+        self.source.write_text("""\
+typedef int Width;
+#define NR __attribute__((noreturn))
+#define PARAM __typeof__(void (*)(int a[sizeof(Width)]))
+#define ALIGN __attribute__((aligned(sizeof(enum { Width = 3 }))))
+void (*cb)(int x ALIGN, PARAM inner NR, PARAM plain);
+PARAM after NR;
+void run(int x ALIGN) {
+    PARAM hidden NR;
+    PARAM hidden_plain;
+}
+PARAM outside NR;
+""")
+        self.extract(self.command("-Wno-visibility"))
+        # The enum in `ALIGN` belongs to the parameter list. In
+        # `cb`, only the later parameters use it. The definition
+        # of `run` extends the scope of its enumerator through the body.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(uses[u], lines[u]) for _, _, u, _ in self.rows("expr_type_uses") if u in uses],
+                              [("Width", 6), ("Width", 11)])
+        self.assertCountEqual([(lines[e], lines[c]) for e, c, _ in self.rows("decl_refs_enum_const")],
+                              [(5, 5), (5, 5), (8, 7), (9, 7)])
+
+    def test_type_use_attributed_typeof_shared_parameter(self):
+        self.source.write_text("""\
+typedef void (*Action)(int);
+#define NR __attribute__((noreturn))
+__typeof__(void (*)(Action prior, __typeof__(prior) cb NR, __typeof__(prior) next)) root NR;
+__typeof__(void (*)(Action prior, __typeof__(prior) cb NR, __typeof__(prior) next)) plain;
+""")
+        self.extract()
+        # Clang retains the original operand of the operator on `cb`.
+        # Reading the outer type again gives a new operand on `next`.
+        # Both refer to the same declaration of `prior` on each line.
+        lines = {n: int(line) for n, _, line, *_ in self.rows("locations")}
+        params = {v: lines[v] for v, name, k, *_ in self.rows("variables") if k == "Parameter" and name == "prior"}
+        self.assertCountEqual(params.values(), [3, 4])
+        refs = {e: v for e, v, _ in self.rows("decl_refs_var")}
+        self.assertCountEqual([(lines[e], params[refs[e]]) for _, e, _ in self.rows("typeof_exprs")],
+                              [(3, 3), (3, 3), (4, 4), (4, 4)])
+
+    def test_type_use_attributed_parenthesized_pointers(self):
+        self.source.write_text("""\
+typedef void Task(int);
+#define NR __attribute__((noreturn))
+#define STAR *
+Task *(p) NR;
+Task *plain NR;
+Task STAR((wrapped)) NR;
+Task (other) NR;
+Task *const (qualified) NR = 0;
+Task *const (same) = 0;
+Task *const STAR volatile ((nested)) NR = 0;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        roots = {names[d]: u for d, u, root in self.rows("decl_type_uses") if root == "1"}
+        # Both the pointer and the parentheses around the name must
+        # include the star. The function `other` has no pointer.
+        self.assertEqual(ranges[roots["p"]], (4, 1, 4, 6))
+        self.assertEqual(ranges[roots["plain"]], (5, 1, 5, 6))
+        self.assertEqual(ranges[roots["wrapped"]], (6, 1, 6, 9))
+        self.assertEqual(ranges[roots["other"]], (7, 1, 7, 4))
+        # A qualifier can separate the parentheses from the pointer
+        # in Clang's type. The plain type keeps the complete range from
+        # Clang. Each recovered range must reach the last star.
+        self.assertEqual(ranges[roots["qualified"]], (8, 1, 8, 6))
+        self.assertEqual(ranges[roots["same"]], (9, 1, 9, 18))
+        self.assertEqual(ranges[roots["nested"]], (10, 1, 10, 16))
+        stars = {u for u, name, _, k in self.rows("macro_uses") if k == "expansion" and name == "STAR"}
+        pointers = [t for t, u, _ in self.rows("macro_dependencies") if u in stars]
+        self.assertIn(roots["wrapped"], pointers)
+        self.assertIn(roots["nested"], pointers)
+
+    def test_type_use_attributed_array_and_block_ranges(self):
+        self.source.write_text("""\
+typedef void Task(int);
+#define NR __attribute__((noreturn))
+#define DIM 3
+#define CARET ^
+Task *jobs[2] NR;
+Task *plain[2];
+Task *queue[DIM][4] NR;
+Task *control[DIM][4];
+Task ^block NR;
+Task ^normal;
+Task CARET macro NR;
+Task ^table[DIM] NR;
+Task *(*entry)[DIM] NR;
+""")
+        self.extract(self.command("-fblocks"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        roots = {names[d]: u for d, u, root in self.rows("decl_type_uses") if root == "1"}
+        # An array includes the last closing bracket. A block pointer
+        # ends at the caret or at the end of the macro that supplies it.
+        for line, (name, end) in enumerate([("jobs", 13), ("plain", 14), ("queue", 19), ("control", 21),
+                                            ("block", 6), ("normal", 6), ("macro", 10), ("table", 16),
+                                            ("entry", 19)], 5):
+            self.assertEqual(ranges[roots[name]], (line, 1, line, end), name)
+        macros = {u: n for u, n, _, kind in self.rows("macro_uses") if kind == "expansion"}
+        deps = {(t, macros[u]) for t, u, _ in self.rows("macro_dependencies") if u in macros}
+        self.assertIn((roots["macro"], "CARET"), deps)
+        for name in ("queue", "control", "table", "entry"):
+            self.assertIn((roots[name], "DIM"), deps)
+        # A trailing `NR` changes the function type even when the
+        # written range stops at the closing bracket or the caret.
+        # Both the declaration and its type depend on that expansion.
+        expected = ["jobs", "queue", "block", "macro", "table", "entry"]
+        self.assertCountEqual([names[d] for d, macro in deps if d in names and macro == "NR"], expected)
+        self.assertCountEqual([name for name, u in roots.items() if (u, "NR") in deps], expected)
+        # The element type of `table` ends at the caret. Only the array
+        # depends on the bound `DIM`.
+        element, = [c for p, c, _ in self.rows("type_use_child") if p == roots["table"]]
+        self.assertEqual(ranges[element], (12, 1, 12, 6))
+        self.assertNotIn((element, "DIM"), deps)
+
+    def test_type_use_grouped_array_attributes(self):
+        self.source.write_text("""\
+typedef void Task(int);
+#define NR __attribute__((noreturn))
+#define DIM 3
+#define ARRAY [2]
+#define USED __attribute__((unused))
+Task *first[DIM] NR, *plain[DIM], *last[DIM] NR;
+Task (*group[DIM]) NR, *other[2] NR, *control[DIM];
+Task *bounds ARRAY NR, *next ARRAY;
+Task *before[2], *after[DIM] USED NR;
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        roots = {u: names[d] for d, u, root in self.rows("decl_type_uses") if root == "1"}
+        positions = {n: (int(line), int(col)) for n, _, line, col, *_ in self.rows("locations")}
+        # The same macro can supply a bound or an attribute in several
+        # declarators. Match each expansion by line and column so that
+        # an earlier declarator cannot supply the macro for a later one.
+        expected = [("first", 6, 13), ("first", 6, 18), ("plain", 6, 29), ("last", 6, 41), ("last", 6, 46),
+                    ("group", 7, 14), ("group", 7, 20), ("other", 7, 34), ("control", 7, 47),
+                    ("bounds", 8, 14), ("bounds", 8, 20), ("next", 8, 30), ("after", 9, 25), ("after", 9, 35)]
+        deps = self.rows("macro_dependencies")
+        # Only the declaration of `after` uses `USED`. Its type depends
+        # on `DIM` and the second attribute, `NR`.
+        self.assertCountEqual([(names[d], *positions[u]) for d, u, _ in deps if d in names],
+                              expected + [("after", 9, 30)])
+        self.assertCountEqual([(roots[t], *positions[u]) for t, u, _ in deps if t in roots], expected)
+
+    def test_type_use_attributed_typeof_commands(self):
+        self.source.write_text("""\
+typedef int Count, Size;
+#define NR __attribute__((noreturn))
+#define DECLARE(A, B) __typeof__(A (*)(B, A)) handler NR;
+DECLARE(RESULT, Size)
+""")
+        commands = [self.command("-DRESULT=Count"), self.command("-DRESULT=Size")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            members = set(self.membership())
+            uses = self.type_use_aliases()
+            positions = {c: int(i) for _, c, i in self.rows("type_use_child")}
+            for unit, _, flag in self.rows("compilation_args"):
+                if flag.startswith("-DRESULT="):
+                    alias = flag.split("=")[1]
+                    self.assertCountEqual([(positions[u], uses[u]) for d, u, _ in self.rows("decl_type_uses")
+                                           if u in uses and (unit, d) in members and (unit, u) in members],
+                                          [(0, alias), (1, "Size"), (2, alias)])
+
+    def test_type_use_attributed_typeof_isolation(self):
+        self.source.write_text("""\
+typedef int A, B;
+#define NR __attribute__((noreturn))
+__typeof__(void (*)(A x)) before NR;
+enum { N = 2 };
+__typeof__(void (*)(A a[N])) bound NR;
+struct Limits { int count; } limits;
+__typeof__(void (*)(int a[sizeof(limits.count)])) member NR;
+__typeof__(void (*)(B x)) after NR;
+""")
+        self.extract()
+        # Clang can find the enumerator `N` by ordinary name lookup.
+        # The separate parser can fail to resolve the member `count`.
+        # Keep the original compilation free of extra diagnostics.
+        # The declarations on both sides must retain their aliases.
+        self.assertFalse(self.rows("diagnostics"))
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        self.assertCountEqual([(names[d], uses[u]) for d, u, _ in self.rows("decl_type_uses") if u in uses],
+                              [("before", "A"), ("bound", "A"), ("after", "B")])
+
+    def test_type_use_attributed_typeof_expression(self):
+        self.source.write_text("""\
+typedef void (*Callback)(int);
+#define NR __attribute__((noreturn))
+__typeof__(Callback) visible NR;
+void f(Callback Callback) {
+    __typeof__(Callback) hidden NR;
+    __typeof__(__typeof__(Callback)) nested NR;
+}
+""")
+        self.extract()
+        # The parameter hides the alias in both expressions. The
+        # declaration of `visible` has the same type and uses the alias.
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        written = {u: names[d] for d, u, _ in self.rows("decl_type_uses")}
+        self.assertCountEqual([written[u] for u in uses], ["visible", "Callback"])
+        refs = {e: v for e, v, _ in self.rows("decl_refs_var")}
+        param, = [v for v, *_ in self.rows("func_params")]
+        self.assertCountEqual([(written[u], refs[e]) for u, e, _ in self.rows("typeof_exprs")],
+                              [("hidden", param), ("nested", param)])
+        self.assertCountEqual([names[d] for _, d, role in self.rows("expr_owners") if role == "TypeOf"],
+                              ["hidden", "nested"])
+
+    def test_type_use_implicit_member(self):
+        self.source.write_text("""\
+typedef struct { int n; } Inner, Other;
+struct Outer { Inner; };
+struct Qualified { const Inner; };
+struct Atomic { _Atomic Inner; };
+struct Selected { ALIAS; };
+struct Ordinary { struct { int i; }; };
+""")
+        commands = [self.command("-fms-extensions", "-DALIAS=Inner"),
+                    self.command("-fms-extensions", "-DALIAS=Other")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            members = set(self.membership())
+            uses = self.type_use_aliases()
+            fields = {f: t for f, name, _, t, *_ in self.rows("fields") if not name}
+            tags = {t: name for _, t, name, _ in self.rows("tag_decls")}
+            sites = {d: tags[fields[f]] for d, f in self.rows("member_decls") if f in fields}
+            generated = {n for n, kind in self.rows("generated_nodes") if kind == "Field"}
+            self.assertEqual(set(fields), generated)
+            self.assertNotIn("Ordinary", sites.values())
+            self.assertTrue(set(sites).isdisjoint(d for d, *_ in self.rows("decl_names")))
+            # The compiler supplies the field. The source supplies the
+            # type. Only `Selected` changes the alias between commands.
+            for unit, _, flag in self.rows("compilation_args"):
+                if flag.startswith("-DALIAS="):
+                    self.assertCountEqual([(sites[d], uses[u], root) for d, u, root in self.rows("decl_type_uses")
+                                           if d in sites and u in uses and (unit, d) in members], [
+                        ("Outer", "Inner", "1"), ("Qualified", "Inner", "1"),
+                        ("Atomic", "Inner", "0"), ("Selected", flag.split("=")[1], "1")])
+
+    def test_type_use_vector_typeof_element(self):
+        self.source.write_text("""\
+typedef float Real;
+typedef __typeof__(Real) Vec __attribute__((vector_size(16)));
+typedef __typeof__(Real) Scalar;
+typedef Real V __attribute__((vector_size(16)));
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        ranges = {n: tuple(map(int, coords)) for n, _, *coords in self.rows("locations")}
+        # In both `Vec` and `Scalar`, `Real` starts inside the parentheses.
+        # Only `V` has an alias at the start of the element type.
+        self.assertCountEqual([(names[d], ranges[u]) for d, u, _ in self.rows("decl_type_uses")
+                               if uses.get(u) == "Real"],
+                              [("Vec", (2, 20, 2, 23)), ("Scalar", (3, 20, 3, 23)), ("V", (4, 9, 4, 12))])
+
+    def test_type_use_vector_elements(self):
+        self.source.write_text("""\
+typedef float Real, Scalar;
+#define V __attribute__((vector_size(16)))
+Real V load(void);
+Real V value;
+typedef Real Vec V;
+Vec normal;
+Scalar V *ptr;
+typedef Scalar Ext __attribute__((ext_vector_type(4)));
+float V builtin;
+int n = sizeof(Real V);
+void store(Scalar V arg);
+""")
+        self.extract()
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        written = self.rows("decl_type_uses")
+        self.assertCountEqual([(names[d], uses[u], root) for d, u, root in written if u in uses], [
+            ("load", "Real", "0"), ("value", "Real", "0"), ("Vec", "Real", "0"), ("normal", "Vec", "1"),
+            ("ptr", "Scalar", "0"), ("Ext", "Scalar", "0"), ("arg", "Scalar", "0")])
+        self.assertEqual([(uses[u], root) for _, _, u, root in self.rows("expr_type_uses") if u in uses],
+                         [("Real", "0")])
+        # The alias names the scalar. Its parent use has the vector
+        # type. A use of the vector alias `Vec` stops at that name.
+        types = {u: t for u, t, _ in self.rows("type_uses")}
+        element = {t: part for t, kind, part in self.rows("derived_types") if kind == "Vector"}
+        parents = {c: p for p, c, pos in self.rows("type_use_child") if pos == "0"}
+        locations = {u: tuple(map(int, span)) for u, _, *span in self.rows("locations")}
+        lines = self.source.read_text().splitlines()
+        for u, name in uses.items():
+            line, start, end, last = locations[u]
+            self.assertEqual(line, end)
+            self.assertEqual(lines[line - 1][start - 1:last], name)
+            if name != "Vec":
+                self.assertEqual(types[u], element[types[parents[u]]])
+
+    def test_type_use_callback_positions(self):
+        self.source.write_text("""\
+typedef int A, B, C;
+#define CALLS() A (*cb)(B (*)(C, A), B, C); int n = sizeof(C (*)(B, A));
+CALLS()
+B f(C arg, A (*fp)(B, C));
+A f(B arg, C (*fp)(A, B)) { return arg; }
+int old(x, y) C y; B x; { return x; }
+A (^block)(B) = ^C(A p) { return p; };
+""")
+        self.extract(self.command("-std=gnu17", "-fblocks"))
+        uses = self.type_use_aliases()
+        children = self.rows("type_use_child")
+        links = {(p, i): c for p, c, i in children}
+        self.assertEqual(len(links), len(children))
+        parts = self.rows("decl_type_uses")
+        roots = {d: u for d, u, root in parts if root == "1"}
+        self.assertCountEqual([d for d, _, root in parts if root == "1"], roots.keys())
+        for param, fn, pos, *_ in self.rows("param_decls"):
+            self.assertEqual(links[roots[fn], str(int(pos) + 1)], roots[param])
+        # Follow the pointer and the parentheses to each function.
+        # Retain all parameter positions, including repeated aliases.
+        def signature(root):
+            while (root, "1") not in links:
+                root = links[root, "0"]
+            return tuple(uses.get(links[root, str(i)], "callback")
+                         for i in range(sum(p == root for p, _ in links)))
+
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        cb, = [root for d, root in roots.items() if names.get(d) == "cb"]
+        self.assertEqual(signature(cb), ("A", "callback", "B", "C"))
+        nested, = [c for p, c, i in children if i == "1" and (p, "3") in links]
+        self.assertEqual(signature(nested), ("B", "C", "A"))
+        self.assertCountEqual([signature(root) for d, root in roots.items() if names.get(d) == "fp"],
+                              [("A", "B", "C"), ("C", "A", "B")])
+        self.assertCountEqual([(definition, signature(roots[d])) for d, _, definition in self.rows("func_decls")
+                               if names[d] == "f"],
+                              [("0", ("B", "C", "callback")), ("1", ("A", "B", "callback"))])
+        _, block, _ = self.rows("block_literals")[0]
+        self.assertEqual(signature(roots[block]), ("C", "A"))
+        operand, = [u for _, _, u, root in self.rows("expr_type_uses") if root == "1"]
+        self.assertEqual(signature(operand), ("C", "B", "A"))
+
+    def test_type_use_shared_operands(self):
+        self.source.write_text("""\
+typedef int T;
+#define TWICE(e) ((e) + (e))
+typeof(sizeof(T *)) first, second;
+void f(int n) { int a[sizeof(T *) + n]; int b[TWICE(sizeof(T *))]; }
+""")
+        self.extract(self.command("-std=c23"))
+        # The declarations of `first` and `second` share one expression.
+        # Relic visits the bound of `a` explicitly in `VisitVarDecl` and
+        # again during normal traversal. The macro supplies two separate
+        # expressions at the same source position.
+        operands = self.rows("expr_type_uses")
+        roots = [(e, u) for e, _, u, root in operands if root == "1"]
+        self.assertEqual(len(roots), 4)
+        self.assertEqual(len({e for e, _ in roots}), 4)
+        uses = self.type_use_aliases()
+        self.assertCountEqual([e for e, _, u, _ in operands if u in uses], [e for e, _ in roots])
+        self.assertCountEqual([(p, i) for p, c, i in self.rows("type_use_child") if c in uses],
+                              [(u, "0") for _, u in roots])
+
+    def test_type_use_header_reuse(self):
+        (self.root / "shared.h").write_text("""\
+typedef int Count, Size;
+#define PAIR(T, U) extern T v; extern U (*cb)(T, U);
+PAIR(FIRST, SECOND)
+""")
+        self.source.write_text('#include "shared.h"\n')
+        commands = [self.command("-DFIRST=Count", "-DSECOND=Size"),
+                    self.command("-DFIRST=Count", "-DSECOND=Size", "-w"),
+                    self.command("-DFIRST=Size", "-DSECOND=Count")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            members = set(self.membership())
+            uses = self.type_use_aliases()
+            names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+            links = {child: pos for _, child, pos in self.rows("type_use_child")}
+            parts = [(d, u) for d, u, _ in self.rows("decl_type_uses") if u in uses]
+            self.assertEqual(len(parts), 8)
+            for unit, _, arg in self.rows("compilation_args"):
+                if arg.startswith("-DFIRST="):
+                    first = arg.split("=")[1]
+                    second = "Size" if first == "Count" else "Count"
+                    rows = [(names[d], uses[u], links.get(u)) for d, u in parts
+                            if (unit, d) in members and (unit, u) in members]
+                    self.assertCountEqual(rows, [("v", first, None), ("cb", second, "0"),
+                                                 ("cb", first, "1"), ("cb", second, "2")])
+
+    def test_type_use_shared_c_and_cpp_header(self):
+        (self.root / "shared.h").write_text("""\
+typedef int Count;
+extern Count *ptr;
+struct Example { Count *field; };
+void fn(Count arg);
+""")
+        self.source.write_text('#include "shared.h"\n')
+        commands = [self.command("-std=c17"), self.command("-x", "c++", "-std=c++17")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            # Both languages record the alias uses. Only C supplies
+            # the links to the declaration and its written type.
+            languages = dict(self.rows("compilation_languages"))
+            members = set(self.membership())
+            uses = self.type_use_aliases()
+            self.assertCountEqual([languages[unit] for unit, u in members if u in uses],
+                                  ["C"] * 3 + ["C++"] * 3)
+            names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+            parts = self.rows("decl_type_uses")
+            self.assertCountEqual([(names[d], uses[u], root) for d, u, root in parts if u in uses],
+                                  [("ptr", "Count", "0"), ("field", "Count", "0"), ("arg", "Count", "1")])
+            nodes = {node for d, u, _ in parts for node in (d, u)}
+            nodes.update(node for p, c, _ in self.rows("type_use_child") for node in (p, c))
+            self.assertEqual({(languages[unit], node) for unit, node in members if node in nodes},
+                             {("C", node) for node in nodes})
+
+    def test_type_use_vector_destination_aliases(self):
+        self.source.write_text("""\
+typedef float F4 __attribute__((vector_size(16)));
+typedef int I4 __attribute__((vector_size(16)));
+typedef int J4 __attribute__((vector_size(16)));
+I4 convert(F4 v) { return __builtin_convertvector(v, DEST); }
+""")
+        commands = [self.command("-DDEST=I4"), self.command("-DDEST=J4")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            # Only the destination alias changes. Both commands keep
+            # the same vector type and the same return type spelling.
+            dest = {unit: arg.split("=")[1] for unit, _, arg in self.rows("compilation_args")
+                    if arg.startswith("-DDEST=")}
+            members = set(self.membership())
+            uses = self.type_use_aliases()
+            operands = self.rows("expr_type_uses")
+            self.assertCountEqual([(dest[unit], uses[u], pos, root) for e, pos, u, root in operands
+                                   for unit in dest if (unit, e) in members and (unit, u) in members],
+                                  [("I4", "I4", "0", "1"), ("J4", "J4", "0", "1")])
+            functions = {d for d, _, _ in self.rows("func_decls")}
+            self.assertCountEqual([uses[u] for d, u, _ in self.rows("decl_type_uses")
+                                   if d in functions and u in uses], ["I4", "I4"])
+
+    def test_type_use_shared_expression_reuse(self):
+        self.source.write_text("""\
+typedef int T;
+typeof(sizeof(T *)) first = INIT, second, third;
+int other[sizeof(T)] = { INIT }, independent;
+""")
+        # A change to `INIT` requires a new group of declarations for
+        # the shared `sizeof(T *)`. The bound of `other` belongs only
+        # to `other`, so all three commands can reuse `independent`.
+        commands = [self.command("-std=c23", "-DINIT=1"),
+                    self.command("-std=c23", "-DINIT=1", "-w"),
+                    self.command("-std=c23", "-DINIT=2")]
+        for order in (commands, commands[::-1]):
+            self.extract(*order)
+            members = set(self.membership())
+            names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+            operands = {u: e for u, e, _ in self.rows("typeof_exprs")}
+            parts = self.rows("expr_type_uses")
+            for unit, *_ in self.rows("compilations"):
+                shared = {names[d]: operands[u] for d, u, _ in self.rows("decl_type_uses")
+                          if u in operands and (unit, d) in members}
+                self.assertEqual(set(shared), {"first", "second", "third"})
+                expr = shared["first"]
+                self.assertEqual(set(shared.values()), {expr})
+                self.assertIn((unit, expr), members)
+                self.assertCountEqual([root for e, _, u, root in parts if e == expr and (unit, u) in members],
+                                      ["1", "0"])
+            self.assertCountEqual([names[d] for d, *_ in self.rows("var_decls")],
+                                  ["first", "second", "third", "other"] * 2 + ["independent"])
+
+    def test_type_use_repeated_declaration_visits(self):
+        self.source.write_text("""\
+typedef int T;
+void f(int n) {
+    int a[({ _Alignas(T) T i = n; i; })];
+    __typeof__(({ _Alignas(T) T j = n; j; })) first, second;
+}
+""")
+        self.extract(self.command("-std=gnu17"))
+        # Relic visits `i` in the bound of `a` explicitly in `VisitVarDecl`
+        # and again during normal traversal. Both `first` and `second`
+        # use the expression that declares `j`. For each of `i` and `j`,
+        # keep one use for the variable type and one for the alignment.
+        names = {d: name for d, *_, name, _ in self.rows("decl_names")}
+        uses = self.type_use_aliases()
+        written = self.rows("decl_type_uses")
+        aligned = self.rows("attribute_type_uses")
+        self.assertCountEqual([(names[d], root) for d, u, root in written if u in uses], [("i", "1"), ("j", "1")])
+        self.assertCountEqual([a for a, _, u, root in aligned if u in uses and root == "1"],
+                              [a for a, *_ in self.rows("attribute_arg_types")])
+        self.assertCountEqual(uses.values(), ["T"] * 4)
+
+    def test_type_use_inherited_alignment(self):
+        self.source.write_text("""\
+#include "api.h"
+typedef int Size, Count;
+_Alignas(Size) extern int x;
+extern int x;
+#define DECLARE(n, T) _Alignas(Size) extern int n; _Alignas(T) extern int n;
+DECLARE(y, Count)
+DECLARE(z, Size)
+extern int external;
+typedef int Word __attribute__((aligned(sizeof(Count))));
+""")
+        with tempfile.TemporaryDirectory() as external:
+            (Path(external) / "api.h").write_text("typedef int Other; _Alignas(Other) extern int external;\n")
+            self.extract(self.command("-I", external))
+        # Only the first declaration of `x` spells an alignment. Each
+        # declaration of `y` or `z` spells its own alignment. The header
+        # supplies the only alignment for `external`.
+        names = {v: name for v, name, *_ in self.rows("variables")}
+        owners = {a: names[v] for a, v, *_ in self.rows("attributes") if v in names}
+        uses = self.type_use_aliases()
+        aligned = self.rows("attribute_type_uses")
+        # The alignment of `Word` has an expression. The use of
+        # `Count` belongs to `sizeof`, even without an attribute ID.
+        operand, = [u for _, _, u, root in self.rows("expr_type_uses") if root == "1"]
+        self.assertEqual(uses[operand], "Count")
+        self.assertCountEqual([u for _, _, u, _ in aligned] + [operand], uses.keys())
+        self.assertCountEqual([(owners[a], uses[u]) for a, _, u, root in aligned if root == "1"], [
+            ("x", "Size"), ("y", "Size"), ("y", "Count"), ("z", "Size"), ("z", "Size"), ("external", "Other")])
+
+    def test_type_use_shared_alignment_expression(self):
+        for alignment in ("_Alignas(sizeof(T *))", "__attribute__((aligned(sizeof(T *))))"):
+            self.source.write_text(f"typedef int T; {alignment} char first = INIT, second;\n")
+            commands = [self.command("-DINIT=1"), self.command("-DINIT=2")]
+            for order in (commands, commands[::-1]):
+                self.extract(*order)
+                members = set(self.membership())
+                # The two attributes have separate constant expressions.
+                # Each compilation must keep their common `sizeof` and
+                # both type uses, even when only `first` changes.
+                arguments = {e for _, _, e in self.rows("attribute_arg_exprs")}
+                children = {e: child for e, child, *_ in self.rows("expr_child") if e in arguments}
+                for unit, *_ in self.rows("compilations"):
+                    values = [e for e in arguments if (unit, e) in members]
+                    self.assertEqual(len(values), 2)
+                    size = children[values[0]]
+                    self.assertEqual(children[values[1]], size)
+                    self.assertIn((unit, size), members)
+                    self.assertCountEqual([root for e, _, u, root in self.rows("expr_type_uses")
+                                           if e == size and (unit, u) in members], ["1", "0"])
+
+    def test_type_use_shared_function_expression(self):
+        self.source.write_text("""\
+typedef int T;
+__typeof__(sizeof(T)) f(void), g(void);
+__typeof__(sizeof(T[sizeof(T)])) outer(void), inner(void);
+""")
+        self.extract()
+        functions = {f: name for f, name, *_ in self.rows("functions")}
+        operands = self.rows("expr_type_uses")
+        exprs = self.rows("exprs")
+        uses = self.rows("type_uses")
+        self.assertEqual(len(operands), 4)
+        self.assertEqual(len(self.type_use_aliases()), 3)
+        # The second pair shares the complete array operand, including
+        # its nested bound. Both expressions belong to both functions.
+        for expr, _, use, _ in operands:
+            owners = [functions[f] for e, _, f in exprs if expr == e]
+            self.assertIn(sorted(owners), [["f", "g"], ["inner", "outer"]])
+            self.assertCountEqual([functions[f] for u, _, f in uses if u == use], owners)
 
     def test_expression_type_uses(self):
         self.source.write_text("""\
@@ -5652,7 +6934,15 @@ T V x[2];
                 if line in (11, 23):
                     expected.append(("U", "Partial"))
             self.assertCountEqual([(names[u], k) for node, u, k in deps if node == n], expected, (line, kind))
-        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in written and n not in vectors],
+        # A scalar element has its own use. In `T V v;`, the vector
+        # depends on both macros. Only `T` supplies the element.
+        elements = {c for p, c, _ in self.rows("type_use_child") if p in vectors and c not in vectors}
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps if n in elements],
+                              [(line, "T", "Full") for line in (9, 9, 10, 12, 13, 18, 20, 24)]
+                              + [(line, name, "Partial") for line in (11, 23) for name in ("U", "T")]
+                              + [(19, "ALL", "Full")])
+        self.assertCountEqual([(lines[n], names[u], role) for n, u, role in deps
+                               if n in written and n not in vectors and n not in elements],
                               [(12, "T", "Full"), (15, "T", "Full"), (21, "T", "Full"),
                                (22, "T", "Partial"), (22, "M", "Partial"), (23, "T", "Partial"), (23, "U", "Partial")])
 
@@ -5691,9 +6981,14 @@ T U ((k)) V, l;
                               [(8, 4, "V", "Partial"), (9, 5, "V", "Partial"), (9, 12, "A", "Partial"),
                                (10, 3, "V", "Partial"), (11, 1, "V", "Partial"), (11, 1, "A", "Partial"),
                                (13, 1, "A", "Partial"), (14, 6, "V", "Partial")])
+        # A parenthesized vector element has the same spelling as
+        # the scalar type. In `T ((NAME)) L USED V;`, only `T` supplies
+        # the element. The vector also depends on `V`.
+        types = dict(self.rows("types"))
+        scalar = {n for n, t, _ in self.rows("type_uses") if types[t] == "int"}
         for n in written:
             line, end = locs[n]
-            expected = [("T", "Full" if line in (10, 12) and end == 1 else "Partial")]
+            expected = [("T", "Full" if n in scalar and end == 1 else "Partial")]
             if line in (9, 14):
                 expected.append(("U", "Partial"))
             self.assertCountEqual([(names[u], role) for node, u, role in deps
@@ -6902,7 +8197,10 @@ void stop(void) NR;
         definitions = {u: lines[d] for u, name, d, _ in self.rows("macro_uses")
                        if name in ("SIZE", "N", "E", "GAP", "NR")}
         written = {n for n, *_ in self.rows("type_uses")}
-        self.assertCountEqual([lines[n] for n in written], [8] * 4 + [9] * 6 + [10] + [11] * 3 + [18] * 4 + [24] * 4)
+        # Each vector has a scalar element. The two equivalent builds
+        # with `-DALT` share the element facts. The element in `((v))`
+        # also has two pairs of parentheses.
+        self.assertCountEqual([lines[n] for n in written], [8] * 8 + [9] * 6 + [10] + [11] * 9 + [18] * 4 + [24] * 4)
         members = set(self.membership())
         deps = self.rows("macro_dependencies")
         for unit, _, flag in self.rows("compilation_args"):

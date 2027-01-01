@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -142,6 +143,14 @@ class PPTracer : public PPCallbacks {
   llvm::DenseMap<SourceLocation, SourceRange> vector_attributes, mode_attributes;
   llvm::SmallVector<SourceLocation, 8> open_delimiters;
   llvm::DenseMap<SourceLocation, SourceLocation> opening_parens;
+  struct TypeofSource {
+    SourceRange parens;
+    TypeOfKind kind;
+    size_t begin = 0, end = 0;
+  };
+  std::vector<Token> typeof_tokens;
+  llvm::DenseMap<SourceLocation, TypeofSource> typeof_sources;
+  llvm::SmallVector<SourceLocation, 2> open_typeofs;
   llvm::DenseMap<SourceLocation, SourceLocation> declaration_keywords;
   struct AttributeList {
     SourceRange range;
@@ -224,6 +233,8 @@ public:
     // With `#define Q const`, Clang keeps `const` for the cast `(Q int)x`
     // but can omit the position of `Q`. The saved token identifies `Q`.
     // Keep positions around C attributes and declaration delimiters.
+    // Keep the tokens of a C `typeof` operand for a type that an
+    // attribute can replace.
     // Other ordinary tokens need no copy.
     pp.setTokenWatcher([this](const Token &token) {
       auto loc = token.getLocation();
@@ -246,6 +257,7 @@ public:
           delimiters[previous_token] = loc;
         if (token.is(tok::r_brace))
           closing_braces[previous_token] = loc;
+        index_typeof(token);
         index_specifiers(token);
         index_declarator_attributes(token);
       }
@@ -255,6 +267,71 @@ public:
         spellings.push_back(flatten_ws(Lexer::getSpelling(token, this->sm, this->lang_opts)));
       }
     });
+  }
+
+  // Match a `typeof` keyword to the tokens that Clang received after
+  // macro expansion. With `typedef void Task(int);` and `#define T Task`,
+  // an attribute can leave only the keyword in `typeof(T *)`. Keep the
+  // positions of `Task` and `*` to check against the original type.
+  void index_typeof(const Token &token) {
+    auto loc = token.getLocation();
+    if (!open_typeofs.empty()) {
+      // Share the tokens of nested operators. In
+      // `typeof(void (*)(int n, typeof(int[n]) *p))`, Clang must
+      // read the inner operand while the parameter `n` is in scope.
+      typeof_tokens.push_back(token);
+      auto &source = typeof_sources[open_typeofs.back()];
+      if (source.parens.getBegin().isInvalid()) {
+        if (token.is(tok::l_paren)) {
+          source.parens.setBegin(loc);
+          source.begin = typeof_tokens.size();
+        } else
+          open_typeofs.pop_back();
+      } else if (token.is(tok::r_paren) && !open_delimiters.empty() &&
+                 source.parens.getBegin() == open_delimiters.back()) {
+        source.parens.setEnd(loc);
+        source.end = typeof_tokens.size() - 1;
+        open_typeofs.pop_back();
+      }
+    }
+    if (token.isOneOf(tok::kw_typeof, tok::kw_typeof_unqual)) {
+      typeof_sources[loc].kind = token.is(tok::kw_typeof) ? TypeOfKind::Qualified : TypeOfKind::Unqualified;
+      open_typeofs.push_back(loc);
+    }
+  }
+
+  bool has_typeof_sources() const { return !typeof_sources.empty(); }
+
+  const TypeofSource *typeof_source(SourceLocation keyword) const {
+    auto it = typeof_sources.find(keyword);
+    return it != typeof_sources.end() && it->second.parens.isValid() ? &it->second : nullptr;
+  }
+
+  // Give the parser all tokens between the two parentheses,
+  // including the parentheses of each nested operator.
+  ArrayRef<Token> typeof_operand(const TypeofSource &source) const {
+    return ArrayRef<Token>(typeof_tokens).slice(source.begin, source.end - source.begin);
+  }
+
+  // Give Clang a separate token stream for a type that an attribute
+  // removed. Reuse the target and source files. Keep the token watcher
+  // and diagnostics of the original compilation separate.
+  std::unique_ptr<Preprocessor> type_preprocessor(DiagnosticsEngine &diagnostics) const {
+    diagnostics.setSourceManager(&sm);
+    auto parser = std::make_unique<Preprocessor>(pp.getPreprocessorOpts(), diagnostics, lang_opts, sm,
+                                                 pp.getHeaderSearchInfo(), pp.getModuleLoader());
+    parser->Initialize(pp.getTargetInfo(), pp.getAuxTargetInfo());
+    return parser;
+  }
+
+  // Use Clang's identifier lookup after it joins continued lines
+  // and converts universal character names to UTF-8. An alias in the
+  // source can have a different spelling from the name in the AST.
+  IdentifierInfo *identifier(SourceLocation loc) const {
+    Token token;
+    if (Lexer::getRawToken(sm.getSpellingLoc(loc), token, sm, lang_opts) || !token.is(tok::raw_identifier))
+      return nullptr;
+    return pp.LookUpIdentifierInfo(token);
   }
 
   // Keep the positions of qualifiers before the first type specifier.

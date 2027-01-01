@@ -369,14 +369,21 @@ compilation_nodes(unit, node) :-
 .decl decl_names(decl_id:Id, file_id:Id, begin_line:number, begin_column:number, end_line:number, end_column:number, name:symbol, from_macro:number)
 .input decl_names
 
-// `member_decls(decl_id, member_id)`: the declaration of a named field
+// `member_decls(decl_id, member_id)`: the declaration of a named field,
+// an unnamed C bit-field, an implicit C field with a written type name
 // or an enumerator. Each command can select a different name position.
 //   e.g. `struct S { int x; }; enum Color { RED };` -> `(d1, <x>)`
 //                                                      `(d2, <RED>)`
 //   A command can select either occurrence of a name in a macro call.
 //   Compile `struct S { int PICK(x, x); };` with `#define PICK(a, b) a`
 //   and then with `#define PICK(a, b) b`. The field ID stays the same.
-//   Each name position has a separate declaration ID.
+//   Each name position has a separate declaration ID. An unnamed C
+//   bit-field such as `unsigned : 0;` has no row in `decl_names`.
+//   Use `decl_type_uses` to find its written type. With `-fms-extensions`,
+//   `typedef struct { int n; } Inner; struct Outer { Inner; };` also
+//   declares an unnamed field. Join `generated_nodes(member_id, "Field")`
+//   to identify the implicit field. Join `decl_type_uses` on `decl_id`
+//   and follow `typedef_uses` to find `Inner`.
 // joins:
 //   `decl_id`   : join `decl_names` for the name and its position or
 //                 `compilation_nodes(unit, decl_id)` for the command
@@ -393,9 +400,9 @@ compilation_nodes(unit, node) :-
 //   A later definition written as `int run(int x) { return x; }` has
 //   its own declaration ID and does not inherit this binding.
 //   A function attribute can replace the written alias in the syntax tree.
-//   In C, Relic then checks aliases at file scope only. At block scope,
-//   another declaration can hide the name. The lookup cannot reliably
-//   identify the local alias, so Relic omits the row.
+//   In C, Relic then checks the name at the type token. A local alias
+//   can hide a file-scope alias. Relic checks the enclosing blocks before
+//   file scope and requires a matching signature.
 // joins:
 //   `decl_id`  : join `func_decls(decl_id, func_id, _)` for the function
 //   `alias_id` : join `typedefs(alias_id, name, _, base_id)` for the name
@@ -557,15 +564,23 @@ compilation_nodes(unit, node) :-
 // Relic normally uses Clang's Unified Symbol Resolution (USR) string
 // to identify the same variable across declarations. For an ordinary
 // function parameter, Relic uses the function ID and parameter index.
-// For a block parameter, it uses the parameter declaration. Use
-// `var_decl_types` to select the type at a particular declaration.
+// For a block parameter or a referenced C callback parameter, it uses
+// the parameter declaration. Use `var_decl_types` to select the type
+// at a particular variable declaration.
 //   e.g. `void f(void) { char *p; }` -> `(id, "p", "Local", <char *>, f)`
+//        `void (*cb)(int n, int a[n]);` -> `(n, "n", "Parameter", <int>, 0)`
+//   The array bound refers to `n`. The callback parameter `a` has no
+//   reference and no row in `variables`. Both parameter types belong
+//   to the declaration of `cb` in `decl_type_uses`.
 //   `kind`: `"Parameter"` | `"Local"` | `"Global"`
 //   `func_id`: the enclosing function for a local variable or parameter,
-//              or `0` for a global variable.
+//              or `0` for a global variable or a callback parameter
+//              outside a function or block.
 // joins:
 //   `var_id`  : join `get_location(var_id, ...)` for the source span or
-//               `var_decls(_, var_id, _)` for the individual declarations
+//               `var_decls(_, var_id, _)` for the individual declarations.
+//               A callback parameter has no row in `var_decls`. Join
+//               `decl_refs_var(_, var_id, _)` for its references.
 //   `type_id` : join `types(type_id, type_name)` for the type name
 //   `func_id` : join `functions(func_id, function_name, _, _)` for the
 //               enclosing function when `func_id` is not `0`
@@ -710,12 +725,18 @@ compilation_nodes(unit, node) :-
 // `decl_refs_var(expr_id, var_id, func_id)`: an expression that names a
 // variable. The example calls `system` from `<stdlib.h>`.
 //   e.g. `void f(char *p) { system(p); }` -> `(<reference to p>, p, f)`
+//        `void (*cb)(int n, int a[n]);` -> `(<reference to n>, n, 0)`
 //   Use the expression ID for the occurrence and the variable ID to
-//   find other references to the same parameter.
+//   find other references to the same parameter. Each C callback
+//   declaration has its own parameter IDs, even if the names match.
 // joins:
 //   `expr_id` : join `get_location` and `expr_text` for the span and text.
 //               Join `exprs` for the expression kind.
-//   `var_id`  : join `variables(var_id, ...)` for the referenced variable
+//   `var_id`  : join `variables(var_id, ...)` for the referenced variable.
+//               A prototype can use a different parameter name from
+//               the definition. Join `param_decls(_, decl_id, _, var_id, name)`
+//               and select the `decl_id` of the required prototype in
+//               `func_decls(decl_id, func_id, _)` to get its name.
 //   `func_id` : join `functions(func_id, ...)` for the enclosing function (`0` at
 //               file scope)
 .decl decl_refs_var(expr_id:Id, var_id:Id, func_id:Id)
@@ -1657,13 +1678,67 @@ compilation_nodes(unit, node) :-
 //   name a tag, as in `struct S s;` after a definition of `struct S`.
 //   In `T *p;`, the pointer and the nested use of `T` have separate IDs.
 //   A placeholder such as C23 `auto` also has its own use ID.
+//   In C23, `typeof(sizeof(int)) f(void), g(void);` gives both functions
+//   the same `sizeof` expression. Its operand `int` has one use ID and
+//   two rows, one for each enclosing function.
 // joins:
-//   `use_id`      : join `get_location(use_id, ...)` for where the type is written
+//   `use_id`      : join `get_location(use_id, ...)` for where the type is written.
+//                   In C, join `decl_type_uses`, `expr_type_uses` or
+//                   `attribute_type_uses` to find the owner.
 //   `type_id`     : join `types(type_id, name)` for what type it is
 //   `enc_func_id` : join `functions(enc_func_id, ...)` for the enclosing function
 //                   (`0` at file scope)
 .decl type_uses(use_id:Id, type_id:Id, enc_func_id:Id)
 .input type_uses
+
+// `decl_type_uses(decl_id, use_id, is_root)`: the written type of a C
+// declaration and the parts of that type.
+//   e.g. `typedef int Count; Count *p;` -> `(<p>, <Count *>, 1)`
+//                                          `(<p>, <Count>, 0)`
+//   The example shows the two uses in the declaration of `p`.
+//   `is_root`: `1` for the whole type and `0` for a part such as `Count`
+//              in `Count *`. Use `type_use_child` to follow the parts.
+//   In `int f(long n);`, the function owns the function type and the
+//   return type. The declaration of `n` owns `long`. In `int (*p)(long);`,
+//   the callback parameter has no row in `param_decls`. The declaration
+//   of `p` owns the whole pointer type and its parts, including `long`.
+//   Use `expr_type_uses` for a type inside an expression such as an
+//   initializer or an array bound.
+// joins:
+//   `decl_id` : join `var_decls`, `func_decls`, `member_decls` or
+//               `typedef_decls` on `decl_id`. For a function parameter,
+//               join `param_decls.site_id`. The column `param_decls.decl_id`
+//               identifies the function declaration. Join `tag_decls.decl_id`
+//               for the base of an enum or `block_literals.func_id`
+//               for the written signature of a block literal.
+//   `use_id`  : join `type_uses` for the type, `typedef_uses` for an alias
+//               or `get_location` for the position in the source
+.decl decl_type_uses(decl_id:Id, use_id:Id, is_root:number)
+.input decl_type_uses
+
+// `type_use_child(use_id, child_id, position)`: one direct part of a
+// written C type in a declaration or a type operand.
+//   e.g. `int f(long n);` -> `(<int (long)>, <int>, 0)`
+//                            `(<int (long)>, <long>, 1)`
+//   `position`: `0` for a function's return type or the only child
+//               of another type. Parameter positions start at `1`.
+//               Subtract `1` to get `param_decls.index` for a written
+//               function parameter or `func_params.index` for a block
+//               parameter. A callback type has no `param_decls` rows.
+//   Parentheses can have a separate use. In `int (*p)(long);`, follow
+//   position `0` from the pointer through the parentheses to the function.
+//   Position `1` of the function then gives the use of `long`.
+//   A function attribute can wrap a signature alias. For example, after
+//   `typedef void Task(int);`, the type in `Task f __attribute__((noreturn));`
+//   has the attribute. Its only child at position `0` is the use of
+//   `Task`. The return type and parameter are written in the alias.
+// joins:
+//   `use_id`   : join `type_uses` for the outer type. Join `decl_type_uses`,
+//                `expr_type_uses` or `attribute_type_uses` to find its owner.
+//   `child_id` : join `type_uses` for the inner type or `typedef_uses`
+//                for an alias. Join `type_use_child` on `use_id` to continue.
+.decl type_use_child(use_id:Id, child_id:Id, position:number)
+.input type_use_child
 
 // `expr_type_uses(expr_id, position, use_id, is_root)`: a type name or a
 // part of a type that the author wrote in an expression.
@@ -1936,16 +2011,37 @@ compilation_nodes(unit, node) :-
 .decl attribute_arg_constants(attr_id:Id, position:number, kind:symbol, value:symbol)
 .input attribute_arg_constants
 
-// `attribute_arg_types(attr_id, position, type_id)`: the type that sets
-// the alignment of a declaration.
+// `attribute_arg_types(attr_id, position, type_id)`: the resolved type
+// of an attribute argument. A type can set the alignment of a declaration.
 //   e.g. `_Alignas(double) int x;` -> `(a, 0, <double>)`
-//   `position`: the type is the first argument after expansion, at `0`.
+//   `position`: argument index after expansion. The type is at `0` for
+//               alignment and the preferred type of a C bit-field.
+//               In C, `type_tag_for_datatype` takes the type at `1`.
 //   For an expression that specifies the alignment, use `attribute_arg_exprs`.
 // joins:
-//   `attr_id` : join `attributes` for the declaration that needs this alignment
+//   `attr_id` : join `attributes` for the declaration and attribute name
 //   `type_id` : join `types` for the canonical type name
 .decl attribute_arg_types(attr_id:Id, position:number, type_id:Id)
 .input attribute_arg_types
+
+// `attribute_type_uses(attr_id, position, use_id, is_root)`: the written
+// type and its parts in a C attribute argument.
+//   e.g. `typedef int T; _Alignas(T *) char x;` -> `(a, 0, <T *>, 1)`
+//                                                  `(a, 0, <T>, 0)`
+//   The pointer type sets the alignment. The type of `x` remains `char`.
+//   `position`: the argument index after expansion. The type is at `0`
+//               in `_Alignas` and `preferred_type`. In
+//               `type_tag_for_datatype(k, int *)`, `k` comes first.
+//               Both the pointer and `int` belong to argument `1`.
+//   `is_root`: `1` for the whole argument type and `0` for a part.
+// joins:
+//   `attr_id` : join `attributes` for the attribute and its owner. Join
+//               `attribute_arg_types` on `attr_id` and `position` for the
+//               resolved argument type.
+//   `use_id`  : join `type_uses` for the type, `typedef_uses` for an alias
+//               or `type_use_child` to find each part
+.decl attribute_type_uses(attr_id:Id, position:number, use_id:Id, is_root:number)
+.input attribute_type_uses
 
 // `attribute_arg_exprs(attr_id, position, expr_id)`: the expression that
 // specifies the alignment of a declaration.
@@ -2536,7 +2632,11 @@ macro_affected(e, u) :- macro_affected(e, nested), macro_parents(nested, u).
 //   for the same `decl_id`. The ID identifies the variable. Join `var_decls`
 //   on `var_id` and `var_decl_types` on the individual declaration ID for
 //   the canonical types. Those rows cannot tell which variable declaration
-//   supplied each spelling.
+//   supplied each spelling. In C, join `var_decls.decl_id` to
+//   `decl_type_uses.decl_id` and follow `typedef_uses` to find the alias at
+//   each declaration. For example, after `typedef int Count, Size;`,
+//   `extern Count n; Size n;` gives `Count` on the first declaration
+//   and `Size` on the second.
 // joins:
 //   `decl_id` : join `variables` on `var_id`, `func_params` on `param_id` or
 //               `fields` on `field_id` for the declared object. Join `functions`
